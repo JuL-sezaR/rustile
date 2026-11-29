@@ -21,7 +21,7 @@ the design for the tile kernels and the manager changes they need is in
 
 | Crate | What it is |
 |---|---|
-| [`tiermem`](tiermem/) | VRAM budget manager for tensors of any element type: residency hints, eviction (spill to pinned host RAM or rebuild), lookahead eviction, prefetch and asynchronous write-back on copy streams of its own, a pool of page-locked host memory (locked as needed or up front) with a limit, soft-limit pressure callbacks with hysteresis, recoverable budget errors with a diagnostic snapshot, Chrome-trace timeline. |
+| [`tiermem`](tiermem/) | VRAM budget manager for tensors of any element type, registered from the device or from host memory: residency hints, eviction (spill to pinned host RAM or rebuild), lookahead eviction, prefetch and asynchronous write-back on copy streams of its own, a pool of page-locked host memory (locked as needed or up front) with a limit, soft-limit pressure callbacks with hysteresis, recoverable budget errors with a diagnostic snapshot, Chrome-trace timeline. |
 | [`tilekernels`](tilekernels/) | Tile kernels on cuTile Rust, each tested against a CPU reference: softmax, RMSNorm, embedding gather and a linear layer. |
 | [`vecadd`](vecadd/) | The original cuTile hello-world: a single tile kernel adding two vectors. |
 
@@ -41,6 +41,7 @@ cargo run --release -p tiermem --example overbudget -- spill --lookahead --host-
 cargo run --release -p tiermem --example overbudget -- spill --budget-mib 1024  # everything fits
 # add --work N to run the kernel N times per layer (a heavier layer)
 # add --dirty to mark each layer as written after use, so evictions copy back
+# add --register host to register the layers from host memory (spill only)
 # add --copy-streams 1 to run copies in both directions on one stream
 # add --runs N for N measured runs after a warmup run (default 5)
 # add --trace out.json and open it in ui.perfetto.dev
@@ -437,6 +438,82 @@ What this shows:
   the tests did that, and eight tests failed with `WrongDType` because of
   them, before the literals were given a type.
 
+## Registering from host memory
+
+`Manager::register_host(&data, &shape, hint)` registers a tensor whose
+contents are in host memory, such as weights read from a file, without
+putting it on the device first. It starts spilled, and the first
+`ensure_resident` or prefetch copies it to the device. `data` is copied once
+into a page-locked block and can be dropped when the call returns. The block
+counts against the host limit: clean copies are given up to make room, and if
+that is not enough the call returns `HostBudgetExceeded` and registers
+nothing. The device budget is not checked at registration, so a tensor larger
+than the budget fails when it is first made resident. Empty data, or a shape
+that does not hold exactly `data.len()` elements, is `InvalidArgument`.
+
+`--register host` makes the benchmark hand its layers to the manager this
+way. The default, `--register device`, creates each layer on the device and
+registers it there, which spills 8 of the 12 before the run starts.
+
+```sh
+cargo run --release -p tiermem --example overbudget -- spill --lookahead
+cargo run --release -p tiermem --example overbudget -- spill --lookahead --register host
+# both again with --epochs 30, and with --host-alloc eager --host-limit-mib 768
+```
+
+RTX 5080 Laptop, WSL2, 2026-11-29, `spill --lookahead`. Each command was one
+process: a warmup run that is not reported, then 5 runs. Times are the median,
+with the minimum and maximum. Building the host vectors for `--register host`
+is excluded (it happens before the setup timer starts), while the device rows
+create their layers inside setup. Each pair ran device first, then host, and
+was not alternated.
+
+| Case | Registered from | Setup | Run | Total |
+|---|---|---|---|---|
+| 3 epochs, lazy | device | 0.173 s (0.167 to 0.183) | 0.143 s (0.139 to 0.180) | 0.361 s (0.346 to 0.394) |
+| 3 epochs, lazy | host | 0.245 s (0.241 to 0.293) | 0.079 s (0.079 to 0.083) | 0.371 s (0.357 to 0.419) |
+| 3 epochs, eager | device | 0.255 s (0.252 to 0.258) | 0.085 s (0.084 to 0.093) | 0.379 s (0.374 to 0.393) |
+| 3 epochs, eager | host | 0.250 s (0.238 to 0.283) | 0.081 s (0.080 to 0.084) | 0.375 s (0.358 to 0.405) |
+| 30 epochs, lazy | device | 0.176 s (0.171 to 0.302) | 0.864 s (0.838 to 0.882) | 1.075 s (1.049 to 1.223) |
+| 30 epochs, lazy | host | 0.251 s (0.241 to 0.285) | 0.757 s (0.752 to 0.764) | 1.049 s (1.038 to 1.096) |
+
+Counters of the last run of each. Peak residency was 256 MiB in all six.
+
+| Case | Registered from | Page-locked | To host | To device | Evictions (clean) | Reloads |
+|---|---|---|---|---|---|---|
+| 3 epochs, lazy | device | 704 MiB | 704 MiB | 1728 MiB | 35 (24) | 27 |
+| 3 epochs, lazy | host | 768 MiB | 0 | 1792 MiB | 24 (24) | 28 |
+| 3 epochs, eager | device | 768 MiB | 704 MiB | 1728 MiB | 35 (24) | 27 |
+| 3 epochs, eager | host | 768 MiB | 0 | 1792 MiB | 24 (24) | 28 |
+| 30 epochs, lazy | device | 768 MiB | 768 MiB | 16896 MiB | 272 (260) | 264 |
+| 30 epochs, lazy | host | 768 MiB | 0 | 16896 MiB | 260 (260) | 264 |
+
+What this shows:
+
+- **The total does not change.** All three pairs are within 10% of each
+  other. In lazy mode what changes is where the time goes.
+- **Nothing is copied back to the host.** Registered from the host, a
+  read-only layer already has its host copy, so every eviction is clean.
+- **In lazy mode setup gets longer and the run shorter.** Setup locks a block
+  for all 12 layers instead of the 8 that registering from the device spills,
+  and goes from 0.17 to 0.25 s; four more 64 MiB blocks take about 0.07 s to
+  lock (0.19 to 0.21 s of page-locking per 704 or 768 MiB in these runs). (In
+  the 30-epoch pair the setup ranges overlap because one device run took
+  0.30 s.) Registered from the device, the run still has 3 layers (4 in 30
+  epochs) to spill for the first time, each needing a new block and a copy
+  out. Without that, the 3-epoch run drops from 0.143 to 0.079 s. At 30
+  epochs the drop, 0.864 to 0.757 s, is 12%, only just outside the variance.
+- **In eager mode nothing measurable changes.** The arena is locked in setup
+  either way, setup takes the same (0.255 against 0.250 s), and the 3 copies
+  out that remain in the device run are inside the variance (0.085 against
+  0.081 s).
+- **Starting with nothing on the device costs one more reload in 3 epochs**
+  (28 against 27) and none in 30.
+- **Registering from the host locks memory for every layer at once.** In lazy
+  mode, registering from the device locks only for the layers it has spilled:
+  704 MiB after 3 epochs, where one layer never leaves the device, and all
+  768 MiB after 30.
+
 ## Tile kernels
 
 `tilekernels` holds kernels written in cuTile Rust, each tested against a
@@ -635,6 +712,9 @@ What this shows:
   `TierError::WrongDType` if `T` is not the type the tensor was registered
   with. Tensors with no elements and tensors of rank 0 are still not
   supported.
+- `register_host` copies the data once more, from the caller's memory into a
+  page-locked block, and every tensor registered this way needs such a block,
+  including one that would never have been evicted.
 - A modified tensor is copied back ahead of time only alongside automatic
   prefetch or when `write_back` is called. An eviction forced by an access
   still waits for the copy, and rebuilding a reconstructible tensor is
