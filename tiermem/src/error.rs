@@ -12,8 +12,10 @@ pub enum TierError {
         could_evict: bool,
         snapshot: Snapshot,
     },
-    /// Recoverable: spilling a tensor would exceed the host RAM limit and no
-    /// clean copy is left to free. The tensor is still on the device.
+    /// Recoverable: spilling a tensor, or registering one from host memory,
+    /// would exceed the host RAM limit and no clean copy is left to free. A
+    /// tensor being spilled is still on the device; one being registered is
+    /// not registered.
     HostBudgetExceeded {
         requested_bytes: usize,
         host_bytes: usize,
@@ -28,6 +30,8 @@ pub enum TierError {
         stored: DTypeId,
         requested: DTypeId,
     },
+    /// The arguments do not describe a tensor. Nothing was changed.
+    InvalidArgument(String),
     /// Not recoverable by the manager: a CUDA or cutile operation failed.
     Device(cutile::error::Error),
 }
@@ -92,6 +96,7 @@ impl fmt::Display for TierError {
                 stored,
                 requested,
             } => write!(f, "tensor {id:?} holds {stored}, not {requested}"),
+            TierError::InvalidArgument(why) => write!(f, "invalid argument: {why}"),
             TierError::Device(e) => write!(f, "device error: {e}"),
         }
     }
