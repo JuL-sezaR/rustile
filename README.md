@@ -520,7 +520,9 @@ What this shows:
 single-threaded CPU loop in `f64` (`tilekernels/src/reference.rs`). The
 design, and the order they are built in, is in
 [docs/design/kernels.md](docs/design/kernels.md). The four kernels it was designed with are there: softmax, RMSNorm,
-embedding gather and a linear layer.
+embedding gather and a linear layer. The linear layer and gather also run on
+tensors the manager holds under a budget too small for all of them
+([`tiermem/tests/kernels.rs`](tiermem/tests/kernels.rs)).
 
 ### Softmax
 
@@ -764,7 +766,9 @@ What this shows:
   about 35%: one case of the RMSNorm run was 35% faster than another doing
   the same work, on the GPU and on the CPU alike. Only a case's own spread
   (min to max) is narrow.
-- The kernels do not run on tensors the manager holds yet.
+- Only the linear layer and gather have been run on tensors the manager
+  holds, and only in tests: softmax and RMSNorm have not, and no benchmark
+  runs these kernels on managed tensors.
 
 ## Building
 
