@@ -38,7 +38,7 @@ Rules for whoever implements a step:
 | 5 | Done: code, tests and README table. The tile sweep kept the default 64 × 64 × 32 (32 × 32 × 32 was 3% slower, 16³ and 64 × 64 × 64 about twice as slow). |
 | 6 | Done: code, tests, benchmark (no change, counters identical) and README, on `manager-any-dtype`. |
 | 7 | Done: code, tests, benchmark and README, on `register-host`. |
-| 8 | Not started. |
+| 8 | Done: `tiermem/tests/kernels.rs` and the README sentence, on `register-host`. Not yet reviewed. |
 
 ## State on 2026-11-13
 
