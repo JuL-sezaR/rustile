@@ -11,6 +11,8 @@ use std::time::Instant;
 pub enum EventKind {
     Admit,
     AdmitFailed,
+    /// A tensor registered from host memory, without touching the device.
+    AdmitHost,
     Evict {
         /// The contents were kept in host RAM rather than dropped.
         spilled: bool,
@@ -37,6 +39,7 @@ impl EventKind {
         match self {
             EventKind::Admit => "admit",
             EventKind::AdmitFailed => "admit_failed",
+            EventKind::AdmitHost => "admit_host",
             EventKind::Evict {
                 spilled: true,
                 copied: true,
