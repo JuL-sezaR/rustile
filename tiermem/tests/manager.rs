@@ -5,7 +5,7 @@ use cutile::prelude::*;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
-use tiermem::{Config, Hint, HostAlloc, Manager, Policy, TierError};
+use tiermem::{Config, EventKind, Hint, HostAlloc, Manager, Policy, TierError};
 
 const N: usize = 1024;
 const BYTES: usize = N * size_of::<f32>();
@@ -1488,4 +1488,235 @@ fn wrong_dtype_has_a_readable_message_and_is_not_recoverable() {
         .and_then(|u8_id| m.tensor::<cutile::half::bf16>(u8_id).map(|_| ()))
         .unwrap_err();
     assert_eq!(err.to_string(), "tensor TensorId(1) holds u8, not bf16");
+}
+
+// Registering from host memory.
+
+/// Registers `N` copies of `value` from host memory.
+fn from_host(m: &mut Manager, value: f32) -> tiermem::TensorId {
+    m.register_host(&[value; N], &[N], Hint::Evictable).unwrap()
+}
+
+#[test]
+fn register_host_does_not_touch_the_device() {
+    let mut m = manager(Policy::Strict);
+    let pressure = Rc::new(Cell::new(0));
+    let seen = pressure.clone();
+    m.on_pressure(move |_| seen.set(seen.get() + 1));
+    // Twice what the budget holds: nothing is on the device, so nothing fails.
+    let ids: Vec<_> = (0..6).map(|v| from_host(&mut m, v as f32)).collect();
+    let s = m.stats();
+    assert_eq!((s.resident_bytes, s.peak_resident_bytes), (0, 0));
+    assert_eq!((s.spilled_bytes, s.host_bytes), (6 * BYTES, 6 * BYTES));
+    assert_eq!(s.evictions, 0);
+    assert_eq!((s.bytes_to_host, s.bytes_to_device), (0, 0));
+    assert_eq!(pressure.get(), 0, "no pressure fires");
+    assert!(ids.iter().all(|&id| !m.is_resident(id)));
+}
+
+fn host_round_trip<T: Sample>() {
+    let values: Vec<T> = (0..6 * 7).map(T::sample).collect();
+    let bytes = size_of_val(&values[..]);
+    let mut m = Manager::new(Config::new(bytes, Policy::EvictLru));
+    let mut source = values.clone();
+    let a = m.register_host(&source, &[6, 7], Hint::Evictable).unwrap();
+    // The data was copied during the call: the caller's memory is free to go.
+    source.fill(T::zero());
+    drop(source);
+    assert_eq!(m.dtype(a).unwrap(), T::DTYPE);
+    assert_eq!(m.shape(a).unwrap(), &[6, 7]);
+
+    m.ensure_resident(&[a]).unwrap();
+    assert_eq!(m.tensor::<T>(a).unwrap().shape(), &[6, 7]);
+    assert_eq!(read_back::<T>(&m, a), values, "{:?}", T::DTYPE);
+    let s = m.stats();
+    assert_eq!(s.reloads, 1);
+    assert_eq!(s.bytes_to_device, bytes as u64);
+    assert_eq!((s.resident_bytes, s.spilled_bytes), (bytes, 0));
+}
+
+#[test]
+fn register_host_round_trip() {
+    host_round_trip::<f32>();
+    host_round_trip::<cutile::half::bf16>();
+}
+
+#[test]
+fn host_registered_tensor_evicts_cleanly() {
+    let mut m = Manager::new(Config::new(BYTES, Policy::EvictLru));
+    let a = from_host(&mut m, 7.0);
+    let b = from_host(&mut m, 1.0);
+    m.ensure_resident(&[a]).unwrap();
+    m.ensure_resident(&[b]).unwrap(); // evicts a
+    assert!(!m.is_resident(a));
+    let s = m.stats();
+    assert_eq!((s.evictions, s.clean_evictions), (1, 1));
+    assert_eq!(s.bytes_to_host, 0, "the block it came from is still good");
+    assert_eq!(s.host_bytes, 2 * BYTES);
+    assert!(contents(&mut m, a).iter().all(|&v| v == 7.0));
+}
+
+#[test]
+fn register_host_obeys_the_host_limit() {
+    for host_alloc in [HostAlloc::Lazy, HostAlloc::Eager] {
+        let mut m = Manager::new(Config {
+            host_limit_bytes: 2 * BYTES,
+            host_alloc,
+            ..Config::new(3 * BYTES, Policy::EvictLru)
+        });
+        from_host(&mut m, 0.0);
+        from_host(&mut m, 1.0);
+        let err = m
+            .register_host(&[2.0f32; N], &[N], Hint::Evictable)
+            .unwrap_err();
+        assert!(
+            matches!(err, TierError::HostBudgetExceeded { .. }),
+            "{host_alloc:?}: {err}"
+        );
+        assert!(err.is_recoverable(), "{host_alloc:?}");
+        assert_eq!(m.snapshot().entries.len(), 2, "{host_alloc:?}");
+        let s = m.stats();
+        assert_eq!(
+            (s.host_bytes, s.spilled_bytes, s.pinned_bytes),
+            (2 * BYTES, 2 * BYTES, 2 * BYTES),
+            "{host_alloc:?}"
+        );
+    }
+}
+
+#[test]
+fn register_host_frees_a_clean_copy_to_stay_under_the_host_limit() {
+    let mut m = Manager::new(Config {
+        host_limit_bytes: BYTES,
+        ..Config::new(2 * BYTES, Policy::EvictLru)
+    });
+    let a = from_host(&mut m, 7.0);
+    m.ensure_resident(&[a]).unwrap(); // a keeps its block as a clean copy
+    let b = from_host(&mut m, 1.0);
+    let s = m.stats();
+    assert_eq!(s.clean_copies_dropped, 1);
+    assert_eq!((s.host_bytes, s.spilled_bytes), (BYTES, BYTES));
+    assert!(m.is_resident(a));
+    assert!(contents(&mut m, b).iter().all(|&v| v == 1.0));
+    assert!(contents(&mut m, a).iter().all(|&v| v == 7.0));
+}
+
+#[test]
+fn a_host_registered_tensor_larger_than_the_budget_fails_at_access() {
+    let mut m = Manager::new(Config::new(BYTES, Policy::EvictLru));
+    let a = m
+        .register_host(&[1.0f32; 2 * N], &[2 * N], Hint::Evictable)
+        .unwrap();
+    let err = m.ensure_resident(&[a]).unwrap_err();
+    assert!(matches!(err, TierError::BudgetExceeded { .. }), "{err}");
+    assert_eq!(m.snapshot().entries.len(), 1, "still registered");
+}
+
+#[test]
+fn a_pinned_tensor_registered_from_host_stays_once_loaded() {
+    let mut m = Manager::new(Config::new(BYTES, Policy::EvictLru));
+    let pinned = m.register_host(&[7.0f32; N], &[N], Hint::Pinned).unwrap();
+    let other = from_host(&mut m, 1.0);
+    m.ensure_resident(&[pinned]).unwrap();
+    let err = m.ensure_resident(&[other]).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            TierError::BudgetExceeded {
+                could_evict: false,
+                ..
+            }
+        ),
+        "{err}"
+    );
+    assert!(m.is_resident(pinned));
+}
+
+#[test]
+fn register_host_is_traced() {
+    let mut m = manager(Policy::EvictLru);
+    let a = from_host(&mut m, 7.0);
+    let admitted: Vec<_> = m
+        .trace()
+        .events()
+        .iter()
+        .filter(|e| e.kind == EventKind::AdmitHost)
+        .map(|e| (e.id, e.bytes))
+        .collect();
+    assert_eq!(admitted, [(Some(a), BYTES)]);
+    assert!(
+        m.trace()
+            .to_chrome_json()
+            .contains(r#""name":"admit_host","ph":"X""#)
+    );
+}
+
+#[test]
+fn register_host_rejects_bad_arguments() {
+    let mut m = manager(Policy::EvictLru);
+    let six = [0.0f32; 6];
+    let cases: [(&[f32], &[usize], &str); 5] = [
+        (&six, &[2, 2], "fewer elements than the data"),
+        (&six, &[2, 4], "more elements than the data"),
+        (&[], &[0], "empty data"),
+        (&[], &[2, 3], "empty data under a shape"),
+        (&six, &[usize::MAX, 2], "a product that overflows"),
+    ];
+    for (data, shape, what) in cases {
+        let err = m.register_host(data, shape, Hint::Evictable).unwrap_err();
+        assert!(
+            matches!(err, TierError::InvalidArgument(_)),
+            "{what}: {err}"
+        );
+        assert!(!err.is_recoverable(), "{what}");
+    }
+    let err = m.register_host(&six, &[2, 2], Hint::Evictable).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "invalid argument: shape [2, 2] does not hold the 6 elements of data"
+    );
+    assert!(m.snapshot().entries.is_empty());
+    assert_eq!(m.stats().host_bytes, 0);
+}
+
+#[test]
+fn register_host_rejects_more_elements_than_a_tensor_holds() {
+    // With no host memory allowed nothing is page-locked or copied, so the
+    // zeroed vector below is never even read.
+    let mut m = Manager::new(Config {
+        host_limit_bytes: 0,
+        ..Config::new(3 * BYTES, Policy::EvictLru)
+    });
+    // cutile holds tensor dimensions as `i32`.
+    let most = i32::MAX as usize;
+    let data = vec![0u8; most + 1];
+    for shape in [&[most + 1][..], &[65_536, 32_768]] {
+        let err = m.register_host(&data, shape, Hint::Evictable).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "invalid argument: data has 2147483648 elements; a tensor holds at most 2147483647",
+            "{shape:?}"
+        );
+    }
+    // The largest tensor is not refused for its size: it gets as far as
+    // asking for host memory.
+    let err = m
+        .register_host(&data[..most], &[most], Hint::Evictable)
+        .unwrap_err();
+    assert!(matches!(err, TierError::HostBudgetExceeded { .. }), "{err}");
+    assert!(m.snapshot().entries.is_empty());
+}
+
+#[test]
+fn host_registered_tensors_can_be_prefetched() {
+    let mut m = Manager::new(Config::new(3 * BIG, Policy::EvictLru));
+    let a = m
+        .register_host(&vec![7.0f32; BIG_N], &[BIG_N], Hint::Evictable)
+        .unwrap();
+    assert_eq!(m.prefetch(&[a]).unwrap(), 1);
+    let s = m.stats();
+    assert_eq!((s.prefetches, s.resident_bytes), (1, BIG));
+    m.ensure_resident(&[a]).unwrap();
+    assert_eq!(m.stats().reloads, 1);
+    assert!(contents(&mut m, a).iter().all(|&v| v == 7.0));
 }

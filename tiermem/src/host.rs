@@ -14,8 +14,9 @@
 //!   request fits the free space but not any one piece.
 //!
 //! The pool hands out bytes, not elements, so tensors of every element type
-//! share it. Blocks are packed without padding: they are only ever the
-//! source or destination of a driver copy, which needs no alignment.
+//! share it. Blocks are packed without padding: they are only ever read or
+//! written as bytes, by a driver copy or by [`HostBlock::fill_from`], which
+//! need no alignment.
 
 use cutile::cuda_core::{Device, DriverError, sys};
 use std::ptr::NonNull;
@@ -312,7 +313,8 @@ impl HostPool {
 /// one tensor. Dropping it gives the range back to the pool.
 ///
 /// The memory starts out uninitialized; a block is only made reachable as a
-/// tensor's host copy once the device has filled it.
+/// tensor's host copy once the device or [`HostBlock::fill_from`] has filled
+/// it.
 pub(crate) struct HostBlock {
     ptr: NonNull<u8>,
     bytes: usize,
@@ -335,6 +337,22 @@ impl HostBlock {
     /// host side of a driver copy, never to read or write a `T` directly.
     pub(crate) fn as_ptr<T>(&self) -> *mut T {
         self.ptr.as_ptr().cast()
+    }
+
+    /// Copies `bytes` into the block, which must be exactly as long.
+    pub(crate) fn fill_from(&mut self, bytes: &[u8]) {
+        assert_eq!(
+            bytes.len(),
+            self.bytes,
+            "the source and the block differ in size"
+        );
+        // SAFETY: the block is valid for writes of `self.bytes` bytes, which
+        // is the length of `bytes` (asserted above); an empty block has a
+        // dangling pointer, which a copy of nothing allows. A copy by the
+        // driver holds the block or a shared handle to it, so with `&mut
+        // self` none is reading or writing the range. The pool hands out no
+        // reference into its memory, so `bytes` cannot overlap it.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.ptr.as_ptr(), self.bytes) };
     }
 }
 

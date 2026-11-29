@@ -5,6 +5,7 @@
 //!       [--prefetch N] [--host-limit-mib N] [--host-alloc lazy|eager]
 //!       [--copy-streams N] [--work N] [--dirty] [--budget-mib N]
 //!       [--layers N] [--layer-mib N] [--epochs N] [--runs N] [--trace PATH]
+//!       [--register device|host]
 //!
 //! MODE is one of:
 //!   strict       no eviction: behaves like a GPU with only --budget-mib of memory
@@ -24,6 +25,12 @@
 //! one each (2, the default).
 //! --work N runs the kernel N times per layer, standing in for a heavier
 //! layer; this is the compute a prefetch can overlap with.
+//!
+//! --register host hands the layers to the manager from host memory
+//! (`Manager::register_host`), so nothing starts on the device; device (the
+//! default) creates each layer on the device and registers it there. The host
+//! vectors stand in for weights read from a file: they are built before the
+//! setup timer starts. Needs spill mode.
 //!
 //! --dirty marks each layer as written after it is used, the way a training
 //! step updates its weights, so every eviction has to copy it back to the
@@ -75,6 +82,13 @@ enum Mode {
     Rebuild,
 }
 
+/// Where a layer's contents are when it is handed to the manager.
+#[derive(Clone, Copy, PartialEq)]
+enum Register {
+    Device,
+    Host,
+}
+
 struct Args {
     mode: Mode,
     lookahead: bool,
@@ -89,6 +103,7 @@ struct Args {
     layer_mib: usize,
     epochs: usize,
     runs: usize,
+    register: Register,
     trace: Option<String>,
 }
 
@@ -107,6 +122,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Args {
         layer_mib: 64,
         epochs: 3,
         runs: 5,
+        register: Register::Device,
         trace: None,
     };
     while let Some(arg) = it.next() {
@@ -137,6 +153,13 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Args {
             "--layer-mib" => args.layer_mib = num("--layer-mib"),
             "--epochs" => args.epochs = num("--epochs"),
             "--runs" => args.runs = num("--runs"),
+            "--register" => {
+                args.register = match it.next().as_deref() {
+                    Some("device") => Register::Device,
+                    Some("host") => Register::Host,
+                    other => panic!("--register needs device or host, got {other:?}"),
+                }
+            }
             "--trace" => args.trace = Some(it.next().expect("--trace needs a path")),
             other => panic!("unknown argument {other:?}"),
         }
@@ -146,6 +169,10 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Args {
         "--prefetch needs --lookahead"
     );
     assert!(args.runs >= 1, "--runs needs at least 1");
+    assert!(
+        args.register == Register::Device || args.mode == Mode::Spill,
+        "--register host needs spill mode"
+    );
     if args.host_alloc == HostAlloc::Eager && args.host_limit_mib.is_none() {
         args.host_limit_mib = Some(args.layers * args.layer_mib);
     }
@@ -235,18 +262,31 @@ fn run_once(args: &Args, write_trace: bool) -> Result<Outcome, Box<dyn std::erro
     mgr.on_pressure(move |_| counter.set(counter.get() + 1));
     let n = args.layers as f32;
     let expected = (args.epochs * args.work) as f32 * n * (n + 1.0) / 2.0;
+    // The layers to register from the host; empty when they start on the
+    // device. Built before the setup timer starts, and kept until the run is
+    // over so that freeing them is not timed either: they stand in for weights
+    // read from a file.
+    let host_layers: Vec<Vec<f32>> = match args.register {
+        Register::Device => Vec::new(),
+        Register::Host => (0..args.layers)
+            .map(|i| vec![(i + 1) as f32; len])
+            .collect(),
+    };
 
     let start = Instant::now();
     let mut failure = None;
     let mut layers: Vec<TensorId> = Vec::with_capacity(args.layers);
     for i in 0..args.layers {
         let value = (i + 1) as f32;
-        let w = api::full(value, &[len]).sync()?;
-        let admitted = match args.mode {
-            Mode::Rebuild => mgr.register_reconstructible(w, Hint::Evictable, move || {
-                Ok(api::full(value, &[len]).sync()?)
-            }),
-            _ => mgr.register(w, Hint::Evictable),
+        let admitted = match (host_layers.get(i), args.mode) {
+            (Some(data), _) => mgr.register_host(data, &[len], Hint::Evictable),
+            (None, Mode::Rebuild) => {
+                let w = api::full(value, &[len]).sync()?;
+                mgr.register_reconstructible(w, Hint::Evictable, move || {
+                    Ok(api::full(value, &[len]).sync()?)
+                })
+            }
+            (None, _) => mgr.register(api::full(value, &[len]).sync()?, Hint::Evictable),
         };
         match admitted {
             Ok(id) => layers.push(id),
@@ -346,7 +386,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     println!(
-        "mode={}{}{}{}{} budget={} MiB working set={} MiB ({} x {} MiB) epochs={}",
+        "mode={}{}{}{}{}{} budget={} MiB working set={} MiB ({} x {} MiB) epochs={}",
         match args.mode {
             Mode::Strict => "strict",
             Mode::Spill => "spill",
@@ -363,6 +403,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             HostAlloc::Eager => " host-alloc=eager",
         },
         if args.dirty { " dirty" } else { "" },
+        match args.register {
+            Register::Device => "",
+            Register::Host => " register=host",
+        },
         args.budget_mib,
         args.layers * args.layer_mib,
         args.layers,
@@ -415,9 +459,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "page-locking    {}  for {} MiB ({})",
         summary(|o| o.stats.pin_time),
         last.stats.pinned_bytes / MIB,
-        match args.host_alloc {
-            HostAlloc::Lazy => "as first spilled",
-            HostAlloc::Eager => "one arena, up front",
+        match (args.host_alloc, args.register) {
+            (HostAlloc::Lazy, Register::Device) => "as first spilled",
+            (HostAlloc::Lazy, Register::Host) => "a block per layer, at registration",
+            (HostAlloc::Eager, _) => "one arena, up front",
         }
     );
     println!("counters of the last run:");
@@ -532,6 +577,36 @@ mod tests {
     }
 
     #[test]
+    fn layers_are_registered_from_the_device_by_default() {
+        assert!(args(&[]).register == Register::Device);
+    }
+
+    #[test]
+    fn register_is_read_from_the_command_line() {
+        assert!(args(&["spill", "--register", "host"]).register == Register::Host);
+        assert!(args(&["--register", "host", "spill"]).register == Register::Host);
+        assert!(args(&["rebuild", "--register", "device"]).register == Register::Device);
+    }
+
+    #[test]
+    #[should_panic(expected = "--register needs device or host")]
+    fn an_unknown_place_to_register_from_is_rejected() {
+        args(&["--register", "disk"]);
+    }
+
+    #[test]
+    #[should_panic(expected = "--register host needs spill mode")]
+    fn registering_from_the_host_is_rejected_with_rebuild() {
+        args(&["rebuild", "--register", "host"]);
+    }
+
+    #[test]
+    #[should_panic(expected = "--register host needs spill mode")]
+    fn registering_from_the_host_is_rejected_with_strict() {
+        args(&["strict", "--register", "host"]);
+    }
+
+    #[test]
     fn the_summary_of_an_odd_number_of_runs_takes_the_middle_one() {
         let summary = Summary::of(&ms(&[40, 10, 30, 20, 500]));
         assert_eq!(summary.median, Duration::from_millis(30));
@@ -581,6 +656,32 @@ mod tests {
         assert!(outcome.failure.is_some());
         assert!(path.exists(), "the trace the output names was written");
         std::fs::remove_file(&path).unwrap();
+    }
+
+    /// Room for one 1 MiB layer in host memory and for both on the device, so
+    /// only a registration from the host can fail, at the second layer. The
+    /// workload does not run.
+    #[test]
+    fn registering_from_the_host_takes_host_memory_for_every_layer() {
+        let args = args(&[
+            "spill",
+            "--register",
+            "host",
+            "--layers",
+            "2",
+            "--layer-mib",
+            "1",
+            "--host-limit-mib",
+            "1",
+            "--budget-mib",
+            "8",
+        ]);
+        let outcome = run_once(&args, false).unwrap();
+        let failure = outcome
+            .failure
+            .expect("the second layer finds no host memory");
+        assert!(failure.contains("FAILED admitting layer 1"), "{failure}");
+        assert!(failure.contains("host budget exceeded"), "{failure}");
     }
 
     #[test]

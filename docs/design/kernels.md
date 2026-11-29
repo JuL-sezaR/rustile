@@ -37,7 +37,8 @@ Rules for whoever implements a step:
 | 4 | Done: code, tests and README table. |
 | 5 | Done: code, tests and README table. The tile sweep kept the default 64 × 64 × 32 (32 × 32 × 32 was 3% slower, 16³ and 64 × 64 × 64 about twice as slow). |
 | 6 | Done: code, tests, benchmark (no change, counters identical) and README, on `manager-any-dtype`. |
-| 7 to 8 | Not started. |
+| 7 | Done: code, tests, benchmark and README, on `register-host`. |
+| 8 | Done: `tiermem/tests/kernels.rs` and the README sentence, on `register-host`. Reviewed with step 7 on 2026-11-29; the one fix required is in (step 7's element limit). |
 
 ## State on 2026-11-13
 
@@ -875,6 +876,9 @@ pub fn register_host<T: DType>(&mut self, data: &[T], shape: &[usize], hint: Hin
   device.
 - New error `TierError::InvalidArgument(String)`, not recoverable, when the
   product of `shape` is not `data.len()` or `data` is empty.
+  **Added after review:** also when `data` has more than `i32::MAX` elements.
+  cutile 0.4 holds tensor dimensions as `i32`, and the 1-D allocation of a
+  reload panics above that and leaks the device memory it allocated.
 - The byte copy lives in one new method, `HostBlock::fill_from(&mut self,
   bytes: &[u8])` in `host.rs` (it asserts equal lengths), and `register_host`
   views `data` as bytes with `slice::from_raw_parts(data.as_ptr().cast::<u8>(),
@@ -901,6 +905,9 @@ Tests added to `tiermem/tests/manager.rs`:
   has two entries. Run for `HostAlloc::Lazy` and `HostAlloc::Eager`.
 - `register_host_rejects_bad_arguments`: wrong shape product and empty data
   give `InvalidArgument`.
+- `register_host_rejects_more_elements_than_a_tensor_holds` (added after
+  review): `i32::MAX + 1` elements give `InvalidArgument`, and `i32::MAX` get
+  as far as asking for host memory.
 - `host_registered_tensors_can_be_prefetched`: `prefetch(&[id])` starts the
   load and a later `ensure_resident` finds it.
 - `fill_from` has no unit test of its own, because blocks only come from a

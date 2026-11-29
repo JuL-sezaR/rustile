@@ -1,10 +1,12 @@
 //! Workload-aware GPU memory tiering.
 //!
-//! A [`Manager`] owns a set of registered device tensors, of any element type,
-//! and keeps their total size in bytes under a VRAM budget. Each tensor carries
-//! a [`Hint`] saying how costly it is to evict. When an admission or reload would exceed the budget, the
-//! manager evicts lower-priority tensors first (spilling them to host RAM, or
-//! dropping them if they can be rebuilt) instead of failing.
+//! A [`Manager`] owns a set of registered tensors, of any element type, and
+//! keeps the total size in bytes of those on the device under a VRAM budget.
+//! A tensor is registered from the device ([`Manager::register`]) or from host
+//! memory ([`Manager::register_host`]). Each carries a [`Hint`] saying how
+//! costly it is to evict. When an admission or reload would exceed the budget,
+//! the manager evicts lower-priority tensors first (spilling them to host RAM,
+//! or dropping them if they can be rebuilt) instead of failing.
 //!
 //! The budget is *logical*: it is the manager's own accounting of the bytes it
 //! has admitted, not a reading of the driver's free-memory counter. That makes
@@ -38,6 +40,7 @@ use host::{HostBlock, HostPool};
 use std::any::TypeId;
 use std::cmp::Reverse;
 use std::collections::{HashMap, VecDeque};
+use std::slice;
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
@@ -421,6 +424,84 @@ impl Manager {
         );
         self.add_resident(bytes);
         self.trace.span(EventKind::Admit, Some(id), bytes, start);
+        Ok(id)
+    }
+
+    /// Registers a tensor whose contents are in host memory, without touching
+    /// the device. The tensor starts spilled: the first
+    /// [`Manager::ensure_resident`] or prefetch copies it to the device, and
+    /// from then on it is like any tensor whose contents are spilled.
+    ///
+    /// `data` is the tensor in row-major order. It is copied once into
+    /// page-locked memory and can be dropped when the call returns. That
+    /// memory counts against [`Config::host_limit_bytes`]: clean copies of
+    /// resident tensors are freed to make room, and if that is not enough this
+    /// returns [`TierError::HostBudgetExceeded`] and registers nothing. The
+    /// device budget is not checked here, so a tensor larger than the budget
+    /// registers and fails when it is first made resident.
+    ///
+    /// Returns [`TierError::InvalidArgument`] if `data` is empty or has more
+    /// than `i32::MAX` elements, or if `shape` does not hold exactly
+    /// `data.len()` elements.
+    pub fn register_host<T: DType>(
+        &mut self,
+        data: &[T],
+        shape: &[usize],
+        hint: Hint,
+    ) -> Result<TensorId, TierError> {
+        if data.is_empty() {
+            return Err(TierError::InvalidArgument("data is empty".into()));
+        }
+        // cutile holds tensor dimensions as `i32`. A reload allocates a 1-D
+        // tensor of `data.len()` elements, which above that panics and leaks
+        // the device memory it has just allocated.
+        if i32::try_from(data.len()).is_err() {
+            return Err(TierError::InvalidArgument(format!(
+                "data has {} elements; a tensor holds at most {}",
+                data.len(),
+                i32::MAX
+            )));
+        }
+        let elements = shape.iter().try_fold(1usize, |n, &d| n.checked_mul(d));
+        if elements != Some(data.len()) {
+            return Err(TierError::InvalidArgument(format!(
+                "shape {shape:?} does not hold the {} elements of data",
+                data.len()
+            )));
+        }
+        let start = self.trace.now();
+        self.reserve_host()?;
+        let stream = self.stream_to_host()?;
+        let bytes = size_of_val(data);
+        let mut host = self.alloc_host(bytes, &stream, true)?;
+        // SAFETY: the pointer and length cover exactly the memory of `data`,
+        // which stays borrowed while the view is used. `DType` is the trait of
+        // primitive element types, and every type cutile implements it for is
+        // a primitive or a `repr(transparent)` wrapper of one, so there is no
+        // padding: every byte is initialized.
+        let view = unsafe { slice::from_raw_parts(data.as_ptr().cast::<u8>(), bytes) };
+        host.fill_from(view);
+        let id = TensorId(self.next_id);
+        self.next_id += 1;
+        self.clock += 1;
+        self.entries.insert(
+            id,
+            Entry {
+                hint,
+                backing: ErasedBacking::Spill,
+                ops: ops::<T>(),
+                bytes,
+                shape: shape.to_vec(),
+                location: Location::Host(Arc::new(host)),
+                clean_copy: None,
+                save: None,
+                last_use: self.clock,
+            },
+        );
+        self.stats.spilled_bytes += bytes;
+        self.stats.host_bytes += bytes;
+        self.trace
+            .span(EventKind::AdmitHost, Some(id), bytes, start);
         Ok(id)
     }
 
