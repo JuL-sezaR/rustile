@@ -448,8 +448,9 @@ into a page-locked block and can be dropped when the call returns. The block
 counts against the host limit: clean copies are given up to make room, and if
 that is not enough the call returns `HostBudgetExceeded` and registers
 nothing. The device budget is not checked at registration, so a tensor larger
-than the budget fails when it is first made resident. Empty data, or a shape
-that does not hold exactly `data.len()` elements, is `InvalidArgument`.
+than the budget fails when it is first made resident. Empty data, more than
+`i32::MAX` elements, or a shape that does not hold exactly `data.len()`
+elements is `InvalidArgument`.
 
 `--register host` makes the benchmark hand its layers to the manager this
 way. The default, `--register device`, creates each layer on the device and
@@ -503,10 +504,11 @@ What this shows:
   epochs) to spill for the first time, each needing a new block and a copy
   out. Without that, the 3-epoch run drops from 0.143 to 0.079 s. At 30
   epochs the drop, 0.864 to 0.757 s, is 12%, only just outside the variance.
-- **In eager mode nothing measurable changes.** The arena is locked in setup
+- **In eager mode no time changes measurably.** The arena is locked in setup
   either way, setup takes the same (0.255 against 0.250 s), and the 3 copies
   out that remain in the device run are inside the variance (0.085 against
-  0.081 s).
+  0.081 s). The counters still change: nothing is copied to the host,
+  evictions fall from 35 to 24 and reloads rise from 27 to 28.
 - **Starting with nothing on the device costs one more reload in 3 epochs**
   (28 against 27) and none in 30.
 - **Registering from the host locks memory for every layer at once.** In lazy
@@ -717,6 +719,15 @@ What this shows:
 - `register_host` copies the data once more, from the caller's memory into a
   page-locked block, and every tensor registered this way needs such a block,
   including one that would never have been evicted.
+- `register_host` takes at most `i32::MAX` elements in one tensor: cutile 0.4
+  holds tensor dimensions as `i32`.
+- Under a host limit, `register_host` can succeed and leave tensors that
+  cannot be loaded. It takes the clean copies of resident tensors to make
+  room, so evicting one of those needs a new copy. If the limit is then full,
+  `ensure_resident` of a tensor on the host returns `HostBudgetExceeded` until
+  something is unregistered. Loading needs host room for what cannot be on the
+  device plus one more tensor (see "Host memory limit"), and registration does
+  not check for it.
 - A modified tensor is copied back ahead of time only alongside automatic
   prefetch or when `write_back` is called. An eviction forced by an access
   still waits for the copy, and rebuilding a reconstructible tensor is
