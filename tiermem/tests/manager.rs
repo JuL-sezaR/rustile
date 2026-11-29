@@ -1680,6 +1680,34 @@ fn register_host_rejects_bad_arguments() {
 }
 
 #[test]
+fn register_host_rejects_more_elements_than_a_tensor_holds() {
+    // With no host memory allowed nothing is page-locked or copied, so the
+    // zeroed vector below is never even read.
+    let mut m = Manager::new(Config {
+        host_limit_bytes: 0,
+        ..Config::new(3 * BYTES, Policy::EvictLru)
+    });
+    // cutile holds tensor dimensions as `i32`.
+    let most = i32::MAX as usize;
+    let data = vec![0u8; most + 1];
+    for shape in [&[most + 1][..], &[65_536, 32_768]] {
+        let err = m.register_host(&data, shape, Hint::Evictable).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "invalid argument: data has 2147483648 elements; a tensor holds at most 2147483647",
+            "{shape:?}"
+        );
+    }
+    // The largest tensor is not refused for its size: it gets as far as
+    // asking for host memory.
+    let err = m
+        .register_host(&data[..most], &[most], Hint::Evictable)
+        .unwrap_err();
+    assert!(matches!(err, TierError::HostBudgetExceeded { .. }), "{err}");
+    assert!(m.snapshot().entries.is_empty());
+}
+
+#[test]
 fn host_registered_tensors_can_be_prefetched() {
     let mut m = Manager::new(Config::new(3 * BIG, Policy::EvictLru));
     let a = m

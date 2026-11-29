@@ -440,8 +440,9 @@ impl Manager {
     /// device budget is not checked here, so a tensor larger than the budget
     /// registers and fails when it is first made resident.
     ///
-    /// Returns [`TierError::InvalidArgument`] if `data` is empty or `shape`
-    /// does not hold exactly `data.len()` elements.
+    /// Returns [`TierError::InvalidArgument`] if `data` is empty or has more
+    /// than `i32::MAX` elements, or if `shape` does not hold exactly
+    /// `data.len()` elements.
     pub fn register_host<T: DType>(
         &mut self,
         data: &[T],
@@ -450,6 +451,16 @@ impl Manager {
     ) -> Result<TensorId, TierError> {
         if data.is_empty() {
             return Err(TierError::InvalidArgument("data is empty".into()));
+        }
+        // cutile holds tensor dimensions as `i32`. A reload allocates a 1-D
+        // tensor of `data.len()` elements, which above that panics and leaks
+        // the device memory it has just allocated.
+        if i32::try_from(data.len()).is_err() {
+            return Err(TierError::InvalidArgument(format!(
+                "data has {} elements; a tensor holds at most {}",
+                data.len(),
+                i32::MAX
+            )));
         }
         let elements = shape.iter().try_fold(1usize, |n, &d| n.checked_mul(d));
         if elements != Some(data.len()) {
