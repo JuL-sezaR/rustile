@@ -8,6 +8,10 @@ description = "Workload-aware GPU memory tiering: residency hints, VRAM budgets,
 [dependencies]
 cutile.workspace = true
 
+# tests/kernels.rs runs the kernels on tensors the manager holds.
+[dev-dependencies]
+tilekernels = { path = "../tilekernels" }
+
 # The benchmark's argument parsing and run summary have unit tests.
 [[example]]
 name = "overbudget"
