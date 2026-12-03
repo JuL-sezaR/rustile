@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["vecadd", "tiermem", "tilekernels"]
+members = ["vecadd", "tiermem", "tilekernels", "weights"]
 
 [workspace.package]
 edition = "2024"
