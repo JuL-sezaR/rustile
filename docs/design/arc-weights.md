@@ -21,10 +21,10 @@ Work is on the branch `arc-weights`.
 
 | Step | State |
 |---|---|
-| 12 | Not started. |
-| 13 | Not started. |
-| 14 | Not started. |
-| 15 | Not started. |
+| 12 | Done: the `weights` crate, `read_header`, the conversion, the header tests and the CI line. |
+| 13 | Done: `load_file` with rollback and its six tests. |
+| 14 | Done: `weights::arc` and the ignored real-file test, which passed on 2026-12-03 (commit `2a53353`). Two additions to the spec: tests of `arc::load` on small files (the layer prefix and rollback across files), and the walk also checks the vision tower and the routing heads, so all 581 registered tensors (and F64, I64, U8, which only the routing heads hold) are compared with the file. |
+| 15 | Done: README section "Loading safetensors files", crate row, Limitations, and a comment on issue #4. |
 
 ## Decisions (made 2026-12-03 with a four-voice council; do not reopen)
 
