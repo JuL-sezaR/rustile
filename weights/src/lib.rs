@@ -139,7 +139,9 @@ pub struct LoadedTensor {
 /// registered, so the extra host memory used is about twice the largest
 /// tensor. An unsupported element type is found before anything is
 /// registered. On any later error, the tensors this call registered are
-/// unregistered again; tensors registered before the call are untouched.
+/// unregistered again, and [`Manager::release_host_memory`] unlocks the host
+/// memory they held (with `HostAlloc::Lazy`; it also unlocks any other block
+/// that held nothing). Tensors registered before the call are untouched.
 pub fn load_file(
     mgr: &mut Manager,
     path: &Path,
@@ -159,6 +161,7 @@ pub fn load_file(
             }),
             Err(e) => {
                 unregister_all(mgr, &loaded);
+                mgr.release_host_memory();
                 return Err(e);
             }
         }
@@ -200,7 +203,8 @@ fn register_bytes(
         Element::F32 => mgr.register_host(&convert::<f32>(bytes), shape, hint),
         Element::F64 => mgr.register_host(&convert::<f64>(bytes), shape, hint),
         Element::I64 => mgr.register_host(&convert::<i64>(bytes), shape, hint),
-        Element::U8 => mgr.register_host(&convert::<u8>(bytes), shape, hint),
+        // Already the values: no conversion, no second copy.
+        Element::U8 => mgr.register_host(bytes, shape, hint),
     }
 }
 
