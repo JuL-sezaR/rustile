@@ -1817,3 +1817,74 @@ fn host_registered_tensors_can_be_prefetched() {
     assert_eq!(m.stats().reloads, 1);
     assert!(contents(&mut m, a).iter().all(|&v| v == 7.0));
 }
+
+// Giving page-locked memory back.
+
+#[test]
+fn release_host_memory_unlocks_only_unused_blocks() {
+    let mut m = manager(Policy::EvictLru);
+    // a is resident with its block as a clean copy; b is spilled into a
+    // block of its own.
+    let [a, b, ..] = reloaded_spill(&mut m);
+    assert_eq!(m.stats().pinned_bytes, 2 * BYTES);
+    assert_eq!(m.release_host_memory(), 0, "both blocks hold contents");
+    assert_eq!(m.stats().pinned_bytes, 2 * BYTES);
+
+    m.unregister::<f32>(b).unwrap(); // frees b's block
+    m.tensor_mut::<f32>(a).unwrap(); // a's clean copy goes
+    assert_eq!(m.stats().host_bytes, 0);
+    assert_eq!(m.release_host_memory(), 2 * BYTES);
+    assert_eq!(m.stats().pinned_bytes, 0);
+    assert_eq!(m.release_host_memory(), 0, "nothing is left to release");
+}
+
+#[test]
+fn memory_released_is_locked_again_when_needed() {
+    let mut m = manager(Policy::EvictLru);
+    let [a, b, c, _] = reloaded_spill(&mut m);
+    m.unregister::<f32>(b).unwrap();
+    m.tensor_mut::<f32>(a).unwrap();
+    assert_eq!(m.release_host_memory(), 2 * BYTES);
+    let released = m.stats();
+    assert_eq!(released.pinned_bytes, 0);
+
+    // c is the least recently used of a, c and d, so it is spilled, into a
+    // block that has to be locked again.
+    m.register(tensor(9.0), Hint::Evictable).unwrap();
+    assert!(!m.is_resident(c));
+    let s = m.stats();
+    assert_eq!(s.pinned_bytes, BYTES);
+    assert!(s.pin_time > released.pin_time, "the block was locked again");
+    assert!(contents(&mut m, c).iter().all(|&v| v == 2.0));
+}
+
+#[test]
+fn release_host_memory_keeps_the_eager_arena() {
+    let mut m = Manager::new(Config {
+        host_alloc: HostAlloc::Eager,
+        host_limit_bytes: 4 * BYTES,
+        ..Config::new(3 * BYTES, Policy::EvictLru)
+    });
+    let [_, b, c, _] = reloaded_spill(&mut m);
+    m.unregister::<f32>(b).unwrap();
+    assert_eq!(m.release_host_memory(), 0);
+    assert_eq!(m.stats().pinned_bytes, 4 * BYTES, "the arena stays locked");
+    m.register(tensor(9.0), Hint::Evictable).unwrap(); // spills c
+    assert!(!m.is_resident(c));
+    assert!(contents(&mut m, c).iter().all(|&v| v == 2.0));
+    assert_eq!(m.stats().pinned_bytes, 4 * BYTES);
+}
+
+#[test]
+fn release_host_memory_keeps_the_block_of_a_write_back() {
+    let mut m = Manager::new(Config::new(2 * BIG, Policy::EvictLru));
+    let a = m
+        .register(api::full(7.0f32, &[BIG_N]).sync().unwrap(), Hint::Evictable)
+        .unwrap();
+    assert_eq!(m.write_back(&[a]).unwrap(), 1);
+    // In flight or finished, the block holds a's contents either way.
+    assert_eq!(m.release_host_memory(), 0);
+    assert_eq!(m.stats().pinned_bytes, BIG);
+    m.tensor_mut::<f32>(a).unwrap(); // waits for the copy, then drops it
+    assert_eq!(m.release_host_memory(), BIG);
+}

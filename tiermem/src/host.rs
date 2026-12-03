@@ -299,6 +299,22 @@ impl HostPool {
         true
     }
 
+    /// Unlocks every chunk with no block in use, and returns the bytes
+    /// unlocked. A block that a copy is still using is in use, so its chunk is
+    /// kept.
+    pub(crate) fn release_unused(&self) -> usize {
+        let mut inner = lock(&self.0);
+        let before = inner.pinned_bytes;
+        while let Some(index) = inner
+            .chunks
+            .iter()
+            .position(|chunk| chunk.free.is_whole(chunk.bytes))
+        {
+            inner.unpin(index);
+        }
+        before - inner.pinned_bytes
+    }
+
     /// Bytes page-locked, in use or not.
     pub(crate) fn pinned_bytes(&self) -> usize {
         lock(&self.0).pinned_bytes

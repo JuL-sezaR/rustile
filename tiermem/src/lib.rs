@@ -721,6 +721,22 @@ impl Manager {
             .expect("the type was checked above"))
     }
 
+    /// Unlocks page-locked host memory that holds nothing, and returns how
+    /// many bytes were unlocked. With [`HostAlloc::Lazy`], that is every
+    /// block whose tensor was unregistered, written to, or lost its clean
+    /// copy. With [`HostAlloc::Eager`] it does nothing and returns 0: the
+    /// arena is locked once and kept, which is what eager allocation is for.
+    ///
+    /// It does not wait for copies in flight: a block a copy is using is in
+    /// use. A later spill or registration from host memory locks a new block
+    /// as usual.
+    pub fn release_host_memory(&mut self) -> usize {
+        if self.config.host_alloc == HostAlloc::Eager {
+            return 0;
+        }
+        self.host_pool.release_unused()
+    }
+
     pub fn is_resident(&self, id: TensorId) -> bool {
         self.entries.get(&id).is_some_and(Entry::is_resident)
     }
