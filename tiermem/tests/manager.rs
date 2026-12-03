@@ -1888,3 +1888,111 @@ fn release_host_memory_keeps_the_block_of_a_write_back() {
     m.tensor_mut::<f32>(a).unwrap(); // waits for the copy, then drops it
     assert_eq!(m.release_host_memory(), BIG);
 }
+
+// Cost-aware eviction for accesses (`Config::free_victim_slack`).
+
+/// Three resident tensors that fill a `3 * BYTES` budget, and a fourth on the
+/// host: `a` and `c` were registered from the device and never spilled, so
+/// evicting either needs a copy to the host; `b` was registered from the host
+/// and loaded, so it keeps a clean copy and is free to evict; `d` is on the
+/// host. Returns `[a, b, c, d]`. Nothing is declared yet.
+fn slack_setup(m: &mut Manager, b_hint: Hint) -> [tiermem::TensorId; 4] {
+    let a = m.register(tensor(1.0), Hint::Evictable).unwrap();
+    let b = m.register_host(&[2.0f32; N], &[N], b_hint).unwrap();
+    m.ensure_resident(&[b]).unwrap();
+    let c = m.register(tensor(3.0), Hint::Evictable).unwrap();
+    let d = from_host(m, 4.0);
+    assert!(m.is_resident(a) && m.is_resident(b) && m.is_resident(c));
+    assert_eq!(m.stats().bytes_to_host, 0);
+    [a, b, c, d]
+}
+
+fn slack_manager(policy: Policy, slack: usize) -> Manager {
+    Manager::new(Config {
+        free_victim_slack: slack,
+        ..Config::new(3 * BYTES, policy)
+    })
+}
+
+#[test]
+fn free_victim_slack_evicts_a_nearer_clean_tensor() {
+    let mut m = slack_manager(Policy::EvictLookahead, 1);
+    let [a, b, c, d] = slack_setup(&mut m, Hint::Evictable);
+    // After d, a is needed last (position 3) and b one position sooner (2).
+    // a needs a copy and b does not, and 3 - 2 is within the slack of 1.
+    m.expect_accesses(&[d, c, b, a]).unwrap();
+    m.ensure_resident(&[d]).unwrap();
+    assert!(!m.is_resident(b), "the clean tensor went");
+    assert!(m.is_resident(a));
+    let s = m.stats();
+    assert_eq!(s.bytes_to_host, 0, "nothing was copied to the host");
+    assert_eq!((s.evictions, s.clean_evictions), (1, 1));
+    assert_eq!(s.free_victims_chosen, 1);
+}
+
+#[test]
+fn free_victim_slack_zero_keeps_the_policy_order() {
+    let mut m = slack_manager(Policy::EvictLookahead, 0);
+    let [a, b, c, d] = slack_setup(&mut m, Hint::Evictable);
+    // The policy's choice, a, needed farthest away, is evicted and copied.
+    m.expect_accesses(&[d, c, b, a]).unwrap();
+    m.ensure_resident(&[d]).unwrap();
+    assert!(!m.is_resident(a));
+    assert!(m.is_resident(b));
+    let s = m.stats();
+    assert_eq!(s.bytes_to_host, BYTES as u64);
+    assert_eq!(s.free_victims_chosen, 0);
+}
+
+#[test]
+fn free_victim_slack_respects_the_distance() {
+    let mut m = slack_manager(Policy::EvictLookahead, 1);
+    let [a, b, c, d] = slack_setup(&mut m, Hint::Evictable);
+    // a is at position 3, c at 2 and b at 1. c needs a copy, so it is no
+    // better than a, and b is 2 positions sooner, beyond the slack of 1.
+    m.expect_accesses(&[d, b, c, a]).unwrap();
+    m.ensure_resident(&[d]).unwrap();
+    assert!(!m.is_resident(a));
+    assert!(m.is_resident(b) && m.is_resident(c));
+    assert_eq!(m.stats().free_victims_chosen, 0);
+}
+
+#[test]
+fn free_victim_slack_respects_the_hint_rank() {
+    let mut m = slack_manager(Policy::EvictLookahead, 1);
+    let [a, b, c, d] = slack_setup(&mut m, Hint::Hot);
+    // b is one position nearer than a, and free, but Hot: an Evictable
+    // tensor is not traded for a Hot one. (c, the other Evictable one, needs
+    // a copy.)
+    m.expect_accesses(&[d, c, b, a]).unwrap();
+    m.ensure_resident(&[d]).unwrap();
+    assert!(!m.is_resident(a));
+    assert!(m.is_resident(b));
+    assert_eq!(m.stats().free_victims_chosen, 0);
+}
+
+#[test]
+fn free_victim_slack_does_not_trade_an_undeclared_victim_for_a_declared_one() {
+    let mut m = slack_manager(Policy::EvictLookahead, 1);
+    let [a, b, c, d] = slack_setup(&mut m, Hint::Evictable);
+    // a has no declared use, so it goes first; b is declared, so however
+    // close, it is not within the slack of "never".
+    m.expect_accesses(&[d, c, b]).unwrap();
+    m.ensure_resident(&[d]).unwrap();
+    assert!(!m.is_resident(a));
+    assert!(m.is_resident(b));
+    assert_eq!(m.stats().free_victims_chosen, 0);
+}
+
+#[test]
+fn free_victim_slack_is_ignored_without_lookahead() {
+    let mut m = slack_manager(Policy::EvictLru, 5);
+    let [a, b, c, d] = slack_setup(&mut m, Hint::Evictable);
+    // The same plan as the first test, but LRU evicts a, the least recently
+    // used, and the slack does not apply.
+    m.expect_accesses(&[d, c, b, a]).unwrap();
+    m.ensure_resident(&[d]).unwrap();
+    assert!(!m.is_resident(a));
+    assert!(m.is_resident(b));
+    assert_eq!(m.stats().free_victims_chosen, 0);
+}

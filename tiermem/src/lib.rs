@@ -146,6 +146,16 @@ pub struct Config {
     /// reload and a copy to the host can be in flight together; 1 runs every
     /// copy one after another on a single stream.
     pub copy_streams: usize,
+    /// For [`Policy::EvictLookahead`]: when making room for an access (or
+    /// for [`Manager::prefetch`]), and the tensor the policy would evict
+    /// first would need a copy to the host, evict instead the first tensor
+    /// in the policy's order that is free to evict (it has a host copy or
+    /// can be rebuilt) and whose next declared use is at most this many
+    /// positions sooner. Only tensors of the same hint rank are considered,
+    /// and a tensor with no declared use is traded only for another with
+    /// none. Zero, the default, keeps the policy's order. Automatic prefetch
+    /// is not affected: it evicts only tensors that are free to evict anyway.
+    pub free_victim_slack: usize,
     pub policy: Policy,
 }
 
@@ -162,6 +172,7 @@ impl Config {
             host_alloc: HostAlloc::Lazy,
             prefetch_depth: 0,
             copy_streams: 2,
+            free_victim_slack: 0,
             policy,
         }
     }
@@ -203,6 +214,9 @@ pub struct Stats {
     /// Copies to the host started ahead of eviction, by
     /// [`Manager::write_back`] or alongside an automatic prefetch.
     pub write_backs: u64,
+    /// Evictions for an access where [`Config::free_victim_slack`] chose a
+    /// tensor that was free to evict over the policy's first choice.
+    pub free_victims_chosen: u64,
     pub bytes_to_host: u64,
     pub bytes_to_device: u64,
 }
@@ -802,7 +816,8 @@ impl Manager {
             return Ok(Room::Blocked { could_evict: false });
         }
         while self.stats.resident_bytes + bytes > self.config.budget_bytes {
-            let Some(&(victim, next_use)) = self.victims(protect).first() else {
+            let victims = self.victims(protect);
+            let Some(&(first, next_use)) = victims.first() else {
                 return Ok(Room::Blocked { could_evict: false });
             };
             if self.config.policy == Policy::Strict {
@@ -811,9 +826,48 @@ impl Manager {
             if keep_before.is_some_and(|pos| next_use <= pos) {
                 return Ok(Room::Blocked { could_evict: true });
             }
+            let victim = self.cost_aware_victim(&victims, keep_before)?;
+            if victim != first {
+                self.stats.free_victims_chosen += 1;
+            }
             self.evict(victim)?;
         }
         Ok(Room::Made)
+    }
+
+    /// The tensor to evict from `victims` (in the policy's order, not empty):
+    /// the first one, unless it needs a copy to the host and
+    /// [`Config::free_victim_slack`] allows a nearer one that is free to
+    /// evict instead.
+    fn cost_aware_victim(
+        &mut self,
+        victims: &[(TensorId, usize)],
+        keep_before: Option<usize>,
+    ) -> Result<TensorId, TierError> {
+        let (first, first_next) = victims[0];
+        let slack = self.config.free_victim_slack;
+        if slack == 0
+            || self.config.policy != Policy::EvictLookahead
+            || self.evicts_for_free(first)?
+        {
+            return Ok(first);
+        }
+        let rank = self.entries[&first].hint.eviction_rank();
+        for &(victim, next) in &victims[1..] {
+            let near = if first_next == usize::MAX {
+                next == usize::MAX
+            } else {
+                next != usize::MAX && first_next.checked_sub(next).is_some_and(|d| d <= slack)
+            };
+            if near
+                && self.entries[&victim].hint.eviction_rank() == rank
+                && !keep_before.is_some_and(|pos| next <= pos)
+                && self.evicts_for_free(victim)?
+            {
+                return Ok(victim);
+            }
+        }
+        Ok(first)
     }
 
     /// Like [`Self::try_make_room`], but never waits for a copy to the host:
