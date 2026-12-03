@@ -19,6 +19,7 @@
 //! need no alignment.
 
 use cutile::cuda_core::{Device, DriverError, sys};
+use std::mem::MaybeUninit;
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -339,8 +340,11 @@ impl HostBlock {
         self.ptr.as_ptr().cast()
     }
 
-    /// Copies `bytes` into the block, which must be exactly as long.
-    pub(crate) fn fill_from(&mut self, bytes: &[u8]) {
+    /// Copies `bytes` into the block, which must be exactly as long. The bytes
+    /// may include uninitialized ones (the padding of an element type): they
+    /// are only ever copied, by this and by the driver, never read as `u8` on
+    /// the host.
+    pub(crate) fn fill_from(&mut self, bytes: &[MaybeUninit<u8>]) {
         assert_eq!(
             bytes.len(),
             self.bytes,
@@ -352,7 +356,13 @@ impl HostBlock {
         // driver holds the block or a shared handle to it, so with `&mut
         // self` none is reading or writing the range. The pool hands out no
         // reference into its memory, so `bytes` cannot overlap it.
-        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.ptr.as_ptr(), self.bytes) };
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                self.ptr.as_ptr().cast::<MaybeUninit<u8>>(),
+                self.bytes,
+            )
+        };
     }
 }
 

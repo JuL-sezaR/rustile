@@ -40,6 +40,7 @@ use host::{HostBlock, HostPool};
 use std::any::TypeId;
 use std::cmp::Reverse;
 use std::collections::{HashMap, VecDeque};
+use std::mem::MaybeUninit;
 use std::slice;
 use std::task::Poll;
 use std::time::{Duration, Instant};
@@ -476,11 +477,14 @@ impl Manager {
         let bytes = size_of_val(data);
         let mut host = self.alloc_host(bytes, &stream, true)?;
         // SAFETY: the pointer and length cover exactly the memory of `data`,
-        // which stays borrowed while the view is used. `DType` is the trait of
-        // primitive element types, and every type cutile implements it for is
-        // a primitive or a `repr(transparent)` wrapper of one, so there is no
-        // padding: every byte is initialized.
-        let view = unsafe { slice::from_raw_parts(data.as_ptr().cast::<u8>(), bytes) };
+        // which stays borrowed while the view is used, and `MaybeUninit<u8>`
+        // has no alignment or validity requirement. It may hold uninitialized
+        // bytes, so an element type with padding is fine too: the bytes are
+        // only copied, here into the block and later by the driver to the
+        // device, which gets the padding as it was. Reading the tensor back
+        // is covered by `DType`'s contract, under which every byte sequence
+        // the device can produce is a valid value.
+        let view = unsafe { slice::from_raw_parts(data.as_ptr().cast::<MaybeUninit<u8>>(), bytes) };
         host.fill_from(view);
         let id = TensorId(self.next_id);
         self.next_id += 1;
