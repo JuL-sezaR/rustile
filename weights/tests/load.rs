@@ -284,3 +284,78 @@ fn a_missing_file_is_an_io_error() {
     let err = load_file(&mut m, &path, &evictable).unwrap_err();
     assert!(matches!(err, LoadError::Io(_)), "{err}");
 }
+
+// `arc::load` on small files with ARC's names.
+
+/// A directory laid out like ARC's release, holding `model`, `upper` and
+/// `pointer` as its three files.
+fn arc_dir(test: &str, model: &[u8], upper: &[u8], pointer: &[u8]) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("weights-arc-{test}-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("question_head/qh4in-full-e3")).unwrap();
+    std::fs::write(dir.join(weights::arc::MODEL), model).unwrap();
+    std::fs::write(dir.join(weights::arc::UPPER), upper).unwrap();
+    std::fs::write(dir.join(weights::arc::POINTER), pointer).unwrap();
+    dir
+}
+
+#[test]
+fn arc_layers_are_found_by_their_full_prefix() {
+    let model = f32_tensors(
+        &[
+            "model.language_model.layers.1.a",
+            "model.language_model.layers.10.a",
+            "model.language_model.layers.11.a",
+            "model.language_model.layers.11.b",
+            weights::arc::EMBEDDING,
+        ],
+        4,
+    );
+    let upper = f32_tensors(&["layers.12.a", "layers.12.b", "layers.13.a"], 4);
+    let pointer = f32_tensors(&["q.weight"], 4);
+    let dir = arc_dir("layers", &model, &upper, &pointer);
+    let mut m = Manager::new(Config::new(1 << 20, Policy::EvictLru));
+    let arc = weights::arc::load(&mut m, &dir).unwrap();
+    assert_eq!(arc.layer(1).len(), 1, "layer 1 must not match 10 and 11");
+    assert_eq!(arc.layer(11).len(), 2);
+    assert_eq!(arc.layer(12).len(), 2);
+    assert_eq!(arc.layer(13).len(), 1);
+    assert_eq!(arc.embedding(), arc.model[4].id.unwrap());
+    let hints: HashMap<TensorId, Hint> = m
+        .snapshot()
+        .entries
+        .iter()
+        .map(|e| (e.id, e.hint))
+        .collect();
+    assert_eq!(hints[&arc.layer(1)[0]], Hint::Hot);
+    assert_eq!(hints[&arc.embedding()], Hint::Evictable);
+    assert_eq!(hints[&arc.layer(12)[0]], Hint::Evictable);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn arc_load_unregisters_earlier_files_when_a_later_one_fails() {
+    let model = f32_tensors(
+        &[
+            "model.language_model.layers.0.a",
+            "model.language_model.norm.weight",
+        ],
+        4,
+    );
+    let upper = f32_tensors(&["layers.12.a"], 4);
+    let pointer = safetensors_bytes(
+        &[Spec {
+            name: "log_scale",
+            dtype: "F16",
+            shape: &[],
+            bytes: vec![0; 2],
+        }],
+        None,
+    );
+    let dir = arc_dir("rollback", &model, &upper, &pointer);
+    let mut m = Manager::new(Config::new(1 << 20, Policy::EvictLru));
+    let err = weights::arc::load(&mut m, &dir).unwrap_err();
+    assert!(matches!(err, LoadError::Unsupported { .. }), "{err}");
+    assert!(m.snapshot().entries.is_empty());
+    assert_eq!(m.stats().host_bytes, 0);
+    std::fs::remove_dir_all(dir).unwrap();
+}
