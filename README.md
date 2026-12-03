@@ -222,6 +222,13 @@ share it and the host limit counts exactly the bytes held.
 In both modes a spill fails with `HostBudgetExceeded` only when the bytes
 held plus the bytes asked for exceed the limit.
 
+`Manager::release_host_memory()` gives memory back in lazy mode: it unlocks
+every block that holds nothing (its tensor was unregistered, written to, or
+lost its clean copy) and returns the bytes unlocked. A block that holds a
+spilled tensor, a clean copy or a copy in flight is kept, and a later spill
+locks a new block as usual. In eager mode it does nothing, since the arena is
+locked once on purpose.
+
 `Stats::pinned_bytes` and `Stats::pin_time` report what was locked and how
 long it took. The benchmark now splits its time into setup (creating and
 registering the layers), run (the epochs) and the final check, because
@@ -752,8 +759,10 @@ What this shows:
 - Writing to a tensor whose write-back is in flight waits for the copy and
   then throws it away.
 - Page-locked host memory is unlocked only when the host limit needs the
-  room for a block of another size, or when the manager is dropped. There
-  is no call to give unused blocks back.
+  room for a block of another size, when `release_host_memory` is called
+  (lazy mode only), or when the manager is dropped. Eager mode keeps its
+  arena locked until the manager is dropped. Nothing calls
+  `release_host_memory` automatically.
 - The eager arena needs a host limit. With tensors of different sizes its
   free space can end up in pieces; the manager then moves blocks together,
   which waits for every copy in flight and copies host memory. That cost is
