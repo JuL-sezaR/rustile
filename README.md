@@ -15,7 +15,9 @@ Ideas that are not implemented or not measured are in
 [NOVELTIES.md](NOVELTIES.md). The feasibility report for the next milestone
 is in [docs/milestone-2-feasibility.md](docs/milestone-2-feasibility.md), and
 the design for the tile kernels and the manager changes they need is in
-[docs/design/kernels.md](docs/design/kernels.md).
+[docs/design/kernels.md](docs/design/kernels.md), and the follow-ups to the
+manager are in
+[docs/design/manager-followups.md](docs/design/manager-followups.md).
 
 ## Crates
 
