@@ -17,7 +17,9 @@ is in [docs/milestone-2-feasibility.md](docs/milestone-2-feasibility.md), and
 the design for the tile kernels and the manager changes they need is in
 [docs/design/kernels.md](docs/design/kernels.md), and the follow-ups to the
 manager are in
-[docs/design/manager-followups.md](docs/design/manager-followups.md).
+[docs/design/manager-followups.md](docs/design/manager-followups.md), and
+loading ARC 1.0's weights is specified in
+[docs/design/arc-weights.md](docs/design/arc-weights.md).
 
 ## Crates
 
@@ -25,6 +27,7 @@ manager are in
 |---|---|
 | [`tiermem`](tiermem/) | VRAM budget manager for tensors of any element type, registered from the device or from host memory: residency hints, eviction (spill to pinned host RAM or rebuild), lookahead eviction, prefetch and asynchronous write-back on copy streams of its own, a pool of page-locked host memory (locked as needed or up front) with a limit, soft-limit pressure callbacks with hysteresis, recoverable budget errors with a diagnostic snapshot, Chrome-trace timeline. |
 | [`tilekernels`](tilekernels/) | Tile kernels on cuTile Rust, each tested against a CPU reference: softmax, RMSNorm, embedding gather and a linear layer. |
+| [`weights`](weights/) | Loads safetensors files into a `tiermem` manager from host memory, one tensor at a time, with a hint per tensor name. `weights::arc` knows ARC 1.0's three weight files and which of their tensors to keep on the device. |
 | [`vecadd`](vecadd/) | The original cuTile hello-world: a single tile kernel adding two vectors. |
 
 ## Milestone 1: run a working set larger than the budget
@@ -584,6 +587,77 @@ What this shows:
 
 The default stays 0.
 
+## Loading safetensors files
+
+`weights::load_file(&mut manager, path, &hint)` registers every tensor of a
+safetensors file with `register_host`, in file order, with the hint that
+`hint(name)` returns. Nothing goes to the device. The header is read and
+checked with the `safetensors` crate (offsets contiguous, each shape matching
+its bytes, the file exactly as long as the header says), and then each tensor
+is read on its own and dropped once registered, so the extra host memory is
+about twice the largest tensor. BF16, F32, F64, I64 and U8 are supported; any
+other element type is refused before anything is registered. A tensor with no
+elements is listed with no id, since the manager cannot hold it. If a tensor
+fails part way, the ones that call registered are unregistered again.
+
+`weights::arc::load` loads ARC 1.0's three files (`model.safetensors` and the
+question head's `upper.safetensors` and `pointer.safetensors`, release
+`20261111`). It keeps the shared lower layers 0 to 11, the final norm and the
+signal heads `Hot`, and everything else `Evictable`, including the 485 MiB
+embedding table, of which a request reads only a few rows. `layer(i)` gives
+the ids of decoder layer `i`, from either file.
+
+The check is an ignored test that reads the real files (downloaded and
+sha256-checked as in [docs/design/arc-weights.md](docs/design/arc-weights.md)):
+
+```sh
+ARC_DIR=$HOME/models/arc-1.0-20261111 \
+  cargo test --release -p weights --test arc -- --ignored --nocapture
+```
+
+It loads the three files into a manager with a 768 MiB budget
+(`Policy::EvictLru`, lazy page-locking, no host limit), then makes each group
+resident in turn and compares every registered tensor with the file, byte for
+byte: the embedding, layers 0 to 11, the final norm, the 21 signal-head
+tensors, layers 12 to 23, the pointer, then the vision tower and the two
+routing heads. RTX 5080 Laptop, WSL2, 2026-12-03, commit `2a53353`. These are
+counts, not times: loading is not timed.
+
+| | `model` | `upper` | `pointer` | All |
+|---|---|---|---|---|
+| Tensors | 421 | 159 | 3 | 583 |
+| Registered | 419 | 159 | 3 | 581 |
+| Bytes held on the host | 1,292,575,776 | 996,224,640 | 2,097,156 | 2,290,897,572 |
+| `Hot` tensors (bytes) | 181 (501,321,656) | 0 | 0 | 181 (501,321,656) |
+
+| Counter after the walk | Value |
+|---|---|
+| Budget | 805,306,368 bytes (768 MiB, 35% of the 2185 MiB registered) |
+| Peak resident | 805,269,564 bytes |
+| Page-locked | 2,290,897,572 bytes |
+| Evictions (clean) | 157 (157) |
+| Reloads | 581 |
+| Bytes to device | 2,290,897,572 |
+| Bytes to host | 0 |
+| `Hot` tensors resident at the end | 181 of 181 |
+
+What this shows:
+
+- **Every byte comes back.** All 581 registered tensors, in all five element
+  types and including the rank-0 `log_scale`, are identical to the file after
+  a trip to the device. The two tensors not registered are
+  `stage_one.ens_draws` and `stage_one.ens_owner`, which have no elements.
+- **Loading puts nothing on the device.** After loading, resident bytes are
+  0 and the bytes held on the host equal the data in the three files. In lazy
+  mode they are page-locked as they are registered, so page-locked bytes
+  equal them too.
+- **The `Hot` set stays.** The lower layers, final norm and signal heads,
+  478 MiB, were resident at the end of the walk, and the embedding table was
+  not: the 157 evictions made room among the `Evictable` tensors.
+- **Nothing is copied back.** Every tensor was registered from the host, so
+  each eviction reused its host copy, and each tensor was copied to the device
+  once (the walk visits each group once).
+
 ## Tile kernels
 
 `tilekernels` holds kernels written in cuTile Rust, each tested against a
@@ -790,6 +864,13 @@ What this shows:
   including one that would never have been evicted.
 - `register_host` takes at most `i32::MAX` elements in one tensor: cutile 0.4
   holds tensor dimensions as `i32`.
+- `weights::load_file` copies each tensor twice on the host before it is
+  page-locked: the bytes read from the file, then the values converted from
+  them. Loading is not timed.
+- `weights::load_file` handles five element types (BF16, F32, F64, I64, U8),
+  and lists tensors with no elements without managing them.
+- ARC's embedding table (485 MiB) moves as a whole, although a request reads
+  a few of its rows.
 - Under a host limit, `register_host` can succeed and leave tensors that
   cannot be loaded. It takes the clean copies of resident tensors to make
   room, so evicting one of those needs a new copy. If the limit is then full,
@@ -862,4 +943,8 @@ crates are pinned exactly in the workspace `Cargo.toml` because they are pre-1.0
 ```sh
 cargo test -p tiermem       # runs on the GPU
 cargo test -p tilekernels   # runs on the GPU
+cargo test -p weights       # runs on the GPU; the header tests do not need one
+# ARC's real files, downloaded as in docs/design/arc-weights.md:
+ARC_DIR=$HOME/models/arc-1.0-20261111 \
+  cargo test --release -p weights --test arc -- --ignored
 ```

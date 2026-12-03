@@ -1,0 +1,12 @@
+[package]
+name = "weights"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Loads safetensors files into a tiermem Manager, one tensor at a time, without putting them on the device."
+
+[dependencies]
+cutile.workspace = true
+tiermem = { path = "../tiermem" }
+safetensors = "0.8"
+serde_json = "1"
