@@ -886,6 +886,9 @@ pub fn register_host<T: DType>(&mut self, data: &[T], shape: &[usize], hint: Hin
   plain data without padding, and the block is exclusively owned and not yet
   reachable. Update `HostBlock`'s doc comment, which says a block is only
   filled by the device.
+  **Revised in [manager-followups.md](manager-followups.md), step 9c:** the
+  view is `&[MaybeUninit<u8>]` and `fill_from` takes that, so it no longer
+  assumes `DType` types have no padding.
 - Trace: a new `EventKind::AdmitHost`, named `admit_host`, as a span over the
   call with the tensor's bytes.
 
