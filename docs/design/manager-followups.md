@@ -16,7 +16,7 @@ Work is on the branch `manager-followups`.
 | Step | State |
 |---|---|
 | 9 | Done. 9f: the timing test passed 20 of 20 runs on 2026-12-03 with no code change, and issue #13 was closed. |
-| 10 | Not started. |
+| 10 | Done: `release_host_memory`, four tests (one more than the spec: the block of a write-back is kept) and the README. |
 | 11 | Not started. |
 
 ## Spec
