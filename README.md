@@ -598,7 +598,8 @@ is read on its own and dropped once registered, so the extra host memory is
 about twice the largest tensor. BF16, F32, F64, I64 and U8 are supported; any
 other element type is refused before anything is registered. A tensor with no
 elements is listed with no id, since the manager cannot hold it. If a tensor
-fails part way, the ones that call registered are unregistered again.
+fails part way, the ones that call registered are unregistered again and, in
+lazy mode, the host memory they held is unlocked (`release_host_memory`).
 
 `weights::arc::load` loads ARC 1.0's three files (`model.safetensors` and the
 question head's `upper.safetensors` and `pointer.safetensors`, release

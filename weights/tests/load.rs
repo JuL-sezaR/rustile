@@ -273,6 +273,7 @@ fn a_failure_part_way_through_unregisters_what_this_call_registered() {
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].id, before);
     assert_eq!(m.stats().host_bytes, 0);
+    assert_eq!(m.stats().pinned_bytes, 0, "the blocks were unlocked again");
     assert!(read_back::<f32>(&m, before).iter().all(|&v| v == 9.0));
     std::fs::remove_file(path).unwrap();
 }
@@ -357,5 +358,6 @@ fn arc_load_unregisters_earlier_files_when_a_later_one_fails() {
     assert!(matches!(err, LoadError::Unsupported { .. }), "{err}");
     assert!(m.snapshot().entries.is_empty());
     assert_eq!(m.stats().host_bytes, 0);
+    assert_eq!(m.stats().pinned_bytes, 0, "the blocks were unlocked again");
     std::fs::remove_dir_all(dir).unwrap();
 }

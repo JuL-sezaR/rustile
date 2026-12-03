@@ -41,7 +41,8 @@ pub struct ArcWeights {
 
 /// Loads [`MODEL`], [`UPPER`] and [`POINTER`] from `dir`, in that order, with
 /// [`hint`]. If a later file fails, the tensors of the earlier files are
-/// unregistered too, so the manager is as it was.
+/// unregistered too and the host memory they held is unlocked, as in
+/// [`load_file`].
 pub fn load(mgr: &mut Manager, dir: &Path) -> Result<ArcWeights, LoadError> {
     let mut done: Vec<Vec<LoadedTensor>> = Vec::with_capacity(3);
     for file in [MODEL, UPPER, POINTER] {
@@ -51,6 +52,7 @@ pub fn load(mgr: &mut Manager, dir: &Path) -> Result<ArcWeights, LoadError> {
                 for loaded in &done {
                     unregister_all(mgr, loaded);
                 }
+                mgr.release_host_memory();
                 return Err(e);
             }
         }
