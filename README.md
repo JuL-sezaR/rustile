@@ -210,10 +210,11 @@ share it and the host limit counts exactly the bytes held.
 
 `Config::host_alloc` chooses when the memory is locked:
 
-- `HostAlloc::Lazy` (the default) locks a block the first time a spill finds
-  no free one of its size, as before. Each block is locked on its own, so
-  blocks of different sizes never leave unusable gaps; an unused block of
-  another size is unlocked when the host limit needs its room.
+- `HostAlloc::Lazy` (the default) locks a block the first time a spill, or a
+  tensor registered from host memory, finds no free one of its size, as
+  before. Each block is locked on its own, so blocks of different sizes never
+  leave unusable gaps; an unused block of another size is unlocked when the
+  host limit needs its room.
 - `HostAlloc::Eager` locks one arena of `Config::host_limit_bytes` when the
   first spillable tensor is registered, and never grows it. If its free space
   ends up in pieces too small for a spill, the blocks are moved together.
@@ -716,8 +717,9 @@ What this shows:
 - The element type is checked when a tensor is read back, not when the code
   is compiled: `tensor::<T>`, `tensor_mut::<T>` and `unregister::<T>` return
   `TierError::WrongDType` if `T` is not the type the tensor was registered
-  with. Tensors with no elements and tensors of rank 0 are still not
-  supported.
+  with. Tensors with no elements are not supported: `register_host` refuses
+  them, and cutile's allocator does not make one for `register`. Tensors of
+  rank 0 are (tested by `rank_zero_tensors_round_trip`).
 - `register_host` copies the data once more, from the caller's memory into a
   page-locked block, and every tensor registered this way needs such a block,
   including one that would never have been evicted.
