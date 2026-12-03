@@ -17,6 +17,8 @@ use safetensors::Dtype;
 use safetensors::tensor::Metadata;
 use tiermem::{Hint, Manager, TensorId, TierError};
 
+pub mod arc;
+
 pub use error::LoadError;
 
 /// The element types the loader supports: the five in ARC's files.
