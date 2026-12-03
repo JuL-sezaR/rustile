@@ -1708,6 +1708,75 @@ fn register_host_rejects_more_elements_than_a_tensor_holds() {
 }
 
 #[test]
+fn host_budget_exceeded_says_what_was_requested() {
+    // Big tensors, so that the three sizes in the message are not all 0.0.
+    let mut m = Manager::new(Config {
+        host_limit_bytes: BIG,
+        ..Config::new(3 * BIG, Policy::EvictLru)
+    });
+    let data = vec![1.0f32; BIG_N];
+    m.register_host(&data, &[BIG_N], Hint::Evictable).unwrap();
+    let err = m
+        .register_host(&data, &[BIG_N], Hint::Evictable)
+        .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "host budget exceeded: requested 32.0 MiB with 32.0 MiB of 32.0 MiB held"
+    );
+}
+
+#[test]
+fn a_host_registration_larger_than_the_host_limit_takes_nothing() {
+    for host_alloc in [HostAlloc::Lazy, HostAlloc::Eager] {
+        let mut m = Manager::new(Config {
+            host_limit_bytes: 2 * BYTES,
+            host_alloc,
+            ..Config::new(3 * BYTES, Policy::EvictLru)
+        });
+        let a = from_host(&mut m, 0.0);
+        let b = from_host(&mut m, 1.0);
+        m.ensure_resident(&[a, b]).unwrap(); // both keep a clean copy
+        let before = m.stats();
+        let err = m
+            .register_host(&[2.0f32; 3 * N], &[3 * N], Hint::Evictable)
+            .unwrap_err();
+        assert!(
+            matches!(err, TierError::HostBudgetExceeded { .. }),
+            "{host_alloc:?}: {err}"
+        );
+        let after = m.stats();
+        assert_eq!(after.clean_copies_dropped, 0, "{host_alloc:?}");
+        assert_eq!(after.host_bytes, before.host_bytes, "{host_alloc:?}");
+        assert_eq!(after.pinned_bytes, before.pinned_bytes, "{host_alloc:?}");
+        assert_eq!(m.snapshot().entries.len(), 2, "{host_alloc:?}");
+    }
+}
+
+#[test]
+fn evicting_a_tensor_larger_than_the_host_limit_takes_nothing() {
+    let mut m = Manager::new(Config {
+        host_limit_bytes: BYTES,
+        ..Config::new(4 * BYTES, Policy::EvictLru)
+    });
+    // `a` holds the only clean copy, which fills the host limit. It is Hot,
+    // like every tensor but `big`, so `big` is the only possible victim.
+    let a = m.register_host(&[7.0f32; N], &[N], Hint::Hot).unwrap();
+    m.ensure_resident(&[a]).unwrap();
+    let big = m
+        .register(api::full(5.0f32, &[2 * N]).sync().unwrap(), Hint::Evictable)
+        .unwrap();
+    m.register(tensor(1.0), Hint::Hot).unwrap(); // the budget is now full
+    let err = m.register(tensor(2.0), Hint::Hot).unwrap_err();
+    assert!(matches!(err, TierError::HostBudgetExceeded { .. }), "{err}");
+    let s = m.stats();
+    assert_eq!(s.clean_copies_dropped, 0, "a's clean copy was kept");
+    assert_eq!(s.host_bytes, BYTES);
+    assert_eq!(s.pinned_bytes, BYTES);
+    assert!(m.is_resident(big), "big stays on the device");
+    assert!(contents(&mut m, big).iter().all(|&v| v == 5.0));
+}
+
+#[test]
 fn host_registered_tensors_can_be_prefetched() {
     let mut m = Manager::new(Config::new(3 * BIG, Policy::EvictLru));
     let a = m

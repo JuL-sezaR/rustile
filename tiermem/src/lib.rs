@@ -122,7 +122,8 @@ pub struct Config {
     /// Limit on the page-locked host RAM held for spilled contents and clean
     /// copies. When a spill would exceed it, clean copies of resident tensors
     /// are freed first; if that is not enough the eviction fails with
-    /// [`TierError::HostBudgetExceeded`].
+    /// [`TierError::HostBudgetExceeded`]. A request larger than the whole
+    /// limit fails at once, without freeing anything.
     pub host_limit_bytes: usize,
     /// When that memory is page-locked. [`HostAlloc::Eager`] needs a host
     /// limit, which is the size of its arena.
@@ -950,6 +951,14 @@ impl Manager {
         stream: &Arc<Stream>,
         reclaim: bool,
     ) -> Result<HostBlock, TierError> {
+        // Nothing could ever make room for it, so nothing is given up trying.
+        if bytes > self.config.host_limit_bytes {
+            return Err(TierError::HostBudgetExceeded {
+                requested_bytes: bytes,
+                host_bytes: self.stats.host_bytes,
+                host_limit_bytes: self.config.host_limit_bytes,
+            });
+        }
         let grow = self.config.host_alloc == HostAlloc::Lazy;
         loop {
             let block = self.host_pool.alloc(stream.device(), bytes, grow);
