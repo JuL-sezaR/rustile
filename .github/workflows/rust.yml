@@ -46,7 +46,9 @@ jobs:
 
       # Only the tests that need no GPU. The rest run in the gpu job.
       - name: Tests without a GPU
-        run: cargo test -p tilekernels --test float_out
+        run: |
+          cargo test -p tilekernels --test float_out
+          cargo test -p weights --lib --test header
 
       - name: Install cargo-audit
         uses: taiki-e/install-action@v2
