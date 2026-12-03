@@ -106,7 +106,7 @@
     <div class="grid intro">
       <h2 class="h2" id="overview-title">A budget for GPU memory, kept in user space.</h2>
       <div class="intro-copy">
-        <p>A <code>Manager</code> owns your device tensors, whatever their element type, and keeps their total size in bytes under a VRAM budget. Each tensor carries a hint that says how costly it is to evict.</p>
+        <p>A <code>Manager</code> owns your tensors, whatever their element type and whether you hand them over on the device or straight from host memory, and keeps their total size in bytes under a VRAM budget. Each tensor carries a hint that says how costly it is to evict.</p>
         <p>When a reload would go over budget, the manager evicts lower priority tensors instead of failing. It spills them to pinned host RAM, or drops them if you gave it a way to rebuild them. Where a plain allocation would run out of memory, you get an eviction, or at worst a recoverable error that says what held the memory.</p>
         <p class="side">The budget is logical: the manager's own accounting of the bytes it has admitted, not the driver's free memory counter. A 16 GB card can stand in for a much smaller one.</p>
         <p class="side">It builds on cuTile Rust and stays in user space. Quotas and isolation across processes (cgroups, eBPF, HMM) come later, once this API has proved itself.</p>
@@ -123,6 +123,9 @@
       <div><dt class="title">Recoverable errors</dt><dd><code>BudgetExceeded</code> and <code>HostBudgetExceeded</code> carry a snapshot of what is resident, so you can decide what to do next.</dd></div>
       <div><dt class="title">Any element type</dt><dd>BF16, F32, F64, I64 and U8 tensors share one budget. Sizes are counted in bytes.</dd></div>
       <div><dt class="title">A timeline you can open</dt><dd>Write a Chrome trace of every copy and eviction and open it in ui.perfetto.dev.</dd></div>
+      <div><dt class="title">Register from host memory</dt><dd><code>register_host</code> takes weights you read from a file without putting them on the device first. They start spilled, and the first access copies them in.</dd></div>
+      <div><dt class="title">Give pinned memory back</dt><dd><code>release_host_memory</code> unlocks page locked blocks that hold nothing any more. The eager arena stays locked, as intended.</dd></div>
+      <div><dt class="title">Load safetensors files</dt><dd>The <code>weights</code> crate registers every tensor of a file from host memory, one at a time, with a residency hint per tensor name.</dd></div>
     </dl>
 
     <div class="crates">
@@ -130,6 +133,7 @@
       <ul>
         <li><code>tiermem</code><span>The VRAM budget manager this page is about.</span></li>
         <li><code>tilekernels</code><span>Tile kernels on cuTile Rust, each tested against a CPU reference: softmax, RMSNorm, embedding gather and a linear layer.</span></li>
+        <li><code>weights</code><span>Loads safetensors files into a tiermem manager from host memory. Knows ARC 1.0's three weight files and which of their tensors to keep on the device.</span></li>
         <li><code>vecadd</code><span>The original cuTile hello world: one tile kernel that adds two vectors.</span></li>
       </ul>
     </div>
@@ -241,7 +245,7 @@
 <section class="plate plate--light" id="status" aria-labelledby="status-title">
   <div class="wrap">
     <div class="grid intro">
-      <h2 class="h2" id="status-title">Milestone 1 is done. Milestone 2 is on hold.</h2>
+      <h2 class="h2" id="status-title">Milestone 1 is done. Milestone 2 is under way.</h2>
       <div class="intro-copy">
         <p>What is built and measured is in the README. What is only an idea is in NOVELTIES.md. This page keeps the same line between them.</p>
       </div>
@@ -260,17 +264,25 @@
         <span class="mark mark--done" aria-hidden="true"></span>
         <div>
           <h3 class="title">Tile kernels on cuTile Rust</h3>
-          <p>Softmax, RMSNorm, embedding gather and a linear layer, each tested against a CPU reference. They do not run on tensors the manager holds yet.</p>
+          <p>Softmax, RMSNorm, embedding gather and a linear layer, each tested against a CPU reference. The linear layer and the gather are also tested on tensors the manager holds, registered from host memory.</p>
         </div>
         <p class="state">Done</p>
       </li>
       <li>
-        <span class="mark mark--hold" aria-hidden="true"></span>
+        <span class="mark mark--done" aria-hidden="true"></span>
         <div>
-          <h3 class="title">Milestone 2: a real model through tiermem</h3>
-          <p>A feasibility report on ARC 1.0 found that its backbone cannot run from Rust on tiermem managed memory without large custom work, so that route is on hold. The basic kernels come first, and the model is chosen after them.</p>
+          <h3 class="title">Milestone 2: ARC 1.0's weights as managed tensors</h3>
+          <p>The model is ARC 1.0. All 583 tensors of its three weight files (2.2 GB, five element types) load from host memory under a 768 MiB budget, and the 581 that hold data come back from the device byte for byte. The shared lower layers stay on the device while the rest rotate. Checked <span class="nb">2026-12-03</span> on the RTX 5080 Laptop; loading is not timed.</p>
         </div>
-        <p class="state">On hold</p>
+        <p class="state">Done</p>
+      </li>
+      <li>
+        <span class="mark mark--idea" aria-hidden="true"></span>
+        <div>
+          <h3 class="title">Milestone 2: ARC's forward pass, then its benchmark</h3>
+          <p>Running the model layer by layer on managed memory needs kernels its backbone still lacks, among them attention, rotary positions and the gated delta recurrence. Then the benchmark at budgets that fit everything, about half and about a quarter.</p>
+        </div>
+        <p class="state">Not started</p>
       </li>
       <li>
         <span class="mark mark--idea" aria-hidden="true"></span>
@@ -298,6 +310,7 @@
         <li>The element type is checked when a tensor is read back, not at compile time. A wrong type returns <code>WrongDType</code>.</li>
         <li>The benchmark GPU reports one async copy engine, so reloads and write backs take turns. Devices with more engines are untested.</li>
         <li>An eviction forced by an access still waits for its copy.</li>
+        <li>Tensors move whole. ARC's 485 MiB embedding table is copied in full, although a request reads a few of its rows.</li>
         <li>Kernel benchmark cases cannot be compared with each other to better than about 35% (issue 12).</li>
       </ul>
       <p class="fine">The full list is the Limitations section of the <a href="https://github.com/JuL-sezaR/rustile#limitations">README</a>. Open work is in the <a href="https://github.com/JuL-sezaR/rustile/issues">issues</a>.</p>
@@ -396,6 +409,7 @@ let w = mgr.tensor::&lt;f32&gt;(id)?;                   // borrow it for a kerne
       <li><a href="https://github.com/JuL-sezaR/rustile/blob/main/README.md">README</a></li>
       <li><a href="https://github.com/JuL-sezaR/rustile/blob/main/NOVELTIES.md">Novelties</a></li>
       <li><a href="https://github.com/JuL-sezaR/rustile/blob/main/docs/milestone-2-feasibility.md">Milestone 2 report</a></li>
+      <li><a href="https://github.com/JuL-sezaR/rustile/blob/main/docs/design/arc-weights.md">ARC weights design</a></li>
       <li><a href="https://github.com/JuL-sezaR/rustile/issues">Issues</a></li>
       <li><a href="https://github.com/JuL-sezaR/rustile/blob/main/LICENSE">MIT licence</a></li>
     </ul>
