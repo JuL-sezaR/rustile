@@ -45,8 +45,8 @@
 //! run.
 //!
 //! The reported time is split into setup (creating and registering the
-//! layers, which already spills the ones that do not fit), run (the epochs)
-//! and the final check of the result.
+//! layers, which with --register device already spills the ones that do not
+//! fit), run (the epochs) and the final check of the result.
 
 use cutile::api;
 use cutile::prelude::*;
@@ -682,6 +682,42 @@ mod tests {
             .expect("the second layer finds no host memory");
         assert!(failure.contains("FAILED admitting layer 1"), "{failure}");
         assert!(failure.contains("host budget exceeded"), "{failure}");
+    }
+
+    /// Four 1 MiB layers under a 2 MiB budget, registered from the host: the
+    /// workload runs to the end and every element of the sum is right, with
+    /// and without prefetch and written layers.
+    #[test]
+    fn registering_from_the_host_computes_the_right_sum() {
+        let base = [
+            "spill",
+            "--lookahead",
+            "--register",
+            "host",
+            "--layers",
+            "4",
+            "--layer-mib",
+            "1",
+            "--budget-mib",
+            "2",
+            "--epochs",
+            "2",
+        ];
+        let with_prefetch: Vec<&str> = base
+            .iter()
+            .copied()
+            .chain(["--prefetch", "1", "--dirty"])
+            .collect();
+        for list in [&base[..], &with_prefetch[..]] {
+            let outcome = run_once(&args(list), false).unwrap();
+            assert!(outcome.failure.is_none(), "{list:?}: {:?}", outcome.failure);
+            assert_eq!(outcome.errors, 0, "{list:?}");
+            assert_eq!(outcome.elements, 262_144, "{list:?}");
+            assert!(
+                outcome.stats.reloads > 0,
+                "{list:?}: the layers did not fit"
+            );
+        }
     }
 
     #[test]
