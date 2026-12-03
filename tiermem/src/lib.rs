@@ -40,6 +40,7 @@ use host::{HostBlock, HostPool};
 use std::any::TypeId;
 use std::cmp::Reverse;
 use std::collections::{HashMap, VecDeque};
+use std::mem::MaybeUninit;
 use std::slice;
 use std::task::Poll;
 use std::time::{Duration, Instant};
@@ -47,7 +48,10 @@ use std::time::{Duration, Instant};
 /// How expensive a tensor is to move off the device, in eviction order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Hint {
-    /// Never evicted. Admission fails if pinned tensors alone exceed the budget.
+    /// Never evicted. Registering a device tensor fails if pinned tensors
+    /// alone would exceed the budget. [`Manager::register_host`] does not
+    /// check the budget, so there the failure comes at the first
+    /// [`Manager::ensure_resident`].
     Pinned,
     /// Latency-critical; evicted only after every `Evictable` tensor is gone.
     Hot,
@@ -100,8 +104,9 @@ pub enum Policy {
 /// memory that has been locked is kept for reuse either way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostAlloc {
-    /// Lock a block the first time a spill finds no free one. The cost lands
-    /// on the eviction that needs it.
+    /// Lock a block the first time a spill, or a tensor registered from host
+    /// memory, finds no free one. The cost lands on the eviction or the
+    /// registration that needs it.
     Lazy,
     /// Lock one arena of [`Config::host_limit_bytes`] when the first tensor
     /// backed by a spill is registered, and serve every spill from it. The
@@ -122,7 +127,8 @@ pub struct Config {
     /// Limit on the page-locked host RAM held for spilled contents and clean
     /// copies. When a spill would exceed it, clean copies of resident tensors
     /// are freed first; if that is not enough the eviction fails with
-    /// [`TierError::HostBudgetExceeded`].
+    /// [`TierError::HostBudgetExceeded`]. A request larger than the whole
+    /// limit fails at once, without freeing anything.
     pub host_limit_bytes: usize,
     /// When that memory is page-locked. [`HostAlloc::Eager`] needs a host
     /// limit, which is the size of its arena.
@@ -140,6 +146,16 @@ pub struct Config {
     /// reload and a copy to the host can be in flight together; 1 runs every
     /// copy one after another on a single stream.
     pub copy_streams: usize,
+    /// For [`Policy::EvictLookahead`]: when making room for an access (or
+    /// for [`Manager::prefetch`]), and the tensor the policy would evict
+    /// first would need a copy to the host, evict instead the first tensor
+    /// in the policy's order that is free to evict (it has a host copy or
+    /// can be rebuilt) and whose next declared use is at most this many
+    /// positions sooner. Only tensors of the same hint rank are considered,
+    /// and a tensor with no declared use is traded only for another with
+    /// none. Zero, the default, keeps the policy's order. Automatic prefetch
+    /// is not affected: it evicts only tensors that are free to evict anyway.
+    pub free_victim_slack: usize,
     pub policy: Policy,
 }
 
@@ -156,6 +172,7 @@ impl Config {
             host_alloc: HostAlloc::Lazy,
             prefetch_depth: 0,
             copy_streams: 2,
+            free_victim_slack: 0,
             policy,
         }
     }
@@ -197,6 +214,9 @@ pub struct Stats {
     /// Copies to the host started ahead of eviction, by
     /// [`Manager::write_back`] or alongside an automatic prefetch.
     pub write_backs: u64,
+    /// Evictions for an access where [`Config::free_victim_slack`] chose a
+    /// tensor that was free to evict over the policy's first choice.
+    pub free_victims_chosen: u64,
     pub bytes_to_host: u64,
     pub bytes_to_device: u64,
 }
@@ -475,11 +495,14 @@ impl Manager {
         let bytes = size_of_val(data);
         let mut host = self.alloc_host(bytes, &stream, true)?;
         // SAFETY: the pointer and length cover exactly the memory of `data`,
-        // which stays borrowed while the view is used. `DType` is the trait of
-        // primitive element types, and every type cutile implements it for is
-        // a primitive or a `repr(transparent)` wrapper of one, so there is no
-        // padding: every byte is initialized.
-        let view = unsafe { slice::from_raw_parts(data.as_ptr().cast::<u8>(), bytes) };
+        // which stays borrowed while the view is used, and `MaybeUninit<u8>`
+        // has no alignment or validity requirement. It may hold uninitialized
+        // bytes, so an element type with padding is fine too: the bytes are
+        // only copied, here into the block and later by the driver to the
+        // device, which gets the padding as it was. Reading the tensor back
+        // is covered by `DType`'s contract, under which every byte sequence
+        // the device can produce is a valid value.
+        let view = unsafe { slice::from_raw_parts(data.as_ptr().cast::<MaybeUninit<u8>>(), bytes) };
         host.fill_from(view);
         let id = TensorId(self.next_id);
         self.next_id += 1;
@@ -712,6 +735,22 @@ impl Manager {
             .expect("the type was checked above"))
     }
 
+    /// Unlocks page-locked host memory that holds nothing, and returns how
+    /// many bytes were unlocked. With [`HostAlloc::Lazy`], that is every
+    /// block whose tensor was unregistered, written to, or lost its clean
+    /// copy. With [`HostAlloc::Eager`] it does nothing and returns 0: the
+    /// arena is locked once and kept, which is what eager allocation is for.
+    ///
+    /// It does not wait for copies in flight: a block a copy is using is in
+    /// use. A later spill or registration from host memory locks a new block
+    /// as usual.
+    pub fn release_host_memory(&mut self) -> usize {
+        if self.config.host_alloc == HostAlloc::Eager {
+            return 0;
+        }
+        self.host_pool.release_unused()
+    }
+
     pub fn is_resident(&self, id: TensorId) -> bool {
         self.entries.get(&id).is_some_and(Entry::is_resident)
     }
@@ -777,7 +816,8 @@ impl Manager {
             return Ok(Room::Blocked { could_evict: false });
         }
         while self.stats.resident_bytes + bytes > self.config.budget_bytes {
-            let Some(&(victim, next_use)) = self.victims(protect).first() else {
+            let victims = self.victims(protect);
+            let Some(&(first, next_use)) = victims.first() else {
                 return Ok(Room::Blocked { could_evict: false });
             };
             if self.config.policy == Policy::Strict {
@@ -786,9 +826,48 @@ impl Manager {
             if keep_before.is_some_and(|pos| next_use <= pos) {
                 return Ok(Room::Blocked { could_evict: true });
             }
+            let victim = self.cost_aware_victim(&victims, keep_before)?;
+            if victim != first {
+                self.stats.free_victims_chosen += 1;
+            }
             self.evict(victim)?;
         }
         Ok(Room::Made)
+    }
+
+    /// The tensor to evict from `victims` (in the policy's order, not empty):
+    /// the first one, unless it needs a copy to the host and
+    /// [`Config::free_victim_slack`] allows a nearer one that is free to
+    /// evict instead.
+    fn cost_aware_victim(
+        &mut self,
+        victims: &[(TensorId, usize)],
+        keep_before: Option<usize>,
+    ) -> Result<TensorId, TierError> {
+        let (first, first_next) = victims[0];
+        let slack = self.config.free_victim_slack;
+        if slack == 0
+            || self.config.policy != Policy::EvictLookahead
+            || self.evicts_for_free(first)?
+        {
+            return Ok(first);
+        }
+        let rank = self.entries[&first].hint.eviction_rank();
+        for &(victim, next) in &victims[1..] {
+            let near = if first_next == usize::MAX {
+                next == usize::MAX
+            } else {
+                next != usize::MAX && first_next.checked_sub(next).is_some_and(|d| d <= slack)
+            };
+            if near
+                && self.entries[&victim].hint.eviction_rank() == rank
+                && !keep_before.is_some_and(|pos| next <= pos)
+                && self.evicts_for_free(victim)?
+            {
+                return Ok(victim);
+            }
+        }
+        Ok(first)
     }
 
     /// Like [`Self::try_make_room`], but never waits for a copy to the host:
@@ -950,6 +1029,14 @@ impl Manager {
         stream: &Arc<Stream>,
         reclaim: bool,
     ) -> Result<HostBlock, TierError> {
+        // Nothing could ever make room for it, so nothing is given up trying.
+        if bytes > self.config.host_limit_bytes {
+            return Err(TierError::HostBudgetExceeded {
+                requested_bytes: bytes,
+                host_bytes: self.stats.host_bytes,
+                host_limit_bytes: self.config.host_limit_bytes,
+            });
+        }
         let grow = self.config.host_alloc == HostAlloc::Lazy;
         loop {
             let block = self.host_pool.alloc(stream.device(), bytes, grow);
@@ -966,8 +1053,9 @@ impl Manager {
         }
     }
 
-    /// Frees host memory for a spill of `bytes` that found no block. Returns
-    /// false when there is nothing left to free.
+    /// Frees host memory for a spill, or a registration from host memory, of
+    /// `bytes` that found no block. Returns false when there is nothing left
+    /// to free.
     fn reclaim_host(&mut self, bytes: usize) -> Result<bool, TierError> {
         // A write-back that has finished holds a clean copy like any other.
         let saving: Vec<TensorId> = self

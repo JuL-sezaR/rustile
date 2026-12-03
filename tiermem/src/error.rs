@@ -80,7 +80,7 @@ impl fmt::Display for TierError {
                 host_limit_bytes,
             } => write!(
                 f,
-                "host budget exceeded: spilling {} with {} of {} held",
+                "host budget exceeded: requested {} with {} of {} held",
                 mib(*requested_bytes),
                 mib(*host_bytes),
                 mib(*host_limit_bytes),

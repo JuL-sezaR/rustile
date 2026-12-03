@@ -1708,6 +1708,103 @@ fn register_host_rejects_more_elements_than_a_tensor_holds() {
 }
 
 #[test]
+fn host_budget_exceeded_says_what_was_requested() {
+    // Big tensors, so that the three sizes in the message are not all 0.0.
+    let mut m = Manager::new(Config {
+        host_limit_bytes: BIG,
+        ..Config::new(3 * BIG, Policy::EvictLru)
+    });
+    let data = vec![1.0f32; BIG_N];
+    m.register_host(&data, &[BIG_N], Hint::Evictable).unwrap();
+    let err = m
+        .register_host(&data, &[BIG_N], Hint::Evictable)
+        .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "host budget exceeded: requested 32.0 MiB with 32.0 MiB of 32.0 MiB held"
+    );
+}
+
+#[test]
+fn a_host_registration_larger_than_the_host_limit_takes_nothing() {
+    for host_alloc in [HostAlloc::Lazy, HostAlloc::Eager] {
+        let mut m = Manager::new(Config {
+            host_limit_bytes: 2 * BYTES,
+            host_alloc,
+            ..Config::new(3 * BYTES, Policy::EvictLru)
+        });
+        let a = from_host(&mut m, 0.0);
+        let b = from_host(&mut m, 1.0);
+        m.ensure_resident(&[a, b]).unwrap(); // both keep a clean copy
+        let before = m.stats();
+        let err = m
+            .register_host(&[2.0f32; 3 * N], &[3 * N], Hint::Evictable)
+            .unwrap_err();
+        assert!(
+            matches!(err, TierError::HostBudgetExceeded { .. }),
+            "{host_alloc:?}: {err}"
+        );
+        let after = m.stats();
+        assert_eq!(after.clean_copies_dropped, 0, "{host_alloc:?}");
+        assert_eq!(after.host_bytes, before.host_bytes, "{host_alloc:?}");
+        assert_eq!(after.pinned_bytes, before.pinned_bytes, "{host_alloc:?}");
+        assert_eq!(m.snapshot().entries.len(), 2, "{host_alloc:?}");
+    }
+}
+
+#[test]
+fn evicting_a_tensor_larger_than_the_host_limit_takes_nothing() {
+    let mut m = Manager::new(Config {
+        host_limit_bytes: BYTES,
+        ..Config::new(4 * BYTES, Policy::EvictLru)
+    });
+    // `a` holds the only clean copy, which fills the host limit. It is Hot,
+    // like every tensor but `big`, so `big` is the only possible victim.
+    let a = m.register_host(&[7.0f32; N], &[N], Hint::Hot).unwrap();
+    m.ensure_resident(&[a]).unwrap();
+    let big = m
+        .register(api::full(5.0f32, &[2 * N]).sync().unwrap(), Hint::Evictable)
+        .unwrap();
+    m.register(tensor(1.0), Hint::Hot).unwrap(); // the budget is now full
+    let err = m.register(tensor(2.0), Hint::Hot).unwrap_err();
+    assert!(matches!(err, TierError::HostBudgetExceeded { .. }), "{err}");
+    let s = m.stats();
+    assert_eq!(s.clean_copies_dropped, 0, "a's clean copy was kept");
+    assert_eq!(s.host_bytes, BYTES);
+    assert_eq!(s.pinned_bytes, BYTES);
+    assert!(m.is_resident(big), "big stays on the device");
+    assert!(contents(&mut m, big).iter().all(|&v| v == 5.0));
+}
+
+#[test]
+fn rank_zero_tensors_round_trip() {
+    // Room for one scalar, so each access evicts the other.
+    let mut m = Manager::new(Config::new(size_of::<f32>(), Policy::EvictLru));
+    let a = m
+        .register(upload(vec![5.0f32], &[]), Hint::Evictable)
+        .unwrap();
+    let b = m.register_host(&[6.0f32], &[], Hint::Evictable).unwrap();
+    assert_eq!(m.shape(a).unwrap(), &[] as &[usize]);
+    assert_eq!(m.shape(b).unwrap(), &[] as &[usize]);
+
+    m.ensure_resident(&[b]).unwrap(); // spills a, copying it to the host
+    assert!(!m.is_resident(a));
+    assert_eq!(m.tensor::<f32>(b).unwrap().shape(), &[] as &[i32]);
+    assert_eq!(read_back::<f32>(&m, b), [6.0]);
+
+    m.ensure_resident(&[a]).unwrap(); // reloads a; b goes out clean
+    assert!(!m.is_resident(b));
+    assert_eq!(m.tensor::<f32>(a).unwrap().shape(), &[] as &[i32]);
+    assert_eq!(read_back::<f32>(&m, a), [5.0]);
+    let s = m.stats();
+    assert_eq!((s.evictions, s.clean_evictions, s.reloads), (2, 1, 2));
+
+    let a = m.unregister::<f32>(a).unwrap().expect("resident");
+    assert_eq!(a.shape(), &[] as &[i32]);
+    assert_eq!(m.unregister::<f32>(b).unwrap().map(|_| ()), None);
+}
+
+#[test]
 fn host_registered_tensors_can_be_prefetched() {
     let mut m = Manager::new(Config::new(3 * BIG, Policy::EvictLru));
     let a = m
@@ -1719,4 +1816,183 @@ fn host_registered_tensors_can_be_prefetched() {
     m.ensure_resident(&[a]).unwrap();
     assert_eq!(m.stats().reloads, 1);
     assert!(contents(&mut m, a).iter().all(|&v| v == 7.0));
+}
+
+// Giving page-locked memory back.
+
+#[test]
+fn release_host_memory_unlocks_only_unused_blocks() {
+    let mut m = manager(Policy::EvictLru);
+    // a is resident with its block as a clean copy; b is spilled into a
+    // block of its own.
+    let [a, b, ..] = reloaded_spill(&mut m);
+    assert_eq!(m.stats().pinned_bytes, 2 * BYTES);
+    assert_eq!(m.release_host_memory(), 0, "both blocks hold contents");
+    assert_eq!(m.stats().pinned_bytes, 2 * BYTES);
+
+    m.unregister::<f32>(b).unwrap(); // frees b's block
+    m.tensor_mut::<f32>(a).unwrap(); // a's clean copy goes
+    assert_eq!(m.stats().host_bytes, 0);
+    assert_eq!(m.release_host_memory(), 2 * BYTES);
+    assert_eq!(m.stats().pinned_bytes, 0);
+    assert_eq!(m.release_host_memory(), 0, "nothing is left to release");
+}
+
+#[test]
+fn memory_released_is_locked_again_when_needed() {
+    let mut m = manager(Policy::EvictLru);
+    let [a, b, c, _] = reloaded_spill(&mut m);
+    m.unregister::<f32>(b).unwrap();
+    m.tensor_mut::<f32>(a).unwrap();
+    assert_eq!(m.release_host_memory(), 2 * BYTES);
+    let released = m.stats();
+    assert_eq!(released.pinned_bytes, 0);
+
+    // c is the least recently used of a, c and d, so it is spilled, into a
+    // block that has to be locked again.
+    m.register(tensor(9.0), Hint::Evictable).unwrap();
+    assert!(!m.is_resident(c));
+    let s = m.stats();
+    assert_eq!(s.pinned_bytes, BYTES);
+    assert!(s.pin_time > released.pin_time, "the block was locked again");
+    assert!(contents(&mut m, c).iter().all(|&v| v == 2.0));
+}
+
+#[test]
+fn release_host_memory_keeps_the_eager_arena() {
+    let mut m = Manager::new(Config {
+        host_alloc: HostAlloc::Eager,
+        host_limit_bytes: 4 * BYTES,
+        ..Config::new(3 * BYTES, Policy::EvictLru)
+    });
+    let [_, b, c, _] = reloaded_spill(&mut m);
+    m.unregister::<f32>(b).unwrap();
+    assert_eq!(m.release_host_memory(), 0);
+    assert_eq!(m.stats().pinned_bytes, 4 * BYTES, "the arena stays locked");
+    m.register(tensor(9.0), Hint::Evictable).unwrap(); // spills c
+    assert!(!m.is_resident(c));
+    assert!(contents(&mut m, c).iter().all(|&v| v == 2.0));
+    assert_eq!(m.stats().pinned_bytes, 4 * BYTES);
+}
+
+#[test]
+fn release_host_memory_keeps_the_block_of_a_write_back() {
+    let mut m = Manager::new(Config::new(2 * BIG, Policy::EvictLru));
+    let a = m
+        .register(api::full(7.0f32, &[BIG_N]).sync().unwrap(), Hint::Evictable)
+        .unwrap();
+    assert_eq!(m.write_back(&[a]).unwrap(), 1);
+    // In flight or finished, the block holds a's contents either way.
+    assert_eq!(m.release_host_memory(), 0);
+    assert_eq!(m.stats().pinned_bytes, BIG);
+    m.tensor_mut::<f32>(a).unwrap(); // waits for the copy, then drops it
+    assert_eq!(m.release_host_memory(), BIG);
+}
+
+// Cost-aware eviction for accesses (`Config::free_victim_slack`).
+
+/// Three resident tensors that fill a `3 * BYTES` budget, and a fourth on the
+/// host: `a` and `c` were registered from the device and never spilled, so
+/// evicting either needs a copy to the host; `b` was registered from the host
+/// and loaded, so it keeps a clean copy and is free to evict; `d` is on the
+/// host. Returns `[a, b, c, d]`. Nothing is declared yet.
+fn slack_setup(m: &mut Manager, b_hint: Hint) -> [tiermem::TensorId; 4] {
+    let a = m.register(tensor(1.0), Hint::Evictable).unwrap();
+    let b = m.register_host(&[2.0f32; N], &[N], b_hint).unwrap();
+    m.ensure_resident(&[b]).unwrap();
+    let c = m.register(tensor(3.0), Hint::Evictable).unwrap();
+    let d = from_host(m, 4.0);
+    assert!(m.is_resident(a) && m.is_resident(b) && m.is_resident(c));
+    assert_eq!(m.stats().bytes_to_host, 0);
+    [a, b, c, d]
+}
+
+fn slack_manager(policy: Policy, slack: usize) -> Manager {
+    Manager::new(Config {
+        free_victim_slack: slack,
+        ..Config::new(3 * BYTES, policy)
+    })
+}
+
+#[test]
+fn free_victim_slack_evicts_a_nearer_clean_tensor() {
+    let mut m = slack_manager(Policy::EvictLookahead, 1);
+    let [a, b, c, d] = slack_setup(&mut m, Hint::Evictable);
+    // After d, a is needed last (position 3) and b one position sooner (2).
+    // a needs a copy and b does not, and 3 - 2 is within the slack of 1.
+    m.expect_accesses(&[d, c, b, a]).unwrap();
+    m.ensure_resident(&[d]).unwrap();
+    assert!(!m.is_resident(b), "the clean tensor went");
+    assert!(m.is_resident(a));
+    let s = m.stats();
+    assert_eq!(s.bytes_to_host, 0, "nothing was copied to the host");
+    assert_eq!((s.evictions, s.clean_evictions), (1, 1));
+    assert_eq!(s.free_victims_chosen, 1);
+}
+
+#[test]
+fn free_victim_slack_zero_keeps_the_policy_order() {
+    let mut m = slack_manager(Policy::EvictLookahead, 0);
+    let [a, b, c, d] = slack_setup(&mut m, Hint::Evictable);
+    // The policy's choice, a, needed farthest away, is evicted and copied.
+    m.expect_accesses(&[d, c, b, a]).unwrap();
+    m.ensure_resident(&[d]).unwrap();
+    assert!(!m.is_resident(a));
+    assert!(m.is_resident(b));
+    let s = m.stats();
+    assert_eq!(s.bytes_to_host, BYTES as u64);
+    assert_eq!(s.free_victims_chosen, 0);
+}
+
+#[test]
+fn free_victim_slack_respects_the_distance() {
+    let mut m = slack_manager(Policy::EvictLookahead, 1);
+    let [a, b, c, d] = slack_setup(&mut m, Hint::Evictable);
+    // a is at position 3, c at 2 and b at 1. c needs a copy, so it is no
+    // better than a, and b is 2 positions sooner, beyond the slack of 1.
+    m.expect_accesses(&[d, b, c, a]).unwrap();
+    m.ensure_resident(&[d]).unwrap();
+    assert!(!m.is_resident(a));
+    assert!(m.is_resident(b) && m.is_resident(c));
+    assert_eq!(m.stats().free_victims_chosen, 0);
+}
+
+#[test]
+fn free_victim_slack_respects_the_hint_rank() {
+    let mut m = slack_manager(Policy::EvictLookahead, 1);
+    let [a, b, c, d] = slack_setup(&mut m, Hint::Hot);
+    // b is one position nearer than a, and free, but Hot: an Evictable
+    // tensor is not traded for a Hot one. (c, the other Evictable one, needs
+    // a copy.)
+    m.expect_accesses(&[d, c, b, a]).unwrap();
+    m.ensure_resident(&[d]).unwrap();
+    assert!(!m.is_resident(a));
+    assert!(m.is_resident(b));
+    assert_eq!(m.stats().free_victims_chosen, 0);
+}
+
+#[test]
+fn free_victim_slack_does_not_trade_an_undeclared_victim_for_a_declared_one() {
+    let mut m = slack_manager(Policy::EvictLookahead, 1);
+    let [a, b, c, d] = slack_setup(&mut m, Hint::Evictable);
+    // a has no declared use, so it goes first; b is declared, so however
+    // close, it is not within the slack of "never".
+    m.expect_accesses(&[d, c, b]).unwrap();
+    m.ensure_resident(&[d]).unwrap();
+    assert!(!m.is_resident(a));
+    assert!(m.is_resident(b));
+    assert_eq!(m.stats().free_victims_chosen, 0);
+}
+
+#[test]
+fn free_victim_slack_is_ignored_without_lookahead() {
+    let mut m = slack_manager(Policy::EvictLru, 5);
+    let [a, b, c, d] = slack_setup(&mut m, Hint::Evictable);
+    // The same plan as the first test, but LRU evicts a, the least recently
+    // used, and the slack does not apply.
+    m.expect_accesses(&[d, c, b, a]).unwrap();
+    m.ensure_resident(&[d]).unwrap();
+    assert!(!m.is_resident(a));
+    assert!(m.is_resident(b));
+    assert_eq!(m.stats().free_victims_chosen, 0);
 }

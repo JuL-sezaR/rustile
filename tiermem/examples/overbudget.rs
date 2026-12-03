@@ -5,7 +5,7 @@
 //!       [--prefetch N] [--host-limit-mib N] [--host-alloc lazy|eager]
 //!       [--copy-streams N] [--work N] [--dirty] [--budget-mib N]
 //!       [--layers N] [--layer-mib N] [--epochs N] [--runs N] [--trace PATH]
-//!       [--register device|host]
+//!       [--register device|host] [--free-victim-slack N]
 //!
 //! MODE is one of:
 //!   strict       no eviction: behaves like a GPU with only --budget-mib of memory
@@ -14,6 +14,10 @@
 //!
 //! --lookahead declares the layer order up front and evicts the layer needed
 //! farthest in the future instead of the least recently used one.
+//! --free-victim-slack N lets an access evict a layer needed up to N
+//! positions sooner than the farthest one, if the farthest needs a copy to
+//! the host and the nearer one does not (`Config::free_victim_slack`; needs
+//! --lookahead; 0, the default, keeps the policy's order).
 //! --prefetch N also starts reloading the next N declared layers while the
 //! current one is being computed on (needs --lookahead).
 //! --host-limit-mib N caps the host RAM held for spilled layers.
@@ -45,8 +49,8 @@
 //! run.
 //!
 //! The reported time is split into setup (creating and registering the
-//! layers, which already spills the ones that do not fit), run (the epochs)
-//! and the final check of the result.
+//! layers, which with --register device already spills the ones that do not
+//! fit), run (the epochs) and the final check of the result.
 
 use cutile::api;
 use cutile::prelude::*;
@@ -93,6 +97,7 @@ struct Args {
     mode: Mode,
     lookahead: bool,
     prefetch: usize,
+    free_victim_slack: usize,
     host_limit_mib: Option<usize>,
     host_alloc: HostAlloc,
     copy_streams: usize,
@@ -112,6 +117,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Args {
         mode: Mode::Spill,
         lookahead: false,
         prefetch: 0,
+        free_victim_slack: 0,
         host_limit_mib: None,
         host_alloc: HostAlloc::Lazy,
         copy_streams: 2,
@@ -137,6 +143,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Args {
             "rebuild" => args.mode = Mode::Rebuild,
             "--lookahead" => args.lookahead = true,
             "--prefetch" => args.prefetch = num("--prefetch"),
+            "--free-victim-slack" => args.free_victim_slack = num("--free-victim-slack"),
             "--host-limit-mib" => args.host_limit_mib = Some(num("--host-limit-mib")),
             "--host-alloc" => {
                 args.host_alloc = match it.next().as_deref() {
@@ -167,6 +174,10 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Args {
     assert!(
         args.prefetch == 0 || args.lookahead,
         "--prefetch needs --lookahead"
+    );
+    assert!(
+        args.free_victim_slack == 0 || args.lookahead,
+        "--free-victim-slack needs --lookahead"
     );
     assert!(args.runs >= 1, "--runs needs at least 1");
     assert!(
@@ -252,6 +263,7 @@ fn run_once(args: &Args, write_trace: bool) -> Result<Outcome, Box<dyn std::erro
     };
     let mut mgr = Manager::new(Config {
         prefetch_depth: args.prefetch,
+        free_victim_slack: args.free_victim_slack,
         host_limit_bytes: args.host_limit_mib.map_or(usize::MAX, |mib| mib * MIB),
         host_alloc: args.host_alloc,
         copy_streams: args.copy_streams,
@@ -386,7 +398,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     println!(
-        "mode={}{}{}{}{}{} budget={} MiB working set={} MiB ({} x {} MiB) epochs={}",
+        "mode={}{}{}{}{}{}{} budget={} MiB working set={} MiB ({} x {} MiB) epochs={}",
         match args.mode {
             Mode::Strict => "strict",
             Mode::Spill => "spill",
@@ -395,6 +407,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if args.lookahead { " lookahead" } else { "" },
         if args.prefetch > 0 {
             format!(" prefetch={}", args.prefetch)
+        } else {
+            String::new()
+        },
+        if args.free_victim_slack > 0 {
+            format!(" free-victim-slack={}", args.free_victim_slack)
         } else {
             String::new()
         },
@@ -491,6 +508,10 @@ fn print_counters(args: &Args, outcome: &Outcome) {
         "write-backs     {} (started ahead of eviction)",
         s.write_backs
     );
+    println!(
+        "free victims    {} (evicted instead of a layer needing a copy)",
+        s.free_victims_chosen
+    );
     println!("reconstructions {}", s.reconstructions);
     println!(
         "moved           {moved_mib:.0} MiB (to host {} + to device {})",
@@ -574,6 +595,23 @@ mod tests {
         );
         assert_eq!((a.epochs, a.trace.as_deref()), (30, Some("out.json")));
         assert!(a.host_alloc == HostAlloc::Eager);
+    }
+
+    #[test]
+    fn the_free_victim_slack_is_zero_by_default() {
+        assert_eq!(args(&[]).free_victim_slack, 0);
+    }
+
+    #[test]
+    fn the_free_victim_slack_is_read_from_the_command_line() {
+        let a = args(&["spill", "--lookahead", "--free-victim-slack", "2"]);
+        assert_eq!(a.free_victim_slack, 2);
+    }
+
+    #[test]
+    #[should_panic(expected = "--free-victim-slack needs --lookahead")]
+    fn the_free_victim_slack_needs_lookahead() {
+        args(&["spill", "--free-victim-slack", "1"]);
     }
 
     #[test]
@@ -682,6 +720,47 @@ mod tests {
             .expect("the second layer finds no host memory");
         assert!(failure.contains("FAILED admitting layer 1"), "{failure}");
         assert!(failure.contains("host budget exceeded"), "{failure}");
+    }
+
+    /// Four 1 MiB layers under a 2 MiB budget, registered from the host: the
+    /// workload runs to the end and every element of the sum is right, with
+    /// and without prefetch and written layers, and with a free-victim slack.
+    #[test]
+    fn registering_from_the_host_computes_the_right_sum() {
+        let base = [
+            "spill",
+            "--lookahead",
+            "--register",
+            "host",
+            "--layers",
+            "4",
+            "--layer-mib",
+            "1",
+            "--budget-mib",
+            "2",
+            "--epochs",
+            "2",
+        ];
+        let with_prefetch: Vec<&str> = base
+            .iter()
+            .copied()
+            .chain(["--prefetch", "1", "--dirty"])
+            .collect();
+        let with_slack: Vec<&str> = with_prefetch
+            .iter()
+            .copied()
+            .chain(["--free-victim-slack", "2"])
+            .collect();
+        for list in [&base[..], &with_prefetch[..], &with_slack[..]] {
+            let outcome = run_once(&args(list), false).unwrap();
+            assert!(outcome.failure.is_none(), "{list:?}: {:?}", outcome.failure);
+            assert_eq!(outcome.errors, 0, "{list:?}");
+            assert_eq!(outcome.elements, 262_144, "{list:?}");
+            assert!(
+                outcome.stats.reloads > 0,
+                "{list:?}: the layers did not fit"
+            );
+        }
     }
 
     #[test]

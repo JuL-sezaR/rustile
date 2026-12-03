@@ -15,7 +15,9 @@ Ideas that are not implemented or not measured are in
 [NOVELTIES.md](NOVELTIES.md). The feasibility report for the next milestone
 is in [docs/milestone-2-feasibility.md](docs/milestone-2-feasibility.md), and
 the design for the tile kernels and the manager changes they need is in
-[docs/design/kernels.md](docs/design/kernels.md).
+[docs/design/kernels.md](docs/design/kernels.md), and the follow-ups to the
+manager are in
+[docs/design/manager-followups.md](docs/design/manager-followups.md).
 
 ## Crates
 
@@ -208,16 +210,24 @@ share it and the host limit counts exactly the bytes held.
 
 `Config::host_alloc` chooses when the memory is locked:
 
-- `HostAlloc::Lazy` (the default) locks a block the first time a spill finds
-  no free one of its size, as before. Each block is locked on its own, so
-  blocks of different sizes never leave unusable gaps; an unused block of
-  another size is unlocked when the host limit needs its room.
+- `HostAlloc::Lazy` (the default) locks a block the first time a spill, or a
+  tensor registered from host memory, finds no free one of its size, as
+  before. Each block is locked on its own, so blocks of different sizes never
+  leave unusable gaps; an unused block of another size is unlocked when the
+  host limit needs its room.
 - `HostAlloc::Eager` locks one arena of `Config::host_limit_bytes` when the
   first spillable tensor is registered, and never grows it. If its free space
   ends up in pieces too small for a spill, the blocks are moved together.
 
 In both modes a spill fails with `HostBudgetExceeded` only when the bytes
 held plus the bytes asked for exceed the limit.
+
+`Manager::release_host_memory()` gives memory back in lazy mode: it unlocks
+every block that holds nothing (its tensor was unregistered, written to, or
+lost its clean copy) and returns the bytes unlocked. A block that holds a
+spilled tensor, a clean copy or a copy in flight is kept, and a later spill
+locks a new block as usual. In eager mode it does nothing, since the arena is
+locked once on purpose.
 
 `Stats::pinned_bytes` and `Stats::pin_time` report what was locked and how
 long it took. The benchmark now splits its time into setup (creating and
@@ -516,6 +526,64 @@ What this shows:
   704 MiB after 3 epochs, where one layer never leaves the device, and all
   768 MiB after 30.
 
+## Cost-aware eviction for accesses
+
+`Config::free_victim_slack` (default 0) applies to `Policy::EvictLookahead`.
+When an access needs room and the tensor the policy would evict first needs a
+copy to the host, the manager evicts instead the first tensor in the policy's
+order that is free to evict (it has a host copy or can be rebuilt), has the
+same hint rank, and is needed at most `free_victim_slack` positions sooner. A
+tensor with no declared use is traded only for another with none.
+`Stats::free_victims_chosen` counts these evictions. Automatic prefetch is not
+affected: it only evicts tensors that are free to evict anyway. Issue #7
+describes the case it is for: with `--dirty --prefetch 1`, an access falls
+back to evicting the layer it has just written and waits for its copy.
+
+```sh
+cargo run --release -p tiermem --example overbudget -- \
+  spill --lookahead --dirty --epochs 30 --prefetch 1 --work 8 --free-victim-slack 2
+```
+
+RTX 5080 Laptop, WSL2, 2026-12-03, `spill --lookahead --dirty --epochs 30
+--prefetch 1`, 12 x 64 MiB layers in a 256 MiB budget. Each command was one
+process: a warmup run that is not reported, then 5 runs. There were three
+rounds, each running slack 0, 1 and 2 in turn at each work level, so that the
+slack values alternate (issue #12). Run is the run phase: the range of the
+three per-round medians. The counters are from the last run of each command;
+where they differ between rounds the range is given.
+
+| Kernels per layer | Slack | Run | Reloads per epoch | Free victims | Moved |
+|---|---|---|---|---|---|
+| 1 | 0 | 1.645 to 1.693 s | 10.8 | 0 | 41984 MiB |
+| 1 | 1 | 1.634 to 1.704 s | 10.8 | 0 | 41984 MiB |
+| 1 | 2 | 1.674 to 1.707 s | 10.8 | 0 | 41984 MiB |
+| 8 | 0 | 1.790 to 1.843 s | 12.0 | 0 | 46464 MiB |
+| 8 | 1 | 1.811 to 1.836 s | 12.0 (11.9 in round 3) | 0 (3 in round 3) | 46080 to 46464 MiB |
+| 8 | 2 | 1.671 to 1.773 s | 10.6 to 10.8 | 138 to 158 | 41344 to 41984 MiB |
+
+What this shows:
+
+- **Slack 0 is unchanged.** Its counters are identical in all three rounds
+  at both work levels, as the default should be.
+- **At 1 kernel per layer the slack never applies.** No access found a layer
+  within 2 positions that was free to evict: free victims is 0 in all six
+  runs with a slack, and every counter matches slack 0. 114 of the 332
+  evictions still copy to the host at eviction.
+- **At 8 kernels a slack of 2 moves less, but is not measurably faster.**
+  Reloads fall from 12.0 to 10.6 to 10.8 per epoch, the bytes moved by about
+  10%, and prefetches from 348 to 150 to 176. The fewer reloads were not
+  expected: a nearer victim is needed again sooner, so it could have cost
+  reloads instead. No trace was taken, so why is not confirmed. 10.8 is
+  also the count at 1 kernel, and issue #7 traced 12.0 to write-backs
+  falling behind the prefetches. The per-round run medians do not overlap
+  (1.671 to 1.773 s against 1.790 to 1.843 s), but the medians of them,
+  1.705 and 1.800 s, differ by 5%, below the 10% run-to-run variance, and
+  one slack-2 run reached 1.820 s. It is not claimed as a speedup.
+- **A slack of 1 is too small here.** It chose a free victim 3 times in the
+  three counted runs (90 epochs), and its times are inside slack 0's range.
+
+The default stays 0.
+
 ## Tile kernels
 
 `tilekernels` holds kernels written in cuTile Rust, each tested against a
@@ -714,8 +782,9 @@ What this shows:
 - The element type is checked when a tensor is read back, not when the code
   is compiled: `tensor::<T>`, `tensor_mut::<T>` and `unregister::<T>` return
   `TierError::WrongDType` if `T` is not the type the tensor was registered
-  with. Tensors with no elements and tensors of rank 0 are still not
-  supported.
+  with. Tensors with no elements are not supported: `register_host` refuses
+  them, and cutile's allocator does not make one for `register`. Tensors of
+  rank 0 are (tested by `rank_zero_tensors_round_trip`).
 - `register_host` copies the data once more, from the caller's memory into a
   page-locked block, and every tensor registered this way needs such a block,
   including one that would never have been evicted.
@@ -739,7 +808,9 @@ What this shows:
 - Prefetching a workload that writes reloads more (10.8 to 12 layers per
   epoch here instead of 8.8, see issue #7), and is slower than not
   prefetching when a layer's compute is shorter than its copies (see the
-  `--dirty` table).
+  `--dirty` table). `free_victim_slack` 2 brings 8 kernels per layer from
+  12.0 back to 10.8 reloads per epoch, with no measurable change in time,
+  and does nothing at 1 kernel (see "Cost-aware eviction for accesses").
 - With `Policy::EvictLru`, a written workload gets write-backs from
   automatic prefetch but no prefetches: the tensor written back is the one
   the next access evicts. Seen in review, not measured in the benchmark.
@@ -748,8 +819,10 @@ What this shows:
 - Writing to a tensor whose write-back is in flight waits for the copy and
   then throws it away.
 - Page-locked host memory is unlocked only when the host limit needs the
-  room for a block of another size, or when the manager is dropped. There
-  is no call to give unused blocks back.
+  room for a block of another size, when `release_host_memory` is called
+  (lazy mode only), or when the manager is dropped. Eager mode keeps its
+  arena locked until the manager is dropped. Nothing calls
+  `release_host_memory` automatically.
 - The eager arena needs a host limit. With tensors of different sizes its
   free space can end up in pieces; the manager then moves blocks together,
   which waits for every copy in flight and copies host memory. That cost is
