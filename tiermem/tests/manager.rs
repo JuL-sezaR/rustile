@@ -1777,6 +1777,34 @@ fn evicting_a_tensor_larger_than_the_host_limit_takes_nothing() {
 }
 
 #[test]
+fn rank_zero_tensors_round_trip() {
+    // Room for one scalar, so each access evicts the other.
+    let mut m = Manager::new(Config::new(size_of::<f32>(), Policy::EvictLru));
+    let a = m
+        .register(upload(vec![5.0f32], &[]), Hint::Evictable)
+        .unwrap();
+    let b = m.register_host(&[6.0f32], &[], Hint::Evictable).unwrap();
+    assert_eq!(m.shape(a).unwrap(), &[] as &[usize]);
+    assert_eq!(m.shape(b).unwrap(), &[] as &[usize]);
+
+    m.ensure_resident(&[b]).unwrap(); // spills a, copying it to the host
+    assert!(!m.is_resident(a));
+    assert_eq!(m.tensor::<f32>(b).unwrap().shape(), &[] as &[i32]);
+    assert_eq!(read_back::<f32>(&m, b), [6.0]);
+
+    m.ensure_resident(&[a]).unwrap(); // reloads a; b goes out clean
+    assert!(!m.is_resident(b));
+    assert_eq!(m.tensor::<f32>(a).unwrap().shape(), &[] as &[i32]);
+    assert_eq!(read_back::<f32>(&m, a), [5.0]);
+    let s = m.stats();
+    assert_eq!((s.evictions, s.clean_evictions, s.reloads), (2, 1, 2));
+
+    let a = m.unregister::<f32>(a).unwrap().expect("resident");
+    assert_eq!(a.shape(), &[] as &[i32]);
+    assert_eq!(m.unregister::<f32>(b).unwrap().map(|_| ()), None);
+}
+
+#[test]
 fn host_registered_tensors_can_be_prefetched() {
     let mut m = Manager::new(Config::new(3 * BIG, Policy::EvictLru));
     let a = m
