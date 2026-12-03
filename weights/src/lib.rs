@@ -3,15 +3,19 @@
 //!
 //! [`read_header`] reads and checks a file's header with the `safetensors`
 //! crate's own validation (offsets contiguous from 0, shape times element size
-//! equal to each byte span, checked arithmetic).
+//! equal to each byte span, checked arithmetic). [`load_file`] then registers
+//! each tensor with [`Manager::register_host`], reading one tensor at a time.
 
 mod error;
 
-use std::io::Read;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
 
 use cutile::half::bf16;
 use safetensors::Dtype;
 use safetensors::tensor::Metadata;
+use tiermem::{Hint, Manager, TensorId, TierError};
 
 pub use error::LoadError;
 
@@ -114,8 +118,112 @@ fn read_or(reader: &mut impl Read, buf: &mut [u8], why: &str) -> Result<(), Load
     })
 }
 
+/// A tensor of the file and where it went.
+#[derive(Debug, Clone)]
+pub struct LoadedTensor {
+    pub name: String,
+    pub element: Element,
+    pub shape: Vec<usize>,
+    /// `None` for a tensor with no elements, which the manager cannot hold.
+    pub id: Option<TensorId>,
+}
+
+/// Registers every tensor of the safetensors file at `path` with
+/// [`Manager::register_host`], in file order, with the hint that `hint(name)`
+/// returns. Nothing is put on the device. The tensors come back in file
+/// order.
+///
+/// Each tensor's bytes are read on their own and dropped once it is
+/// registered, so the extra host memory used is about twice the largest
+/// tensor. An unsupported element type is found before anything is
+/// registered. On any later error, the tensors this call registered are
+/// unregistered again; tensors registered before the call are untouched.
+pub fn load_file(
+    mgr: &mut Manager,
+    path: &Path,
+    hint: &dyn Fn(&str) -> Hint,
+) -> Result<Vec<LoadedTensor>, LoadError> {
+    let mut file = File::open(path)?;
+    let file_len = file.metadata()?.len();
+    let header = read_header(&mut file, file_len)?;
+    let mut loaded: Vec<LoadedTensor> = Vec::with_capacity(header.len());
+    for t in header {
+        match load_one(mgr, &mut file, &t, hint) {
+            Ok(id) => loaded.push(LoadedTensor {
+                name: t.name,
+                element: t.element,
+                shape: t.shape,
+                id,
+            }),
+            Err(e) => {
+                unregister_all(mgr, &loaded);
+                return Err(e);
+            }
+        }
+    }
+    Ok(loaded)
+}
+
+/// Reads one tensor's bytes and registers it; `None` if it has no elements.
+fn load_one(
+    mgr: &mut Manager,
+    file: &mut File,
+    t: &HeaderTensor,
+    hint: &dyn Fn(&str) -> Hint,
+) -> Result<Option<TensorId>, LoadError> {
+    if t.bytes == 0 {
+        return Ok(None);
+    }
+    file.seek(SeekFrom::Start(t.start))?;
+    let mut bytes = vec![0u8; t.bytes];
+    file.read_exact(&mut bytes)?;
+    register_bytes(mgr, t.element, &bytes, &t.shape, hint(&t.name))
+        .map(Some)
+        .map_err(|source| LoadError::Tier {
+            name: t.name.clone(),
+            source,
+        })
+}
+
+/// Converts `bytes` to `element`'s type and registers them from the host.
+fn register_bytes(
+    mgr: &mut Manager,
+    element: Element,
+    bytes: &[u8],
+    shape: &[usize],
+    hint: Hint,
+) -> Result<TensorId, TierError> {
+    match element {
+        Element::BF16 => mgr.register_host(&convert::<bf16>(bytes), shape, hint),
+        Element::F32 => mgr.register_host(&convert::<f32>(bytes), shape, hint),
+        Element::F64 => mgr.register_host(&convert::<f64>(bytes), shape, hint),
+        Element::I64 => mgr.register_host(&convert::<i64>(bytes), shape, hint),
+        Element::U8 => mgr.register_host(&convert::<u8>(bytes), shape, hint),
+    }
+}
+
+/// Unregisters each tensor of `loaded` that went into the manager.
+pub(crate) fn unregister_all(mgr: &mut Manager, loaded: &[LoadedTensor]) {
+    for t in loaded {
+        if let Some(id) = t.id {
+            unregister_any(mgr, t.element, id);
+        }
+    }
+}
+
+/// Unregisters `id` as the type `element` names, ignoring the result: the
+/// caller is already handling an error, and the id came from this crate.
+pub(crate) fn unregister_any(mgr: &mut Manager, element: Element, id: TensorId) {
+    let _ = match element {
+        Element::BF16 => mgr.unregister::<bf16>(id).map(drop),
+        Element::F32 => mgr.unregister::<f32>(id).map(drop),
+        Element::F64 => mgr.unregister::<f64>(id).map(drop),
+        Element::I64 => mgr.unregister::<i64>(id).map(drop),
+        Element::U8 => mgr.unregister::<u8>(id).map(drop),
+    };
+}
+
 /// An element type that can be built from its little-endian bytes.
-#[allow(dead_code)] // used by `load_file` (step 13)
 pub(crate) trait FromLeBytes: cutile::DType {
     const SIZE: usize;
     fn from_le(chunk: &[u8]) -> Self;
@@ -159,7 +267,6 @@ impl FromLeBytes for u8 {
 /// The values in `bytes`, read as little-endian `T`s.
 ///
 /// Panics if `bytes.len()` is not a multiple of `T::SIZE`.
-#[allow(dead_code)] // used by `load_file` (step 13)
 pub(crate) fn convert<T: FromLeBytes>(bytes: &[u8]) -> Vec<T> {
     assert!(
         bytes.len().is_multiple_of(T::SIZE),
