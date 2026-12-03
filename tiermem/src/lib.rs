@@ -48,7 +48,10 @@ use std::time::{Duration, Instant};
 /// How expensive a tensor is to move off the device, in eviction order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Hint {
-    /// Never evicted. Admission fails if pinned tensors alone exceed the budget.
+    /// Never evicted. Registering a device tensor fails if pinned tensors
+    /// alone would exceed the budget. [`Manager::register_host`] does not
+    /// check the budget, so there the failure comes at the first
+    /// [`Manager::ensure_resident`].
     Pinned,
     /// Latency-critical; evicted only after every `Evictable` tensor is gone.
     Hot,
@@ -101,8 +104,9 @@ pub enum Policy {
 /// memory that has been locked is kept for reuse either way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostAlloc {
-    /// Lock a block the first time a spill finds no free one. The cost lands
-    /// on the eviction that needs it.
+    /// Lock a block the first time a spill, or a tensor registered from host
+    /// memory, finds no free one. The cost lands on the eviction or the
+    /// registration that needs it.
     Lazy,
     /// Lock one arena of [`Config::host_limit_bytes`] when the first tensor
     /// backed by a spill is registered, and serve every spill from it. The
@@ -979,8 +983,9 @@ impl Manager {
         }
     }
 
-    /// Frees host memory for a spill of `bytes` that found no block. Returns
-    /// false when there is nothing left to free.
+    /// Frees host memory for a spill, or a registration from host memory, of
+    /// `bytes` that found no block. Returns false when there is nothing left
+    /// to free.
     fn reclaim_host(&mut self, bytes: usize) -> Result<bool, TierError> {
         // A write-back that has finished holds a clean copy like any other.
         let saving: Vec<TensorId> = self
