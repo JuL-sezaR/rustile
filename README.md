@@ -868,7 +868,9 @@ BF16. None of them is timed.
 What this shows: each kernel agrees with a plain CPU loop in `f64` to within
 F32 rounding, on sizes below, at and above a tile. It says nothing about how
 fast they are. `grouped_causal_attention`, `causal_conv_silu` and
-`gated_delta` hold a whole sequence in one tile, so they stop at 512 tokens.
+`gated_delta` hold a whole sequence in one tile, so they stop at 64 tokens,
+the longest tile that has been compiled and tested. Heads stop at 256 wide in
+attention and 128 in `gated_delta`, for the same reason.
 
 ## Running ARC 1.0's trunk
 
@@ -890,7 +892,7 @@ ARC_DIR=$HOME/models/arc-1.0-20261111 ARC_REF=$HOME/models/arc-ref/trunk.safeten
   cargo test --release -p arcmodel --test trunk -- --ignored --nocapture --test-threads=1
 ```
 
-RTX 5080 Laptop, WSL2, 2026-12-07, commit `e26df08`. Each error is the
+RTX 5080 Laptop, WSL2, 2026-12-07, commit `420be6c`. Each error is the
 largest absolute difference over the largest magnitude in the reference
 tensor; each half and layer runs on the reference's own input. The table
 gives the worst layer of each kind, and
@@ -905,6 +907,7 @@ gives the worst layer of each kind, and
 |---|---|
 | Intermediates inside layers 0 and 3 | within 2.0e-6 |
 | Embedding rows | bit for bit |
+| 64 tokens (the 23, then repeats of them), first 23 rows | 7.3e-7 |
 | Token ids through the final norm, chained | 8.4e-7 (3.5e-5 absolute) |
 | 768 MiB budget against room for everything | bit for bit, on two requests in a row |
 | At 768 MiB, after both requests | 66 evictions (66 clean), 226 reloads, 1,717,979,264 bytes to the device, 0 to the host, peak resident 803,932,736 bytes |
@@ -1012,8 +1015,11 @@ What this shows:
 - `arcmodel` runs only the trunk. The signal heads, the question head (upper
   layers and pointer), the vision tower and the routing heads load but do not
   run.
-- The trunk takes one sequence of 1 to 512 token ids, with no batching and no
-  KV cache. There is no tokenizer.
+- The trunk takes one sequence of 1 to 64 token ids, with no batching and no
+  KV cache. There is no tokenizer. Attention, the convolution and the delta
+  rule hold the sequence in one tile; a run that included 100 and 512 tokens
+  used all of a 31 GiB machine's memory while compiling, and which kernel and
+  length did it is not established.
 - The trunk keeps ARC's weights in BF16 (two small tensors per linear
   attention layer are F32) and computes activations in F32. It was compared
   with an F32 reference on one 23-token input, not with a BF16 run.
