@@ -170,6 +170,116 @@ pub fn attention(
     y
 }
 
+/// A causal depthwise convolution over the tokens, then SiLU. `x` is
+/// `[tokens, channels]` and `w` `[channels, width]`, whose last column weighs
+/// the current token; tokens before the first are zero.
+pub fn causal_conv_silu(
+    x: &[f64],
+    w: &[f64],
+    tokens: usize,
+    channels: usize,
+    width: usize,
+) -> Vec<f64> {
+    assert_eq!(x.len(), tokens * channels);
+    assert_eq!(w.len(), channels * width);
+    let mut y = vec![0.0; x.len()];
+    for t in 0..tokens {
+        for c in 0..channels {
+            let sum: f64 = (0..width)
+                .filter(|&j| t + j + 1 >= width)
+                .map(|j| w[c * width + j] * x[(t + j + 1 - width) * channels + c])
+                .sum();
+            y[t * channels + c] = sum * sigmoid(sum);
+        }
+    }
+    y
+}
+
+/// `exp(-exp(a_log[h]) * softplus(a[t][h] + dt_bias[h]))`, `[tokens, heads]`.
+pub fn delta_decay(
+    a: &[f64],
+    a_log: &[f64],
+    dt_bias: &[f64],
+    tokens: usize,
+    heads: usize,
+) -> Vec<f64> {
+    assert_eq!(a.len(), tokens * heads);
+    assert_eq!(a_log.len(), heads);
+    assert_eq!(dt_bias.len(), heads);
+    a.iter()
+        .enumerate()
+        .map(|(i, &a)| {
+            let h = i % heads;
+            let x = a + dt_bias[h];
+            let softplus = x.max(0.0) + (-x.abs()).exp().ln_1p();
+            (-a_log[h].exp() * softplus).exp()
+        })
+        .collect()
+}
+
+/// `1 / (1 + exp(-x))`, elementwise.
+pub fn sigmoids(x: &[f64]) -> Vec<f64> {
+    x.iter().map(|&x| sigmoid(x)).collect()
+}
+
+/// The gated delta rule, token by token. `q`, `k`, `v` are
+/// `[tokens, heads * dim]`, `decay` and `beta` `[tokens, heads]`. q and k are
+/// divided by `sqrt(sum(x^2) + 1e-6)` and q then by `sqrt(dim)`; per head,
+/// from `S = 0`: `S *= decay`, `S += k ((v - S^T k) beta)^T`,
+/// `out = S^T q`.
+#[allow(clippy::too_many_arguments)]
+pub fn gated_delta(
+    q: &[f64],
+    k: &[f64],
+    v: &[f64],
+    decay: &[f64],
+    beta: &[f64],
+    tokens: usize,
+    heads: usize,
+    dim: usize,
+) -> Vec<f64> {
+    assert_eq!(q.len(), tokens * heads * dim);
+    assert_eq!(k.len(), q.len());
+    assert_eq!(v.len(), q.len());
+    assert_eq!(decay.len(), tokens * heads);
+    assert_eq!(beta.len(), tokens * heads);
+    let unit = |x: &[f64]| -> Vec<f64> {
+        let inv = 1.0 / (x.iter().map(|v| v * v).sum::<f64>() + 1e-6).sqrt();
+        x.iter().map(|v| v * inv).collect()
+    };
+    let mut y = vec![0.0; q.len()];
+    for h in 0..heads {
+        // state[i * dim + j]: key position i, value position j.
+        let mut state = vec![0.0; dim * dim];
+        for t in 0..tokens {
+            let at = (t * heads + h) * dim;
+            let key = unit(&k[at..at + dim]);
+            let query = unit(&q[at..at + dim]);
+            let value = &v[at..at + dim];
+            let (d, b) = (decay[t * heads + h], beta[t * heads + h]);
+            state.iter_mut().for_each(|s| *s *= d);
+            let delta: Vec<f64> = (0..dim)
+                .map(|j| {
+                    let recalled: f64 = (0..dim).map(|i| key[i] * state[i * dim + j]).sum();
+                    (value[j] - recalled) * b
+                })
+                .collect();
+            for i in 0..dim {
+                for j in 0..dim {
+                    state[i * dim + j] += key[i] * delta[j];
+                }
+            }
+            let scale = 1.0 / (dim as f64).sqrt();
+            for j in 0..dim {
+                y[at + j] = (0..dim)
+                    .map(|i| query[i] * scale * state[i * dim + j])
+                    .sum();
+            }
+        }
+    }
+    y
+}
+
 /// `out[i] = table[ids[i]]`, where `table` has `d` columns. A row of `zero`
 /// for an id that is negative or not less than the number of table rows
 /// (`table.len() / d`).
@@ -295,6 +405,39 @@ mod tests {
         // heads 0 and 1 read the first value, 2 and 3 the second.
         let y = attention(&[1.0; 4], &[1.0, 1.0], &[5.0, 7.0], 1, 4, 2, 1);
         close(&y, &[5.0, 5.0, 7.0, 7.0], 1e-12);
+    }
+
+    #[test]
+    fn a_convolution_that_weighs_only_the_oldest_two_delays_by_one() {
+        let x = [1.0, 2.0, 3.0];
+        let silu = |v: f64| v * sigmoid(v);
+        let now = causal_conv_silu(&x, &[0.0, 0.0, 0.0, 1.0], 3, 1, 4);
+        close(&now, &[silu(1.0), silu(2.0), silu(3.0)], 1e-15);
+        let late = causal_conv_silu(&x, &[0.0, 0.0, 1.0, 0.0], 3, 1, 4);
+        close(&late, &[0.0, silu(1.0), silu(2.0)], 1e-15);
+    }
+
+    #[test]
+    fn the_decay_for_all_zeros_is_a_half() {
+        // softplus(0) = ln 2, and exp(-1 * ln 2) = 1/2.
+        close(&delta_decay(&[0.0], &[0.0], &[0.0], 1, 1), &[0.5], 1e-15);
+    }
+
+    #[test]
+    fn the_delta_rule_writes_decays_and_corrects() {
+        // One head of dimension 1, so q and k normalise to (almost) 1.
+        // Token 0: S = 0.5 * 2 = 1. Token 1: S = 0.5, then S += 3 - 0.5.
+        let y = gated_delta(
+            &[1.0, 1.0],
+            &[1.0, 1.0],
+            &[2.0, 3.0],
+            &[1.0, 0.5],
+            &[0.5, 1.0],
+            2,
+            1,
+            1,
+        );
+        close(&y, &[1.0, 3.0], 1e-5);
     }
 
     #[test]
