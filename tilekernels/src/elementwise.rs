@@ -1,4 +1,4 @@
-//! Elementwise operations on two F32 tensors of the same 2-D shape.
+//! Elementwise operations on F32 tensors of one 2-D shape.
 
 use crate::kernels::entries;
 use crate::{KernelError, dims_2d, tiles};
@@ -32,6 +32,15 @@ pub fn silu_mul(gate: &Tensor<f32>, up: &Tensor<f32>) -> Result<Tensor<f32>, Ker
 pub fn sigmoid_mul(x: &Tensor<f32>, gate: &Tensor<f32>) -> Result<Tensor<f32>, KernelError> {
     let (mut y, bm, bn) = output(x, gate)?;
     entries::sigmoid_mul((&mut y).partition([bm, bn]), x, gate)
+        .generics(vec![bm.to_string(), bn.to_string()])
+        .sync()?;
+    Ok(y)
+}
+
+/// `y = sigmoid(x)`: the delta rule's write gate.
+pub fn sigmoid(x: &Tensor<f32>) -> Result<Tensor<f32>, KernelError> {
+    let (mut y, bm, bn) = output(x, x)?;
+    entries::sigmoid((&mut y).partition([bm, bn]), x)
         .generics(vec![bm.to_string(), bn.to_string()])
         .sync()?;
     Ok(y)
