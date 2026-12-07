@@ -277,4 +277,84 @@ pub(crate) mod entries {
         let tb: Tile<f32, { [BM, BN] }> = b.load_like(y);
         y.store(ta + tb);
     }
+
+    /// Copies block `first + p1 * step` of `x`'s columns into block `p1` of
+    /// `y`, for the row tile `p0`.
+    #[cutile::entry()]
+    fn take_blocks<const BM: i32, const BW: i32>(
+        y: &mut Tensor<f32, { [BM, BW] }>,
+        x: &Tensor<f32, { [-1, -1] }>,
+        first: i32,
+        step: i32,
+    ) {
+        let pid: (i32, i32, i32) = get_tile_block_id();
+        let t: Tile<f32, { [BM, BW] }> = x
+            .partition(shape![BM, BW])
+            .load([pid.0, first + pid.1 * step]);
+        y.store(t);
+    }
+
+    /// `y[d] = x[d] * cos[d] + x[d ^ BH] * sin[d]` within heads of
+    /// `blocks * BH` columns, `blocks` even. A block holds `BH` columns, so
+    /// the partner of column `d` is the same position in the neighbouring
+    /// block.
+    #[cutile::entry()]
+    fn rotate_pairs<const BM: i32, const BH: i32>(
+        y: &mut Tensor<f32, { [BM, BH] }>,
+        x: &Tensor<f32, { [-1, -1] }>,
+        cos: &Tensor<f32, { [-1, -1] }>,
+        sin: &Tensor<f32, { [-1, -1] }>,
+        blocks: i32,
+    ) {
+        let pid: (i32, i32, i32) = get_tile_block_id();
+        let block: i32 = pid.1;
+        let partner: i32 = block + 1 - 2 * (block % 2);
+        let within: i32 = block % blocks;
+        let part_x = x.partition(shape![BM, BH]);
+        let tx: Tile<f32, { [BM, BH] }> = part_x.load([pid.0, block]);
+        let tp: Tile<f32, { [BM, BH] }> = part_x.load([pid.0, partner]);
+        let tc: Tile<f32, { [BM, BH] }> = cos.partition(shape![BM, BH]).load([pid.0, within]);
+        let ts: Tile<f32, { [BM, BH] }> = sin.partition(shape![BM, BH]).load([pid.0, within]);
+        y.store(tx * tc + tp * ts);
+    }
+
+    /// Causal attention for query head `p1`, which reads key/value head
+    /// `p1 / group`. The tile holds the whole sequence. Tokens past the end
+    /// read as zero; the causal mask hides them from every real token, and
+    /// their own rows are clipped by the store.
+    #[cutile::entry()]
+    fn causal_attention<const BT: i32, const BD: i32>(
+        y: &mut Tensor<f32, { [BT, BD] }>,
+        q: &Tensor<f32, { [-1, -1] }>,
+        k: &Tensor<f32, { [-1, -1] }>,
+        v: &Tensor<f32, { [-1, -1] }>,
+        group: i32,
+        scale: f32,
+    ) {
+        let pid: (i32, i32, i32) = get_tile_block_id();
+        let head: i32 = pid.1;
+        let kv: i32 = head / group;
+        let tq: Tile<f32, { [BT, BD] }> = q.partition(shape![BT, BD]).load([0i32, head]);
+        let tk: Tile<f32, { [BT, BD] }> = k.partition(shape![BT, BD]).load([0i32, kv]);
+        let tv: Tile<f32, { [BT, BD] }> = v.partition(shape![BT, BD]).load([0i32, kv]);
+        let tkt: Tile<f32, { [BD, BT] }> = tk.transpose();
+        let zero: Tile<f32, { [BT, BT] }> = constant(0.0f32, shape![BT, BT]);
+        let scores: Tile<f32, { [BT, BT] }> = mma(tq, tkt, zero);
+        let st: Tile<f32, { [BT, BT] }> = scale.broadcast(shape![BT, BT]);
+        let scores: Tile<f32, { [BT, BT] }> = scores * st;
+        let idx: Tile<i32, { [BT] }> = iota(shape![BT]);
+        let row: Tile<i32, { [BT, BT] }> = idx.reshape(shape![BT, 1]).broadcast(shape![BT, BT]);
+        let col: Tile<i32, { [BT, BT] }> = idx.reshape(shape![1, BT]).broadcast(shape![BT, BT]);
+        let seen: Tile<bool, { [BT, BT] }> = le_tile(col, row);
+        let ninf: Tile<f32, { [BT, BT] }> = constant(f32::NEG_INFINITY, shape![BT, BT]);
+        let scores: Tile<f32, { [BT, BT] }> = select(seen, scores, ninf);
+        let mx: Tile<f32, { [BT] }> = reduce_max(scores, 1i32);
+        let mx: Tile<f32, { [BT, BT] }> = mx.reshape(shape![BT, 1]).broadcast(shape![BT, BT]);
+        let num: Tile<f32, { [BT, BT] }> = exp(scores - mx);
+        let den: Tile<f32, { [BT] }> = reduce_sum(num, 1i32);
+        let den: Tile<f32, { [BT, BT] }> = den.reshape(shape![BT, 1]).broadcast(shape![BT, BT]);
+        let weights: Tile<f32, { [BT, BT] }> = num / den;
+        let out: Tile<f32, { [BT, BD] }> = constant(0.0f32, shape![BT, BD]);
+        y.store(mma(weights, tv, out));
+    }
 }
