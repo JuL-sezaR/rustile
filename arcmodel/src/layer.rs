@@ -7,7 +7,7 @@ use tiermem::Manager;
 use tilekernels::{add, rmsnorm_zero_centered};
 use weights::arc::ArcWeights;
 
-use crate::{EPS, ModelError, attention, check_layer_input, layer_weight};
+use crate::{EPS, ModelError, attention, check_layer_input, layer_weight, linear_attention};
 
 /// Receives each intermediate of a forward pass by name, so a test can
 /// compare it with the reference's.
@@ -55,12 +55,11 @@ pub(crate) fn resident(
     let norm = mgr.tensor::<bf16>(layer_weight(arc, layer, "input_layernorm.weight")?)?;
     let h = rmsnorm_zero_centered(x, norm, EPS)?;
     tap("normed", &h);
-    if !is_full_attention(layer) {
-        return Err(ModelError::Input(format!(
-            "layer {layer} uses linear attention, which is not implemented yet"
-        )));
-    }
-    let out = attention::resident(mgr, arc, layer, &h, tap)?;
+    let out = if is_full_attention(layer) {
+        attention::resident(mgr, arc, layer, &h, tap)?
+    } else {
+        linear_attention::resident(mgr, arc, layer, &h, tap)?
+    };
     tap("mixer", &out);
     Ok(add(x, &out)?)
 }

@@ -8,6 +8,7 @@
 
 mod attention;
 mod layer;
+mod linear_attention;
 mod mlp;
 pub mod rope;
 
