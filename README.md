@@ -17,17 +17,19 @@ is in [docs/milestone-2-feasibility.md](docs/milestone-2-feasibility.md), and
 the design for the tile kernels and the manager changes they need is in
 [docs/design/kernels.md](docs/design/kernels.md), and the follow-ups to the
 manager are in
-[docs/design/manager-followups.md](docs/design/manager-followups.md), and
-loading ARC 1.0's weights is specified in
-[docs/design/arc-weights.md](docs/design/arc-weights.md).
+[docs/design/manager-followups.md](docs/design/manager-followups.md).
+Loading ARC 1.0's weights is specified in
+[docs/design/arc-weights.md](docs/design/arc-weights.md), and running its
+trunk in [docs/design/arc-forward.md](docs/design/arc-forward.md).
 
 ## Crates
 
 | Crate | What it is |
 |---|---|
 | [`tiermem`](tiermem/) | VRAM budget manager for tensors of any element type, registered from the device or from host memory: residency hints, eviction (spill to pinned host RAM or rebuild), lookahead eviction, prefetch and asynchronous write-back on copy streams of its own, a pool of page-locked host memory (locked as needed or up front) with a limit, soft-limit pressure callbacks with hysteresis, recoverable budget errors with a diagnostic snapshot, Chrome-trace timeline. |
-| [`tilekernels`](tilekernels/) | Tile kernels on cuTile Rust, each tested against a CPU reference: softmax, RMSNorm, embedding gather and a linear layer. |
+| [`tilekernels`](tilekernels/) | Tile kernels on cuTile Rust, each tested against a CPU reference: softmax, RMSNorm, embedding gather, a linear layer, and what ARC's decoder layers need on top of those (rotary positions, causal attention, a causal convolution, the gated delta rule and elementwise gates). |
 | [`weights`](weights/) | Loads safetensors files into a `tiermem` manager from host memory, one tensor at a time, with a hint per tensor name. `weights::arc` knows ARC 1.0's three weight files and which of their tensors to keep on the device. |
+| [`arcmodel`](arcmodel/) | ARC 1.0's shared trunk (embedding, decoder layers 0 to 11, final norm) on weights a `tiermem` manager holds, checked layer by layer against `transformers`. |
 | [`vecadd`](vecadd/) | The original cuTile hello-world: a single tile kernel adding two vectors. |
 
 ## Milestone 1: run a working set larger than the budget
@@ -848,10 +850,82 @@ What this shows:
   twice the work a plain product needs, so these ratios are not a speed
   claim.
 
+### Kernels for ARC's layers
+
+These work on F32 activations, and read BF16 weights where ARC stores them in
+BF16. None of them is timed.
+
+| Function | What it computes | Test limit per element |
+|---|---|---|
+| `linear_bf16w` | `x @ wᵀ + bias` with F32 `x` and BF16 `w` | `16 × 2⁻²⁴ × Σ\|terms\|` |
+| `rmsnorm_zero_centered` | RMSNorm whose gain is `1 + w` | `1e-6 + 1e-5 × \|reference\|` |
+| `silu_mul`, `sigmoid_mul`, `add` | gates and residual connections | `1e-6 + 1e-5 × \|reference\|` |
+| `take_blocks`, `rotate_pairs` | splitting heads; rotary positions | `1e-5 + 1e-5 × \|reference\|` |
+| `grouped_causal_attention` | causal attention with several query heads per key-value head | `1e-5 + 1e-5 × \|reference\|` |
+| `causal_conv_silu` | causal depthwise convolution over the tokens, then SiLU | `1e-5 + 1e-5 × \|reference\|` |
+| `sigmoid`, `delta_decay`, `gated_delta` | the gates and the recurrence of linear attention | `1e-5 + 1e-5 × \|reference\|` |
+
+What this shows: each kernel agrees with a plain CPU loop in `f64` to within
+F32 rounding, on sizes below, at and above a tile. It says nothing about how
+fast they are. `grouped_causal_attention`, `causal_conv_silu` and
+`gated_delta` hold a whole sequence in one tile, so they stop at 512 tokens.
+
+## Running ARC 1.0's trunk
+
+`arcmodel::trunk(&mut manager, &arc, &ids)` runs the part of ARC 1.0 that
+every request goes through: the embedding rows of the token ids, decoder
+layers 0 to 11 and the final norm. Layers 3, 7 and 11 use full attention and
+the other nine linear attention (a gated delta rule). The weights are the
+ones `weights::arc::load` registered; each layer is made resident as the pass
+reaches it, and the order is given to the manager with `expect_accesses`.
+
+The reference is the same model in `transformers` 5.26.0 with `torch` 2.15.0,
+in F32 on the CPU, run on 23 fixed token ids by
+[`tools/arc_reference.py`](tools/arc_reference.py), which saves every layer's
+input, intermediates and output:
+
+```sh
+uv run tools/arc_reference.py ~/models/arc-1.0-20261111 ~/models/arc-ref/trunk.safetensors
+ARC_DIR=$HOME/models/arc-1.0-20261111 ARC_REF=$HOME/models/arc-ref/trunk.safetensors \
+  cargo test --release -p arcmodel --test trunk -- --ignored --nocapture --test-threads=1
+```
+
+RTX 5080 Laptop, WSL2, 2026-12-07, commit `e26df08`. Each error is the
+largest absolute difference over the largest magnitude in the reference
+tensor; each half and layer runs on the reference's own input. The table
+gives the worst layer of each kind, and
+[docs/design/arc-forward.md](docs/design/arc-forward.md) all twelve.
+
+| Layers | Mixer half | MLP half | Whole layer |
+|---|---|---|---|
+| Linear attention (0–2, 4–6, 8–10) | 4.6e-7 | 4.3e-7 | 6.6e-7 |
+| Full attention (3, 7, 11) | 5.9e-7 | 1.2e-6 | 1.3e-6 |
+
+| Check | Result |
+|---|---|
+| Intermediates inside layers 0 and 3 | within 2.0e-6 |
+| Embedding rows | bit for bit |
+| Token ids through the final norm, chained | 8.4e-7 (3.5e-5 absolute) |
+| 768 MiB budget against room for everything | bit for bit, on two requests in a row |
+| At 768 MiB, after both requests | 66 evictions (66 clean), 226 reloads, 1,717,979,264 bytes to the device, 0 to the host, peak resident 803,932,736 bytes |
+
+What this shows:
+
+- **The trunk computes what `transformers` computes**, for this input, to
+  within F32 rounding. The limit set before the run was 1e-4; the worst
+  layer is more than 70 times under it.
+- **Evicting does not change the answer.** At 768 MiB the embedding table
+  and the lower layers do not fit together, so tensors are dropped and copied
+  in again between and during requests, and the output has the same bits.
+- **Nothing is copied back to the host**: the pass writes no weight, so every
+  eviction reuses the copy made at registration.
+- **It does not show speed.** Nothing here is timed.
+
 ## Limitations
 
 - The budget is the manager's own accounting, not the driver's free-memory
-  counter, and unmanaged allocations (here the two accumulators) are outside it.
+  counter, and unmanaged allocations (the benchmark's two accumulators, the
+  trunk's activations) are outside it.
 - Single GPU, single thread. The manager holds tensors of any element type
   under one byte budget; the benchmark still uses only `f32`.
 - The element type is checked when a tensor is read back, not when the code
@@ -932,9 +1006,19 @@ What this shows:
   about 35%: one case of the RMSNorm run was 35% faster than another doing
   the same work, on the GPU and on the CPU alike. Only a case's own spread
   (min to max) is narrow.
-- Only the linear layer and gather have been run on tensors the manager
-  holds, and only in tests: softmax and RMSNorm have not, and no benchmark
-  runs these kernels on managed tensors.
+- No benchmark runs these kernels on managed tensors; only tests do. Softmax
+  on its own has not been run on them (attention has its own inside the
+  kernel).
+- `arcmodel` runs only the trunk. The signal heads, the question head (upper
+  layers and pointer), the vision tower and the routing heads load but do not
+  run.
+- The trunk takes one sequence of 1 to 512 token ids, with no batching and no
+  KV cache. There is no tokenizer.
+- The trunk keeps ARC's weights in BF16 (two small tensors per linear
+  attention layer are F32) and computes activations in F32. It was compared
+  with an F32 reference on one 23-token input, not with a BF16 run.
+- The trunk is not timed. It launches one kernel per step and waits for each,
+  and has not been tuned.
 
 ## Building
 
@@ -948,4 +1032,6 @@ cargo test -p weights       # runs on the GPU; the header tests do not need one
 # ARC's real files, downloaded as in docs/design/arc-weights.md:
 ARC_DIR=$HOME/models/arc-1.0-20261111 \
   cargo test --release -p weights --test arc -- --ignored
+cargo test -p arcmodel      # the unit tests; they do not need a GPU
+# The trunk against the reference: see "Running ARC 1.0's trunk".
 ```
