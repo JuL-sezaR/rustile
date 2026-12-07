@@ -2,6 +2,7 @@
 
 use crate::kernels::entries;
 use crate::{Float, KernelError, dims_2d, tiles};
+use cutile::half::bf16;
 use cutile::prelude::*;
 
 /// `y[i][j] = x[i][j] / sqrt(mean_j(x[i][j]^2) + eps) * gain[j]`, with `x` of
@@ -40,8 +41,32 @@ pub fn rmsnorm_into<E: Float>(
     E::launch_rmsnorm(y, x, gain, eps, bm, bd)
 }
 
+/// RMSNorm with the gain `1 + w`, for F32 input and BF16 weights:
+/// `y = x / sqrt(mean(x^2) + eps) * (1 + w)` along the columns. This is the
+/// form Qwen3.5 stores its layer, final and q/k norms in.
+pub fn rmsnorm_zero_centered(
+    x: &Tensor<f32>,
+    w: &Tensor<bf16>,
+    eps: f32,
+) -> Result<Tensor<f32>, KernelError> {
+    let (rows, d) = check(x, w)?;
+    let (bm, bd) = tiles::row_tiles(rows, d)?;
+    let mut y = api::zeros::<f32>(&[rows, d]).sync()?;
+    entries::rmsnorm_zero_centered_f32((&mut y).partition([bm, bd]), x, w, eps)
+        .generics(vec![
+            bf16::DTYPE.as_str().to_string(),
+            bm.to_string(),
+            bd.to_string(),
+        ])
+        .sync()?;
+    Ok(y)
+}
+
 /// `x` is 2-D and `gain` has one element per column.
-fn check<E: Float>(x: &Tensor<E>, gain: &Tensor<E>) -> Result<(usize, usize), KernelError> {
+fn check<X: DType, G: DType>(
+    x: &Tensor<X>,
+    gain: &Tensor<G>,
+) -> Result<(usize, usize), KernelError> {
     let (rows, d) = dims_2d("x", x.shape())?;
     match gain.shape() {
         [n] if *n as usize == d => Ok((rows, d)),

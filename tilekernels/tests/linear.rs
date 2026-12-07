@@ -7,7 +7,7 @@ use cutile::api;
 use cutile::half::bf16;
 use cutile::prelude::*;
 use tilekernels::tiles::LinearTiles;
-use tilekernels::{Float, KernelError, linear, linear_into, reference};
+use tilekernels::{Float, KernelError, linear, linear_bf16w, linear_into, reference};
 
 /// The tolerance factor for an output of this type: `16 × unit roundoff`,
 /// times the sum of the magnitudes of the terms.
@@ -203,4 +203,59 @@ fn an_empty_dimension_is_a_shape_error() {
         let w = api::meta::<f32>(&ws).sync().unwrap();
         expect_shape_error(linear(&x, &w, None), &format!("x {xs:?} and w {ws:?}"));
     }
+}
+
+/// F32 input with BF16 weights, against the same reference and limit.
+fn check_bf16w(m: usize, k: usize, n: usize, with_bias: bool) {
+    let xs = rnd(m * k, 1);
+    let ws: Vec<bf16> = from_f32s(&rnd(n * k, 2));
+    let bs = rnd(n, 3);
+    let x = dev(xs.clone(), &[m, k]);
+    let w = dev(ws.clone(), &[n, k]);
+    let b = dev(bs.clone(), &[n]);
+    let y = linear_bf16w(&x, &w, with_bias.then_some(&b)).expect("linear_bf16w");
+    assert_eq!(y.shape(), [m as i32, n as i32]);
+    let bias = with_bias.then(|| to_f64s(&bs));
+    let (want, scale) = reference::linear(&to_f64s(&xs), &to_f64s(&ws), bias.as_deref(), m, k, n);
+    let (f, tiny) = factor::<f32>();
+    let got = to_f64s(&host(&y));
+    let ratio = worst(
+        got.iter()
+            .zip(&want)
+            .zip(&scale)
+            .map(|((g, w), s)| (g - w).abs() / (f * s + tiny)),
+    );
+    println!("bf16w {m}x{k}x{n}: worst error / limit {ratio:.3}");
+    assert!(
+        ratio <= 1.0,
+        "bf16w {m}x{k}x{n}: {ratio:.3} times the limit"
+    );
+}
+
+#[test]
+fn bf16_weights_with_f32_input_match_the_reference() {
+    // Around the tile, then ARC's shapes: the MLP's up and down projections.
+    for (m, k, n) in [
+        (64, 32, 64),
+        (65, 33, 65),
+        (1, 1, 1),
+        (23, 1024, 3584),
+        (23, 3584, 1024),
+    ] {
+        check_bf16w(m, k, n, false);
+    }
+    check_bf16w(23, 100, 70, true);
+}
+
+#[test]
+fn bf16_weights_report_wrong_shapes_before_launching() {
+    let x = dev(rnd(2 * 3, 1), &[2, 3]);
+    let w: Tensor<bf16> = dev(from_f32s(&rnd(4 * 2, 2)), &[4, 2]);
+    expect_shape_error(linear_bf16w(&x, &w, None), "w has the wrong width");
+    let w: Tensor<bf16> = dev(from_f32s(&rnd(4 * 3, 2)), &[4, 3]);
+    let bias = dev(rnd(3, 3), &[3]);
+    expect_shape_error(
+        linear_bf16w(&x, &w, Some(&bias)),
+        "bias has the wrong length",
+    );
 }

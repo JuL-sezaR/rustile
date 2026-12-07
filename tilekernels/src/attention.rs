@@ -1,0 +1,142 @@
+//! What full attention needs besides a linear layer and a norm: splitting
+//! columns into heads, rotary positions, and the attention itself. All F32
+//! on 2-D `[tokens, columns]` tensors, with a head's columns next to each
+//! other.
+
+use crate::kernels::entries;
+use crate::{KernelError, dims_2d, tiles};
+use cutile::prelude::*;
+
+/// Row by row, the `count` blocks of `width` columns of `x` that start at
+/// block `first` and are `step` blocks apart. `width` is a power of two up to
+/// [`tiles::MAX_HEAD`] and every block taken lies inside `x`.
+pub fn take_blocks(
+    x: &Tensor<f32>,
+    width: usize,
+    first: usize,
+    step: usize,
+    count: usize,
+) -> Result<Tensor<f32>, KernelError> {
+    let (rows, cols) = dims_2d("x", x.shape())?;
+    tiles::check_head("width", width, tiles::MAX_HEAD)?;
+    let end = count
+        .checked_sub(1)
+        .and_then(|last| last.checked_mul(step))
+        .and_then(|span| span.checked_add(first)?.checked_add(1))
+        .and_then(|blocks| blocks.checked_mul(width));
+    match end {
+        Some(end) if end <= cols => {}
+        _ => {
+            return Err(KernelError::shape(format!(
+                "{count} blocks of {width} from block {first}, {step} apart, \
+                 do not lie inside {cols} columns"
+            )));
+        }
+    }
+    let (bm, _) = tiles::elementwise_tiles(rows, width)?;
+    let mut y = api::zeros::<f32>(&[rows, count * width]).sync()?;
+    entries::take_blocks(
+        (&mut y).partition([bm, width]),
+        x,
+        first as i32,
+        step as i32,
+    )
+    .generics(vec![bm.to_string(), width.to_string()])
+    .sync()?;
+    Ok(y)
+}
+
+/// Rotates pairs of columns within heads: for `x` of `[tokens, heads * dim]`
+/// and `cos`, `sin` of `[tokens, dim]`,
+/// `y[d] = x[d] * cos[d] + x[d ^ half] * sin[d]` in every head.
+///
+/// This is rotary position embedding when the caller builds the tables: the
+/// signs go into `sin`, and columns that do not turn get `cos = 1` and
+/// `sin = 0`. `half` is a power of two up to [`tiles::MAX_HEAD`] and `dim` a
+/// multiple of `2 * half`.
+pub fn rotate_pairs(
+    x: &Tensor<f32>,
+    cos: &Tensor<f32>,
+    sin: &Tensor<f32>,
+    half: usize,
+) -> Result<Tensor<f32>, KernelError> {
+    let (rows, cols) = dims_2d("x", x.shape())?;
+    let (cos_rows, dim) = dims_2d("cos", cos.shape())?;
+    tiles::check_head("half", half, tiles::MAX_HEAD)?;
+    if sin.shape() != cos.shape() || cos_rows != rows {
+        return Err(KernelError::shape(format!(
+            "cos and sin must both be [{rows}, dim], got {:?} and {:?}",
+            cos.shape(),
+            sin.shape()
+        )));
+    }
+    if dim == 0 || dim % (2 * half) != 0 || cols % dim != 0 {
+        return Err(KernelError::shape(format!(
+            "{cols} columns must be heads of dim = {dim}, a multiple of {}",
+            2 * half
+        )));
+    }
+    let (bm, _) = tiles::elementwise_tiles(rows, half)?;
+    let mut y = api::zeros::<f32>(&[rows, cols]).sync()?;
+    entries::rotate_pairs(
+        (&mut y).partition([bm, half]),
+        x,
+        cos,
+        sin,
+        (dim / half) as i32,
+    )
+    .generics(vec![bm.to_string(), half.to_string()])
+    .sync()?;
+    Ok(y)
+}
+
+/// Causal attention with grouped key/value heads: `q` is
+/// `[tokens, heads * head_dim]`, `k` and `v` are
+/// `[tokens, kv_heads * head_dim]`, and query head `h` reads key/value head
+/// `h / (heads / kv_heads)`. Each token's output is
+/// `softmax_j<=i(q_i · k_j / sqrt(head_dim)) @ v`.
+///
+/// One block per query head holds the whole sequence in one tile, so
+/// `tokens` is at most [`tiles::MAX_SEQUENCE`]. `head_dim` is a power of two
+/// up to [`tiles::MAX_HEAD`] and `heads` a multiple of `kv_heads`.
+pub fn grouped_causal_attention(
+    q: &Tensor<f32>,
+    k: &Tensor<f32>,
+    v: &Tensor<f32>,
+    head_dim: usize,
+) -> Result<Tensor<f32>, KernelError> {
+    let (tokens, q_cols) = dims_2d("q", q.shape())?;
+    let (k_tokens, k_cols) = dims_2d("k", k.shape())?;
+    tiles::check_head("head_dim", head_dim, tiles::MAX_HEAD)?;
+    if k_tokens != tokens || v.shape() != k.shape() {
+        return Err(KernelError::shape(format!(
+            "k and v must both be [{tokens}, kv_heads * {head_dim}], got {:?} and {:?}",
+            k.shape(),
+            v.shape()
+        )));
+    }
+    if q_cols % head_dim != 0 || k_cols % head_dim != 0 || k_cols == 0 {
+        return Err(KernelError::shape(format!(
+            "q has {q_cols} columns and k {k_cols}: both must be whole heads of {head_dim}"
+        )));
+    }
+    let (heads, kv_heads) = (q_cols / head_dim, k_cols / head_dim);
+    if heads % kv_heads != 0 {
+        return Err(KernelError::shape(format!(
+            "{heads} query heads do not divide over {kv_heads} key/value heads"
+        )));
+    }
+    let bt = tiles::sequence_tile(tokens)?;
+    let mut y = api::zeros::<f32>(&[tokens, q_cols]).sync()?;
+    entries::causal_attention(
+        (&mut y).partition([bt, head_dim]),
+        q,
+        k,
+        v,
+        (heads / kv_heads) as i32,
+        1.0 / (head_dim as f32).sqrt(),
+    )
+    .generics(vec![bt.to_string(), head_dim.to_string()])
+    .sync()?;
+    Ok(y)
+}

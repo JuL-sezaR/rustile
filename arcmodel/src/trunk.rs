@@ -1,0 +1,129 @@
+//! The trunk: embedding, decoder layers 0 to 11 and the final norm.
+
+use std::sync::Arc;
+
+use cutile::api;
+use cutile::half::bf16;
+use cutile::prelude::*;
+use tiermem::{Manager, TensorId};
+use tilekernels::tiles::MAX_SEQUENCE;
+use tilekernels::{gather, rmsnorm_zero_centered};
+use weights::arc::ArcWeights;
+
+use crate::{EPS, HIDDEN, LAYERS, ModelError, check_layer_input, mixer, mlp, weight};
+
+/// Rows of the embedding table.
+pub const VOCABULARY: usize = 248_320;
+
+/// Checks token ids before anything is launched. The gather kernel would
+/// give a row of zeros for an id outside the table, not an error.
+fn check_ids(ids: &[i32]) -> Result<(), ModelError> {
+    if ids.is_empty() || ids.len() > MAX_SEQUENCE {
+        return Err(ModelError::Input(format!(
+            "a sequence has 1 to {MAX_SEQUENCE} tokens, not {}",
+            ids.len()
+        )));
+    }
+    match ids
+        .iter()
+        .find(|&&id| usize::try_from(id).map_or(true, |id| id >= VOCABULARY))
+    {
+        Some(id) => Err(ModelError::Input(format!(
+            "token id {id} is outside the vocabulary of {VOCABULARY}"
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Decoder layer `i` on `x`, `[tokens, 1024]`: both halves, with the layer's
+/// weights made resident once.
+pub fn layer(
+    mgr: &mut Manager,
+    arc: &ArcWeights,
+    i: usize,
+    x: &Tensor<f32>,
+) -> Result<Tensor<f32>, ModelError> {
+    check_layer_input(i, x)?;
+    mgr.ensure_resident(&arc.layer(i))?;
+    let mid = mixer::resident(mgr, arc, i, x, &mut |_, _| {})?;
+    mlp::resident(mgr, arc, i, &mid)
+}
+
+/// The embedding rows of `ids` as F32, `[tokens, 1024]`.
+pub fn embed(mgr: &mut Manager, arc: &ArcWeights, ids: &[i32]) -> Result<Tensor<f32>, ModelError> {
+    check_ids(ids)?;
+    let table = arc.embedding();
+    mgr.ensure_resident(&[table])?;
+    let ids_on_device = api::copy_host_vec_to_device(&Arc::new(ids.to_vec()))
+        .sync()?
+        .reshape(&[ids.len()])?;
+    let rows = gather(mgr.tensor::<bf16>(table)?, &ids_on_device)?;
+    // cutile's `convert` takes one dimension.
+    let flat = rows.reshape(&[ids.len() * HIDDEN])?;
+    Ok(api::convert::<bf16, f32>(Arc::new(flat))
+        .sync()?
+        .reshape(&[ids.len(), HIDDEN])?)
+}
+
+/// The trunk's output for one sequence of token ids: the embedding, layers 0
+/// to 11 and the final norm, `[tokens, 1024]`.
+///
+/// Tells the manager the order it will ask for the weights in
+/// ([`Manager::expect_accesses`]), then makes each stage's weights resident
+/// as it gets to it, so the budget only has to hold the largest stage (the
+/// embedding table).
+///
+/// The access plan is the pass's own: one declared before the call is
+/// discarded, and none is left behind, also when the pass fails.
+pub fn trunk(mgr: &mut Manager, arc: &ArcWeights, ids: &[i32]) -> Result<Tensor<f32>, ModelError> {
+    check_ids(ids)?;
+    let norm = weight(arc, "norm.weight")?;
+    let mut order: Vec<TensorId> = vec![arc.embedding()];
+    order.extend((0..LAYERS).flat_map(|i| arc.layer(i)));
+    order.push(norm);
+    // Declarations are appended to what is there, and a failed pass would
+    // leave the rest of its own to steer later eviction.
+    mgr.clear_expected();
+    mgr.expect_accesses(&order)?;
+    let out = forward(mgr, arc, ids, norm);
+    mgr.clear_expected();
+    out
+}
+
+/// The stages of [`trunk`], in the order it declares them.
+fn forward(
+    mgr: &mut Manager,
+    arc: &ArcWeights,
+    ids: &[i32],
+    norm: TensorId,
+) -> Result<Tensor<f32>, ModelError> {
+    let mut x = embed(mgr, arc, ids)?;
+    for i in 0..LAYERS {
+        x = layer(mgr, arc, i, &x)?;
+    }
+    mgr.ensure_resident(&[norm])?;
+    Ok(rmsnorm_zero_centered(&x, mgr.tensor::<bf16>(norm)?, EPS)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn refused(ids: &[i32]) -> bool {
+        matches!(check_ids(ids), Err(ModelError::Input(_)))
+    }
+
+    #[test]
+    fn ids_inside_the_vocabulary_are_accepted_up_to_the_limit() {
+        assert!(check_ids(&[0, VOCABULARY as i32 - 1]).is_ok());
+        assert!(check_ids(&vec![1; MAX_SEQUENCE]).is_ok());
+    }
+
+    #[test]
+    fn ids_outside_the_vocabulary_or_too_many_or_none_are_refused() {
+        assert!(refused(&[]));
+        assert!(refused(&[-1]));
+        assert!(refused(&[5, VOCABULARY as i32]));
+        assert!(refused(&vec![1; MAX_SEQUENCE + 1]));
+    }
+}

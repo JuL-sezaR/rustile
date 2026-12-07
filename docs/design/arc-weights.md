@@ -13,7 +13,7 @@ The user asked for this on 2026-12-03: "write a todo file around loading
 ARC's weights as managed tensors". That is the decision to use ARC for step
 b; the rule "do not pick a model for Milestone 2" in kernels.md is lifted for
 step b only. Steps c (forward pass) and d (budget benchmark) are not part of
-it.
+it. The first part of step c is [arc-forward.md](arc-forward.md).
 
 Work is on the branch `arc-weights`.
 
@@ -80,19 +80,22 @@ past it). The files go outside the repo:
 D=$HOME/models/arc-1.0-20261111
 B=https://huggingface.co/rayline-ai/ARC-1.0/resolve/0062084a85e6c454ee331e290d108f4c8b87f91d
 mkdir -p "$D/question_head/qh4in-full-e3"
-for f in model.safetensors \
+for f in config.json model.safetensors \
          question_head/qh4in-full-e3/upper.safetensors \
          question_head/qh4in-full-e3/pointer.safetensors; do
   curl -fL --retry 3 -o "$D/$f" "$B/$f"
 done
 cd "$D" && sha256sum -c <<'EOF'
+7c7b7e9ebf9ae653091d85d3df3b6fe0c3c20b633a3d789b0431d01c372c17cd  config.json
 87938497338ec46f0d8ff68b8d3203d4d3846fd0bd4b4037bfce020a737d7bda  model.safetensors
 28cb057bb55559e99704ddc58d499c3f2aed0f5af5eb7b39381c354d81f91b8a  question_head/qh4in-full-e3/upper.safetensors
 54782f5e1b5d8fc2050a2fc301b025e4cfb96748e6a038835cddadd5c8403eda  question_head/qh4in-full-e3/pointer.safetensors
 EOF
 ```
 
-Sizes: 1,292,623,632, 996,241,632 and 2,097,396 bytes. If a sum does not
+Sizes: 314,380 (config.json, needed from step 16 of
+[arc-forward.md](arc-forward.md)), 1,292,623,632, 996,241,632 and 2,097,396
+bytes. If a sum does not
 match, delete that file, download it again once, and stop if it still does
 not match.
 

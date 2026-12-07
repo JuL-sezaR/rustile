@@ -49,6 +49,7 @@ jobs:
         run: |
           cargo test -p tilekernels --test float_out
           cargo test -p weights --lib --test header
+          cargo test -p arcmodel --lib
 
       - name: Install cargo-audit
         uses: taiki-e/install-action@v2

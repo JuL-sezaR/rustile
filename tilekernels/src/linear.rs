@@ -3,6 +3,7 @@
 use crate::kernels::entries;
 use crate::tiles::{LinearTiles, MAX_TILE_ELEMENTS};
 use crate::{Float, KernelError, dims_2d};
+use cutile::half::bf16;
 use cutile::prelude::*;
 
 /// `y[i][j] = sum_p x[i][p] * w[j][p] + bias[j]`, with `x` of shape `[m, k]`,
@@ -52,12 +53,42 @@ pub fn linear_into<E: Float>(
     }
 }
 
+/// [`linear`] with F32 input and BF16 weights, which the kernel converts to
+/// F32 a tile at a time, so no F32 copy of the weight is ever made. F32
+/// output and bias.
+pub fn linear_bf16w(
+    x: &Tensor<f32>,
+    w: &Tensor<bf16>,
+    bias: Option<&Tensor<f32>>,
+) -> Result<Tensor<f32>, KernelError> {
+    let (m, k, n) = check(x, w, bias)?;
+    let t = LinearTiles::for_shape(m, k, n)?;
+    let mut y = api::zeros::<f32>(&[m, n]).sync()?;
+    let zero;
+    let bias = match bias {
+        Some(b) => b,
+        None => {
+            zero = api::zeros::<f32>(&[n]).sync()?;
+            &zero
+        }
+    };
+    entries::linear_mixed_f32((&mut y).partition([t.bm, t.bn]), x, w, bias)
+        .generics(vec![
+            bf16::DTYPE.as_str().to_string(),
+            t.bm.to_string(),
+            t.bn.to_string(),
+            t.bk.to_string(),
+        ])
+        .sync()?;
+    Ok(y)
+}
+
 /// `x` is `[m, k]`, `w` is `[n, k]` and `bias` is `[n]`, all non-empty;
 /// returns `(m, k, n)`.
-fn check<E: Float>(
-    x: &Tensor<E>,
-    w: &Tensor<E>,
-    bias: Option<&Tensor<E::Out>>,
+fn check<X: DType, W: DType, B: DType>(
+    x: &Tensor<X>,
+    w: &Tensor<W>,
+    bias: Option<&Tensor<B>>,
 ) -> Result<(usize, usize, usize), KernelError> {
     let (m, k) = dims_2d("x", x.shape())?;
     let (n, kw) = dims_2d("w", w.shape())?;
