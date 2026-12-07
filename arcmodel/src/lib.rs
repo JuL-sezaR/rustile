@@ -7,13 +7,15 @@
 //! allocations, outside the budget.
 
 mod attention;
-mod layer;
 mod linear_attention;
+mod mixer;
 mod mlp;
 pub mod rope;
+mod trunk;
 
-pub use layer::{Tap, is_full_attention, mixer, mixer_tapped};
+pub use mixer::{Tap, is_full_attention, mixer, mixer_tapped};
 pub use mlp::mlp;
+pub use trunk::{VOCABULARY, embed, layer, trunk};
 
 use std::fmt;
 
