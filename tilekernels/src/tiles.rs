@@ -83,6 +83,23 @@ pub fn elementwise_tiles(rows: usize, cols: usize) -> Result<(usize, usize), Ker
     Ok((pow2("rows", rows)?.min(16), pow2("cols", cols)?.min(256)))
 }
 
+/// The longest sequence the kernels that hold a whole sequence in one tile
+/// take. Attention's score tile is `[tokens, tokens]`, and the first call's
+/// compile time grows with a tile's element count.
+pub const MAX_SEQUENCE: usize = 512;
+
+/// The token dimension of a one-tile-per-sequence kernel: the next power of
+/// two, at least 16.
+pub fn sequence_tile(tokens: usize) -> Result<usize, KernelError> {
+    check_dim("tokens", tokens)?;
+    if tokens > MAX_SEQUENCE {
+        return Err(KernelError::shape(format!(
+            "{tokens} tokens is over the limit of {MAX_SEQUENCE}"
+        )));
+    }
+    Ok(pow2("tokens", tokens)?.max(16))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LinearTiles {
     pub bm: usize,
@@ -204,6 +221,16 @@ mod tests {
         assert_eq!(elementwise_tiles(23, 3584).unwrap(), (16, 256));
         assert!(elementwise_tiles(0, 8).is_err());
         assert!(elementwise_tiles(8, i32::MAX as usize + 1).is_err());
+    }
+
+    #[test]
+    fn sequence_tile_covers_the_sequence_up_to_the_limit() {
+        assert_eq!(sequence_tile(1).unwrap(), 16);
+        assert_eq!(sequence_tile(16).unwrap(), 16);
+        assert_eq!(sequence_tile(23).unwrap(), 32);
+        assert_eq!(sequence_tile(MAX_SEQUENCE).unwrap(), MAX_SEQUENCE);
+        assert!(sequence_tile(MAX_SEQUENCE + 1).is_err());
+        assert!(sequence_tile(0).is_err());
     }
 
     fn linear(m: usize, k: usize, n: usize) -> (usize, usize, usize) {
