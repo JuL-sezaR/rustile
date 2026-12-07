@@ -50,6 +50,37 @@ pub fn rmsnorm(x: &[f64], gain: &[f64], rows: usize, cols: usize, eps: f64) -> V
     y
 }
 
+/// `1 / (1 + exp(-x))`.
+fn sigmoid(x: f64) -> f64 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+fn zip_map(a: &[f64], b: &[f64], f: impl Fn(f64, f64) -> f64) -> Vec<f64> {
+    assert_eq!(a.len(), b.len(), "the operands differ in length");
+    a.iter().zip(b).map(|(&a, &b)| f(a, b)).collect()
+}
+
+/// `y[i] = silu(gate[i]) * up[i]`, with `silu(x) = x * sigmoid(x)`.
+pub fn silu_mul(gate: &[f64], up: &[f64]) -> Vec<f64> {
+    zip_map(gate, up, |g, u| g * sigmoid(g) * u)
+}
+
+/// `y[i] = x[i] * sigmoid(gate[i])`.
+pub fn sigmoid_mul(x: &[f64], gate: &[f64]) -> Vec<f64> {
+    zip_map(x, gate, |x, g| x * sigmoid(g))
+}
+
+/// `y[i] = a[i] + b[i]`.
+pub fn add(a: &[f64], b: &[f64]) -> Vec<f64> {
+    zip_map(a, b, |a, b| a + b)
+}
+
+/// [`rmsnorm`] with the gain `1 + w`.
+pub fn rmsnorm_zero_centered(x: &[f64], w: &[f64], rows: usize, cols: usize, eps: f64) -> Vec<f64> {
+    let gain: Vec<f64> = w.iter().map(|w| 1.0 + w).collect();
+    rmsnorm(x, &gain, rows, cols, eps)
+}
+
 /// `out[i] = table[ids[i]]`, where `table` has `d` columns. A row of `zero`
 /// for an id that is negative or not less than the number of table rows
 /// (`table.len() / d`).
@@ -112,6 +143,35 @@ mod tests {
         for (i, (g, w)) in got.iter().zip(want).enumerate() {
             assert!((g - w).abs() <= tolerance, "element {i}: got {g}, want {w}");
         }
+    }
+
+    #[test]
+    fn silu_mul_of_zero_is_zero_and_of_ln3_is_three_quarters_of_ln3_times_up() {
+        let l = 3f64.ln();
+        close(&silu_mul(&[0.0, l], &[5.0, 4.0]), &[0.0, 3.0 * l], 1e-15);
+    }
+
+    #[test]
+    fn silu_of_a_very_negative_value_is_zero_not_nan() {
+        close(&silu_mul(&[-1e4], &[1.0]), &[0.0], 0.0);
+    }
+
+    #[test]
+    fn sigmoid_mul_halves_at_zero_and_takes_three_quarters_at_ln3() {
+        let y = sigmoid_mul(&[8.0, 8.0], &[0.0, 3f64.ln()]);
+        close(&y, &[4.0, 6.0], 1e-15);
+    }
+
+    #[test]
+    fn add_is_elementwise() {
+        close(&add(&[1.0, -2.0], &[0.5, 2.0]), &[1.5, 0.0], 0.0);
+    }
+
+    #[test]
+    fn zero_centred_rmsnorm_multiplies_by_one_plus_the_weight() {
+        let inv = 1.0 / 12.5f64.sqrt();
+        let y = rmsnorm_zero_centered(&[3.0, 4.0], &[0.0, 1.0], 1, 2, 0.0);
+        close(&y, &[3.0 * inv, 8.0 * inv], 1e-15);
     }
 
     #[test]
