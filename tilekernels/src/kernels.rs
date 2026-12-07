@@ -186,4 +186,95 @@ pub(crate) mod entries {
         let tb: Tile<f64, { [BM, BN] }> = tb.reshape(shape![1, BN]).broadcast(shape![BM, BN]);
         y.store(acc + tb);
     }
+
+    /// [`linear_f32`] with `f32` input and weights of type `E`, converted to
+    /// `f32` a tile at a time.
+    #[cutile::entry()]
+    fn linear_mixed_f32<E: ElementType, const BM: i32, const BN: i32, const BK: i32>(
+        y: &mut Tensor<f32, { [BM, BN] }>,
+        x: &Tensor<f32, { [-1, -1] }>,
+        w: &Tensor<E, { [-1, -1] }>,
+        b: &Tensor<f32, { [-1] }>,
+    ) {
+        let part_x = x.partition(shape![BM, BK]);
+        let part_w = w.partition(shape![BN, BK]);
+        let pid: (i32, i32, i32) = get_tile_block_id();
+        let k: i32 = x.shape()[1];
+        let nk: i32 = ceil_div(k, BK);
+        let mut acc: Tile<f32, { [BM, BN] }> = constant(0.0f32, shape![BM, BN]);
+        for i in 0i32..nk {
+            let tx: Tile<f32, { [BM, BK] }> = part_x.load([pid.0, i]);
+            let tw: Tile<E, { [BN, BK] }> = part_w.load([pid.1, i]);
+            let tw: Tile<f32, { [BN, BK] }> = convert_tile(tw);
+            let twt: Tile<f32, { [BK, BN] }> = tw.transpose();
+            acc = mma(tx, twt, acc);
+        }
+        let tb: Tile<f32, { [BN] }> = b.partition(shape![BN]).load([pid.1]);
+        let tb: Tile<f32, { [BM, BN] }> = tb.reshape(shape![1, BN]).broadcast(shape![BM, BN]);
+        y.store(acc + tb);
+    }
+
+    /// [`rmsnorm_f32`] with `f32` input and the gain `1 + w`, `w` of type `E`.
+    #[cutile::entry()]
+    fn rmsnorm_zero_centered_f32<E: ElementType, const BM: i32, const BD: i32>(
+        y: &mut Tensor<f32, { [BM, BD] }>,
+        x: &Tensor<f32, { [-1, -1] }>,
+        w: &Tensor<E, { [-1] }>,
+        eps: f32,
+    ) {
+        let tx: Tile<f32, { [BM, BD] }> = x.load_like(y);
+        let d: i32 = x.shape()[1];
+        let df: f32 = convert_scalar(d);
+        let ss: Tile<f32, { [BM] }> = reduce_sum(tx * tx, 1i32);
+        let ss: Tile<f32, { [BM, BD] }> = ss.reshape(shape![BM, 1]).broadcast(y.shape());
+        let dt: Tile<f32, { [BM, BD] }> = df.broadcast(y.shape());
+        let et: Tile<f32, { [BM, BD] }> = eps.broadcast(y.shape());
+        let inv: Tile<f32, { [BM, BD] }> = rsqrt(ss / dt + et, ftz::Disabled);
+        let tw: Tile<E, { [BD] }> = w.partition(shape![BD]).load([0i32]);
+        let tw: Tile<f32, { [BD] }> = convert_tile(tw);
+        let tw: Tile<f32, { [BM, BD] }> = tw.reshape(shape![1, BD]).broadcast(y.shape());
+        let one: Tile<f32, { [BM, BD] }> = constant(1.0f32, shape![BM, BD]);
+        y.store(tx * inv * (one + tw));
+    }
+
+    /// `silu(a) * b`, elementwise, with `silu(x) = x / (1 + exp(-x))`. For a
+    /// very negative `x` the exponential is `inf` and the quotient 0.
+    #[cutile::entry()]
+    fn silu_mul<const BM: i32, const BN: i32>(
+        y: &mut Tensor<f32, { [BM, BN] }>,
+        a: &Tensor<f32, { [-1, -1] }>,
+        b: &Tensor<f32, { [-1, -1] }>,
+    ) {
+        let ta: Tile<f32, { [BM, BN] }> = a.load_like(y);
+        let tb: Tile<f32, { [BM, BN] }> = b.load_like(y);
+        let zero: Tile<f32, { [BM, BN] }> = constant(0.0f32, shape![BM, BN]);
+        let one: Tile<f32, { [BM, BN] }> = constant(1.0f32, shape![BM, BN]);
+        y.store(ta / (one + exp(zero - ta)) * tb);
+    }
+
+    /// `a * sigmoid(b)`, elementwise.
+    #[cutile::entry()]
+    fn sigmoid_mul<const BM: i32, const BN: i32>(
+        y: &mut Tensor<f32, { [BM, BN] }>,
+        a: &Tensor<f32, { [-1, -1] }>,
+        b: &Tensor<f32, { [-1, -1] }>,
+    ) {
+        let ta: Tile<f32, { [BM, BN] }> = a.load_like(y);
+        let tb: Tile<f32, { [BM, BN] }> = b.load_like(y);
+        let zero: Tile<f32, { [BM, BN] }> = constant(0.0f32, shape![BM, BN]);
+        let one: Tile<f32, { [BM, BN] }> = constant(1.0f32, shape![BM, BN]);
+        y.store(ta / (one + exp(zero - tb)));
+    }
+
+    /// `a + b`, elementwise.
+    #[cutile::entry()]
+    fn add<const BM: i32, const BN: i32>(
+        y: &mut Tensor<f32, { [BM, BN] }>,
+        a: &Tensor<f32, { [-1, -1] }>,
+        b: &Tensor<f32, { [-1, -1] }>,
+    ) {
+        let ta: Tile<f32, { [BM, BN] }> = a.load_like(y);
+        let tb: Tile<f32, { [BM, BN] }> = b.load_like(y);
+        y.store(ta + tb);
+    }
 }
