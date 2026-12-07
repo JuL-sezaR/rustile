@@ -81,6 +81,95 @@ pub fn rmsnorm_zero_centered(x: &[f64], w: &[f64], rows: usize, cols: usize, eps
     rmsnorm(x, &gain, rows, cols, eps)
 }
 
+/// Row by row, the `count` blocks of `width` columns of `x` (`[rows, cols]`)
+/// that start at block `first` and are `step` blocks apart.
+pub fn take_blocks(
+    x: &[f64],
+    rows: usize,
+    cols: usize,
+    width: usize,
+    first: usize,
+    step: usize,
+    count: usize,
+) -> Vec<f64> {
+    assert_eq!(x.len(), rows * cols, "x is not rows × cols");
+    let mut y = Vec::with_capacity(rows * count * width);
+    for row in x.chunks_exact(cols) {
+        for i in 0..count {
+            let start = (first + i * step) * width;
+            y.extend_from_slice(&row[start..start + width]);
+        }
+    }
+    y
+}
+
+/// For `x` of `[rows, cols]` made of heads of `dim` columns, and `cos`, `sin`
+/// of `[rows, dim]`:
+/// `y[d] = x[d] * cos[d] + x[d ^ half] * sin[d]` within each head.
+pub fn rotate_pairs(
+    x: &[f64],
+    cos: &[f64],
+    sin: &[f64],
+    rows: usize,
+    cols: usize,
+    dim: usize,
+    half: usize,
+) -> Vec<f64> {
+    assert_eq!(x.len(), rows * cols, "x is not rows × cols");
+    assert_eq!(cos.len(), rows * dim, "cos is not rows × dim");
+    assert_eq!(sin.len(), rows * dim, "sin is not rows × dim");
+    let mut y = vec![0.0; x.len()];
+    for t in 0..rows {
+        for col in 0..cols {
+            let d = col % dim;
+            let head = col - d;
+            y[t * cols + col] = x[t * cols + col] * cos[t * dim + d]
+                + x[t * cols + head + (d ^ half)] * sin[t * dim + d];
+        }
+    }
+    y
+}
+
+/// Causal attention with grouped key/value heads. `q` is
+/// `[tokens, heads * dim]`, `k` and `v` are `[tokens, kv_heads * dim]`, and
+/// query head `h` reads key/value head `h / (heads / kv_heads)`:
+/// `softmax_j<=i(q_i · k_j / sqrt(dim)) @ v`.
+pub fn attention(
+    q: &[f64],
+    k: &[f64],
+    v: &[f64],
+    tokens: usize,
+    heads: usize,
+    kv_heads: usize,
+    dim: usize,
+) -> Vec<f64> {
+    assert_eq!(q.len(), tokens * heads * dim);
+    assert_eq!(k.len(), tokens * kv_heads * dim);
+    assert_eq!(v.len(), tokens * kv_heads * dim);
+    let group = heads / kv_heads;
+    let scale = 1.0 / (dim as f64).sqrt();
+    let mut y = vec![0.0; q.len()];
+    for h in 0..heads {
+        let kv = h / group;
+        for i in 0..tokens {
+            let query = &q[(i * heads + h) * dim..][..dim];
+            let scores: Vec<f64> = (0..=i)
+                .map(|j| {
+                    let key = &k[(j * kv_heads + kv) * dim..][..dim];
+                    query.iter().zip(key).map(|(a, b)| a * b).sum::<f64>() * scale
+                })
+                .collect();
+            let weights = softmax(&scores, 1, scores.len());
+            for (j, weight) in weights.iter().enumerate() {
+                for d in 0..dim {
+                    y[(i * heads + h) * dim + d] += weight * v[(j * kv_heads + kv) * dim + d];
+                }
+            }
+        }
+    }
+    y
+}
+
 /// `out[i] = table[ids[i]]`, where `table` has `d` columns. A row of `zero`
 /// for an id that is negative or not less than the number of table rows
 /// (`table.len() / d`).
@@ -172,6 +261,40 @@ mod tests {
         let inv = 1.0 / 12.5f64.sqrt();
         let y = rmsnorm_zero_centered(&[3.0, 4.0], &[0.0, 1.0], 1, 2, 0.0);
         close(&y, &[3.0 * inv, 8.0 * inv], 1e-15);
+    }
+
+    #[test]
+    fn take_blocks_picks_every_other_block() {
+        // Two rows of four blocks of two columns.
+        let x: Vec<f64> = (0..16).map(f64::from).collect();
+        let y = take_blocks(&x, 2, 8, 2, 1, 2, 2);
+        close(&y, &[2.0, 3.0, 6.0, 7.0, 10.0, 11.0, 14.0, 15.0], 0.0);
+    }
+
+    #[test]
+    fn rotate_pairs_mixes_each_column_with_its_partner() {
+        // One row, two heads of four columns, half = 2. cos 0 and sin 1
+        // swaps the halves of each head.
+        let x: Vec<f64> = (1..=8).map(f64::from).collect();
+        let y = rotate_pairs(&x, &[0.0; 4], &[1.0; 4], 1, 8, 4, 2);
+        close(&y, &[3.0, 4.0, 1.0, 2.0, 7.0, 8.0, 5.0, 6.0], 0.0);
+    }
+
+    #[test]
+    fn attention_is_causal_and_averages_equal_scores() {
+        // One head of dimension 1: q is 0, so every visible score is equal.
+        let q = [0.0, 0.0, 0.0];
+        let v = [3.0, 6.0, 30.0];
+        let y = attention(&q, &[1.0; 3], &v, 3, 1, 1, 1);
+        close(&y, &[3.0, 4.5, 13.0], 1e-12);
+    }
+
+    #[test]
+    fn attention_query_heads_share_key_value_heads_in_order() {
+        // Four query heads, two key/value heads, one token, dimension 1:
+        // heads 0 and 1 read the first value, 2 and 3 the second.
+        let y = attention(&[1.0; 4], &[1.0, 1.0], &[5.0, 7.0], 1, 4, 2, 1);
+        close(&y, &[5.0, 5.0, 7.0, 7.0], 1e-12);
     }
 
     #[test]
