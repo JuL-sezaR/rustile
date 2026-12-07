@@ -357,4 +357,142 @@ pub(crate) mod entries {
         let out: Tile<f32, { [BT, BD] }> = constant(0.0f32, shape![BT, BD]);
         y.store(mma(weights, tv, out));
     }
+
+    /// `1 / (1 + exp(-x))`, elementwise.
+    #[cutile::entry()]
+    fn sigmoid<const BM: i32, const BN: i32>(
+        y: &mut Tensor<f32, { [BM, BN] }>,
+        x: &Tensor<f32, { [-1, -1] }>,
+    ) {
+        let tx: Tile<f32, { [BM, BN] }> = x.load_like(y);
+        let zero: Tile<f32, { [BM, BN] }> = constant(0.0f32, shape![BM, BN]);
+        let one: Tile<f32, { [BM, BN] }> = constant(1.0f32, shape![BM, BN]);
+        y.store(one / (one + exp(zero - tx)));
+    }
+
+    /// A causal depthwise convolution along the rows, then SiLU. The tile
+    /// holds the whole sequence. The rows `s` back are `P @ x`, where `P` is
+    /// the identity moved `s` below the diagonal, so the rows before the
+    /// first are zero. `w` is `[channels, 1, width]`.
+    #[cutile::entry()]
+    fn causal_conv_silu<E: ElementType, const BT: i32, const BC: i32>(
+        y: &mut Tensor<f32, { [BT, BC] }>,
+        x: &Tensor<f32, { [-1, -1] }>,
+        w: &Tensor<E, { [-1, -1, -1] }>,
+    ) {
+        let pid: (i32, i32, i32) = get_tile_block_id();
+        let tx: Tile<f32, { [BT, BC] }> = x.partition(shape![BT, BC]).load([0i32, pid.1]);
+        let part_w = w.partition(shape![BC, 1, 1]);
+        let width: i32 = w.shape()[2];
+        let idx: Tile<i32, { [BT] }> = iota(shape![BT]);
+        let row: Tile<i32, { [BT, BT] }> = idx.reshape(shape![BT, 1]).broadcast(shape![BT, BT]);
+        let col: Tile<i32, { [BT, BT] }> = idx.reshape(shape![1, BT]).broadcast(shape![BT, BT]);
+        let one: Tile<f32, { [BT, BT] }> = constant(1.0f32, shape![BT, BT]);
+        let none: Tile<f32, { [BT, BT] }> = constant(0.0f32, shape![BT, BT]);
+        let mut acc: Tile<f32, { [BT, BC] }> = constant(0.0f32, shape![BT, BC]);
+        for back in 0i32..width {
+            let backs: Tile<i32, { [BT, BT] }> = back.broadcast(shape![BT, BT]);
+            let at: Tile<bool, { [BT, BT] }> = eq_tile(col + backs, row);
+            let shift: Tile<f32, { [BT, BT] }> = select(at, one, none);
+            let zero: Tile<f32, { [BT, BC] }> = constant(0.0f32, shape![BT, BC]);
+            let moved: Tile<f32, { [BT, BC] }> = mma(shift, tx, zero);
+            let tw: Tile<E, { [BC, 1, 1] }> = part_w.load([pid.1, 0i32, width - 1 - back]);
+            let tw: Tile<f32, { [BC, 1, 1] }> = convert_tile(tw);
+            let tw: Tile<f32, { [1, BC] }> = tw.reshape(shape![1, BC]);
+            let tw: Tile<f32, { [BT, BC] }> = tw.broadcast(shape![BT, BC]);
+            acc = acc + moved * tw;
+        }
+        let zero: Tile<f32, { [BT, BC] }> = constant(0.0f32, shape![BT, BC]);
+        let ones: Tile<f32, { [BT, BC] }> = constant(1.0f32, shape![BT, BC]);
+        y.store(acc / (ones + exp(zero - acc)));
+    }
+
+    /// `exp(-exp(a_log) * softplus(a + dt))` per token and head, with
+    /// `softplus(x) = max(x, 0) + ln(1 + exp(-|x|))`, which does not
+    /// overflow.
+    #[cutile::entry()]
+    fn delta_decay<E: ElementType, const BM: i32, const BN: i32>(
+        y: &mut Tensor<f32, { [BM, BN] }>,
+        a: &Tensor<f32, { [-1, -1] }>,
+        a_log: &Tensor<f32, { [-1] }>,
+        dt: &Tensor<E, { [-1] }>,
+    ) {
+        let pid: (i32, i32, i32) = get_tile_block_id();
+        let ta: Tile<f32, { [BM, BN] }> = a.load_like(y);
+        let tl: Tile<f32, { [BN] }> = a_log.partition(shape![BN]).load([pid.1]);
+        let tl: Tile<f32, { [BM, BN] }> = tl.reshape(shape![1, BN]).broadcast(shape![BM, BN]);
+        let td: Tile<E, { [BN] }> = dt.partition(shape![BN]).load([pid.1]);
+        let td: Tile<f32, { [BN] }> = convert_tile(td);
+        let td: Tile<f32, { [BM, BN] }> = td.reshape(shape![1, BN]).broadcast(shape![BM, BN]);
+        let x: Tile<f32, { [BM, BN] }> = ta + td;
+        let zero: Tile<f32, { [BM, BN] }> = constant(0.0f32, shape![BM, BN]);
+        let one: Tile<f32, { [BM, BN] }> = constant(1.0f32, shape![BM, BN]);
+        let low: Tile<f32, { [BM, BN] }> = exp(zero - absf(x));
+        let softplus: Tile<f32, { [BM, BN] }> = max_tile(x, zero) + log(one + low);
+        let rate: Tile<f32, { [BM, BN] }> = exp(tl);
+        y.store(exp(zero - rate * softplus));
+    }
+
+    /// The gated delta rule for head `p1`, one token after another, with the
+    /// `[BD, BD]` state carried through the loop. Each token's output row is
+    /// added into the output tile through a one-hot column.
+    #[cutile::entry()]
+    fn gated_delta<const BT: i32, const BD: i32>(
+        y: &mut Tensor<f32, { [BT, BD] }>,
+        q: &Tensor<f32, { [-1, -1] }>,
+        k: &Tensor<f32, { [-1, -1] }>,
+        v: &Tensor<f32, { [-1, -1] }>,
+        decay: &Tensor<f32, { [-1, -1] }>,
+        beta: &Tensor<f32, { [-1, -1] }>,
+        eps: f32,
+        q_scale: f32,
+    ) {
+        let pid: (i32, i32, i32) = get_tile_block_id();
+        let head: i32 = pid.1;
+        let tokens: i32 = q.shape()[0];
+        let part_q = q.partition(shape![1, BD]);
+        let part_k = k.partition(shape![1, BD]);
+        let part_v = v.partition(shape![1, BD]);
+        let part_decay = decay.partition(shape![1, 1]);
+        let part_beta = beta.partition(shape![1, 1]);
+        let idx: Tile<i32, { [BT] }> = iota(shape![BT]);
+        let hot: Tile<f32, { [BT] }> = constant(1.0f32, shape![BT]);
+        let cold: Tile<f32, { [BT] }> = constant(0.0f32, shape![BT]);
+        let eps_row: Tile<f32, { [1, BD] }> = eps.broadcast(shape![1, BD]);
+        let scale_row: Tile<f32, { [1, BD] }> = q_scale.broadcast(shape![1, BD]);
+        let mut state: Tile<f32, { [BD, BD] }> = constant(0.0f32, shape![BD, BD]);
+        let mut out: Tile<f32, { [BT, BD] }> = constant(0.0f32, shape![BT, BD]);
+        for t in 0i32..tokens {
+            let key: Tile<f32, { [1, BD] }> = part_k.load([t, head]);
+            let sum: Tile<f32, { [1] }> = reduce_sum(key * key, 1i32);
+            let sum: Tile<f32, { [1, BD] }> = sum.reshape(shape![1, 1]).broadcast(shape![1, BD]);
+            let key: Tile<f32, { [1, BD] }> = key * rsqrt(sum + eps_row, ftz::Disabled);
+            let query: Tile<f32, { [1, BD] }> = part_q.load([t, head]);
+            let sum: Tile<f32, { [1] }> = reduce_sum(query * query, 1i32);
+            let sum: Tile<f32, { [1, BD] }> = sum.reshape(shape![1, 1]).broadcast(shape![1, BD]);
+            let query: Tile<f32, { [1, BD] }> =
+                query * rsqrt(sum + eps_row, ftz::Disabled) * scale_row;
+            let value: Tile<f32, { [1, BD] }> = part_v.load([t, head]);
+
+            let d: Tile<f32, { [1, 1] }> = part_decay.load([t, head]);
+            let d: Tile<f32, { [BD, BD] }> = d.broadcast(shape![BD, BD]);
+            state = state * d;
+            let none: Tile<f32, { [1, BD] }> = constant(0.0f32, shape![1, BD]);
+            let recalled: Tile<f32, { [1, BD] }> = mma(key, state, none);
+            let b: Tile<f32, { [1, 1] }> = part_beta.load([t, head]);
+            let b: Tile<f32, { [1, BD] }> = b.broadcast(shape![1, BD]);
+            let delta: Tile<f32, { [1, BD] }> = (value - recalled) * b;
+            let key_column: Tile<f32, { [BD, 1] }> = key.transpose();
+            state = mma(key_column, delta, state);
+
+            let none: Tile<f32, { [1, BD] }> = constant(0.0f32, shape![1, BD]);
+            let row: Tile<f32, { [1, BD] }> = mma(query, state, none);
+            let now: Tile<i32, { [BT] }> = t.broadcast(shape![BT]);
+            let at: Tile<bool, { [BT] }> = eq_tile(idx, now);
+            let column: Tile<f32, { [BT] }> = select(at, hot, cold);
+            let column: Tile<f32, { [BT, 1] }> = column.reshape(shape![BT, 1]);
+            out = mma(column, row, out);
+        }
+        y.store(out);
+    }
 }
