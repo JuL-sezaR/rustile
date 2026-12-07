@@ -75,6 +75,14 @@ pub fn gather_tiles(n_ids: usize, d: usize) -> Result<(usize, usize), KernelErro
 
 /// The tile of a linear layer: `bm × bn` outputs per block, stepping `bk`
 /// along the reduced axis.
+/// The `(rows, cols)` tile for an elementwise kernel on `[rows, cols]`: at
+/// most 16 rows and 256 columns.
+pub fn elementwise_tiles(rows: usize, cols: usize) -> Result<(usize, usize), KernelError> {
+    check_dim("rows", rows)?;
+    check_dim("cols", cols)?;
+    Ok((pow2("rows", rows)?.min(16), pow2("cols", cols)?.min(256)))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LinearTiles {
     pub bm: usize,
@@ -186,6 +194,16 @@ mod tests {
         assert!(gather_tiles(8, 0).is_err());
         assert!(gather_tiles(i32::MAX as usize + 1, 8).is_err());
         assert!(gather_tiles(8, i32::MAX as usize + 1).is_err());
+    }
+
+    #[test]
+    fn elementwise_tiles_are_at_most_16_by_256() {
+        assert_eq!(elementwise_tiles(1, 1).unwrap(), (1, 1));
+        assert_eq!(elementwise_tiles(15, 255).unwrap(), (16, 256));
+        assert_eq!(elementwise_tiles(17, 257).unwrap(), (16, 256));
+        assert_eq!(elementwise_tiles(23, 3584).unwrap(), (16, 256));
+        assert!(elementwise_tiles(0, 8).is_err());
+        assert!(elementwise_tiles(8, i32::MAX as usize + 1).is_err());
     }
 
     fn linear(m: usize, k: usize, n: usize) -> (usize, usize, usize) {
