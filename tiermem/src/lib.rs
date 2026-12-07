@@ -664,6 +664,12 @@ impl Manager {
         self.expected.clear();
     }
 
+    /// How many declared accesses (see [`Manager::expect_accesses`]) have not
+    /// been consumed yet.
+    pub fn expected_accesses(&self) -> usize {
+        self.expected.len()
+    }
+
     /// The device tensor for `id`, which must be resident (see
     /// [`Manager::ensure_resident`]).
     pub fn tensor<T: DType>(&self, id: TensorId) -> Result<&Tensor<T>, TierError> {
