@@ -11,8 +11,8 @@
 mod common;
 
 use arcmodel::rope::cos_sin;
-use arcmodel::{LAYERS, is_full_attention, mixer, mixer_tapped, mlp};
-use common::{EVERYTHING, IDS, Reference, compare, load_arc};
+use arcmodel::{LAYERS, mixer, mixer_tapped, mlp};
+use common::{EVERYTHING, IDS, Reference, compare, host, load_arc};
 
 /// The names `mixer_tapped` gives a full attention layer's intermediates,
 /// with the reference's names for them (saved for layer 3).
@@ -28,6 +28,22 @@ const FULL_ATTENTION_TAPS: [(&str, &str); 9] = [
     ("mixer", "layers.3.mixer"),
 ];
 
+/// The same for a linear attention layer (saved for layer 0). The reference
+/// saves the log of the decay, so `exp:` takes its exponential.
+const LINEAR_ATTENTION_TAPS: [(&str, &str); 11] = [
+    ("normed", "layers.0.normed"),
+    ("qkv_proj", "dbg.linear.qkv_proj"),
+    ("query", "dbg.linear.query"),
+    ("key", "dbg.linear.key"),
+    ("value", "dbg.linear.value"),
+    ("decay", "exp:dbg.linear.g"),
+    ("beta", "dbg.linear.beta"),
+    ("recurrence", "dbg.linear.recurrence"),
+    ("z", "dbg.linear.z"),
+    ("gated_norm", "dbg.linear.gated_norm"),
+    ("mixer", "layers.0.mixer"),
+];
+
 /// Runs layer `layer`'s mixer half on the reference's input and compares
 /// every intermediate named in `taps`, in order, then the half's output.
 fn check_mixer_steps(layer: usize, taps: &[(&str, &str)]) {
@@ -40,7 +56,17 @@ fn check_mixer_steps(layer: usize, taps: &[(&str, &str)]) {
             .iter()
             .find(|(tap, _)| *tap == name)
             .unwrap_or_else(|| panic!("unexpected tap {name}"));
-        reference.check(&format!("layer {layer} {name}"), t, want);
+        let label = format!("layer {layer} {name}");
+        match want.strip_prefix("exp:") {
+            Some(log) => {
+                let (values, _) = reference.values(log);
+                let values: Vec<f32> = values.into_iter().map(f32::exp).collect();
+                compare(&label, &host(t), &values);
+            }
+            None => {
+                reference.check(&label, t, want);
+            }
+        }
         seen.push(name.to_string());
     })
     .expect("mixer");
@@ -78,10 +104,16 @@ fn a_full_attention_layer_matches_the_reference_step_by_step() {
 
 #[test]
 #[ignore = "needs ARC 1.0's files and the reference; set ARC_DIR and ARC_REF"]
-fn every_full_attention_mixer_half_matches_the_reference() {
+fn a_linear_attention_layer_matches_the_reference_step_by_step() {
+    check_mixer_steps(0, &LINEAR_ATTENTION_TAPS);
+}
+
+#[test]
+#[ignore = "needs ARC 1.0's files and the reference; set ARC_DIR and ARC_REF"]
+fn every_mixer_half_matches_the_reference() {
     let (mut m, arc) = load_arc(EVERYTHING);
     let mut reference = Reference::open();
-    for i in (0..LAYERS).filter(|&i| is_full_attention(i)) {
+    for i in 0..LAYERS {
         let x = reference.tensor(&format!("layers.{i}.input"));
         let mid = mixer(&mut m, &arc, i, &x).expect("mixer");
         reference.check(
