@@ -19,7 +19,7 @@ Work on a new branch `arc-forward` from `main`.
 |---|---|
 | 16 | Done: this document, `config.json` in the download block, `tools/arc_reference.py` and the formulas below. |
 | 17 | Done: `linear_bf16w`, `rmsnorm_zero_centered` (the norm is `1 + w`), `silu_mul`, `sigmoid_mul`, `add`, the `arcmodel` crate and its MLP half. Layers 0 to 11 match the reference (largest relative error 1.2e-6). |
-| 18 | Done: `take_blocks`, `rotate_pairs`, `grouped_causal_attention`, the YaRN tables and full attention. The causal mask is built in the kernel (a `[T, T]` host mask would leave padded columns unmasked), and sequences are capped at 512 tokens. Layers 3, 7 and 11 match the reference; every intermediate of layer 3 is within 2.0e-6 relative. |
+| 18 | Done: `take_blocks`, `rotate_pairs`, `grouped_causal_attention`, the YaRN tables and full attention. The causal mask is built in the kernel (a `[T, T]` host mask would leave padded columns unmasked), and sequences were capped at 512 tokens (now 64, see "Review"). Layers 3, 7 and 11 match the reference; every intermediate of layer 3 is within 2.0e-6 relative. |
 | 19 | Done: `causal_conv_silu`, `delta_decay`, `sigmoid`, `gated_delta` and linear attention. No separate probe: the first test of the real kernel was it, and `cutile` expressed everything (row loads, `mma` with a dimension of 1, the state carried through the token loop). The convolution shifts rows with `P @ x` rather than the gather view, so it adds no `unsafe`. All 12 mixer halves match the reference; every intermediate of layer 0 is within 4.7e-7 relative. |
 | 20 | Done: `embed`, `layer` and `trunk`, and the real-file checks below. |
 | 21 | Done: README, site copy (the detector reports the same 8 findings before and after; no browser here, so the page was not rendered) and a comment on issue #4. Waiting for review. |
@@ -332,6 +332,28 @@ was not changed. Each row runs on the reference's own input.
   table), 161 reloads. After the second: 66 evictions, all clean, 226
   reloads, 1,717,979,264 bytes to the device, 0 bytes to the host, peak
   resident 803,932,736 bytes.
+
+## Review (2026-12-07)
+
+A reading-only review of the branch led to five changes (commit `420be6c`):
+
+1. **Sequences stop at 64 tokens**, down from 512. Only tiles up to 64 had
+   been compiled by a test. A probe run at 1, 17, 100 and 512 tokens used all
+   31 GiB of host memory in `ptxas`. The suspects, unconfirmed, are the
+   `[tokens, tokens]` tiles of attention and the convolution.
+2. Heads stop at 256 (attention, `take_blocks`, `rotate_pairs`) and 128
+   (`gated_delta`).
+3. `trunk` clears the access plan before and after, so a failed pass leaves
+   nothing behind (`Manager::expected_accesses` lets a test see it).
+4. `take_blocks` no longer overflows on a huge `first`.
+5. Doc comments moved back to their items.
+
+All seven earlier real-file tests reran with the same figures, and two new
+ones pass: no plan left behind, and 64 tokens whose first 23 rows match the
+reference (7.3e-7 relative).
+
+Longer sequences need kernels that work in blocks of a fixed size. That and
+the smaller findings are in a follow-up issue.
 
 ## Open questions
 
