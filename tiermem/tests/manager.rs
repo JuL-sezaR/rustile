@@ -240,6 +240,21 @@ fn lru_ignores_declared_accesses() {
 }
 
 #[test]
+fn declared_accesses_are_counted_until_consumed_or_cleared() {
+    let mut m = manager(Policy::EvictLookahead);
+    let a = m.register(tensor(1.0), Hint::Evictable).unwrap();
+    let b = m.register(tensor(2.0), Hint::Evictable).unwrap();
+    assert_eq!(m.expected_accesses(), 0);
+    m.expect_accesses(&[a, b]).unwrap();
+    m.expect_accesses(&[a]).unwrap();
+    assert_eq!(m.expected_accesses(), 3);
+    m.ensure_resident(&[a]).unwrap();
+    assert_eq!(m.expected_accesses(), 2);
+    m.clear_expected();
+    assert_eq!(m.expected_accesses(), 0);
+}
+
+#[test]
 fn expect_accesses_rejects_unknown_tensors() {
     let mut m = manager(Policy::EvictLookahead);
     let a = m.register(tensor(0.0), Hint::Evictable).unwrap();
