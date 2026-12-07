@@ -21,7 +21,7 @@ Work on a new branch `arc-forward` from `main`.
 | 17 | Done: `linear_bf16w`, `rmsnorm_zero_centered` (the norm is `1 + w`), `silu_mul`, `sigmoid_mul`, `add`, the `arcmodel` crate and its MLP half. Layers 0 to 11 match the reference (largest relative error 1.2e-6). |
 | 18 | Done: `take_blocks`, `rotate_pairs`, `grouped_causal_attention`, the YaRN tables and full attention. The causal mask is built in the kernel (a `[T, T]` host mask would leave padded columns unmasked), and sequences are capped at 512 tokens. Layers 3, 7 and 11 match the reference; every intermediate of layer 3 is within 2.0e-6 relative. |
 | 19 | Done: `causal_conv_silu`, `delta_decay`, `sigmoid`, `gated_delta` and linear attention. No separate probe: the first test of the real kernel was it, and `cutile` expressed everything (row loads, `mma` with a dimension of 1, the state carried through the token loop). The convolution shifts rows with `P @ x` rather than the gather view, so it adds no `unsafe`. All 12 mixer halves match the reference; every intermediate of layer 0 is within 4.7e-7 relative. |
-| 20 | Not started. |
+| 20 | Done: `embed`, `layer` and `trunk`, and the real-file checks below. |
 | 21 | Not started. |
 
 ## Rules (unchanged from the earlier rounds)
@@ -299,6 +299,39 @@ d. **Verify and write in the design doc** before step 17, from the
 - #8: review follow-ups for the host pool and write back.
 - #12: kernelbench cases differ by more than their own spread (about 35%).
 - #10: ideas to sort into `NOVELTIES.md` or drop (the user's call).
+
+## Results (step 20)
+
+`arcmodel/tests/trunk.rs`, release build, RTX 5080 Laptop, WSL2, 2026-12-07,
+against `transformers` 5.26.0 in F32. All seven tests passed. Errors are the
+largest absolute difference, and that difference over the largest magnitude
+in the reference tensor; the limit is 1e-4 and nothing came near it, so it
+was not changed. Each row runs on the reference's own input.
+
+| Layer | Mixer | Mixer half: abs, rel | MLP half: abs, rel | Whole layer: abs, rel |
+|---|---|---|---|---|
+| 0 | linear | 3.0e-07, 3.2e-07 | 2.4e-07, 4.0e-07 | 3.9e-07, 6.6e-07 |
+| 1 | linear | 4.8e-07, 3.1e-07 | 4.2e-07, 4.3e-07 | 4.5e-07, 4.7e-07 |
+| 2 | linear | 3.6e-07, 2.1e-07 | 4.8e-07, 3.4e-07 | 7.7e-07, 5.6e-07 |
+| 3 | full | 4.8e-07, 3.1e-07 | 1.2e-06, 1.2e-06 | 1.3e-06, 1.3e-06 |
+| 4 | linear | 7.2e-07, 4.6e-07 | 4.2e-07, 3.7e-07 | 6.0e-07, 5.3e-07 |
+| 5 | linear | 3.0e-07, 1.9e-07 | 3.0e-07, 2.5e-07 | 4.8e-07, 4.0e-07 |
+| 6 | linear | 1.2e-06, 3.0e-07 | 2.4e-07, 5.9e-08 | 1.2e-06, 3.0e-07 |
+| 7 | full | 1.4e-06, 5.9e-07 | 2.4e-07, 1.2e-07 | 1.4e-06, 7.0e-07 |
+| 8 | linear | 2.4e-07, 1.2e-07 | 2.4e-07, 1.2e-07 | 2.4e-07, 1.2e-07 |
+| 9 | linear | 2.4e-07, 1.2e-07 | 1.3e-07, 6.8e-08 | 1.8e-07, 9.1e-08 |
+| 10 | linear | 3.6e-07, 1.7e-07 | 2.4e-07, 1.1e-07 | 5.4e-07, 2.5e-07 |
+| 11 | full | 2.4e-07, 1.8e-07 | 2.4e-07, 2.1e-07 | 2.4e-07, 2.1e-07 |
+
+- The intermediates inside layers 0 and 3 are all within 2.0e-6 relative.
+- The embedding rows are bit for bit the reference's.
+- Chained from the token ids through the final norm: 3.5e-5 absolute,
+  8.4e-7 relative.
+- **At 768 MiB the output is bit for bit the one with room for everything**,
+  on two requests in a row. After the first: 1 eviction (the embedding
+  table), 161 reloads. After the second: 66 evictions, all clean, 226
+  reloads, 1,717,979,264 bytes to the device, 0 bytes to the host, peak
+  resident 803,932,736 bytes.
 
 ## Open questions
 
