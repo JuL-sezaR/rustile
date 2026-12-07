@@ -1,0 +1,128 @@
+//! What linear attention (the gated delta rule) needs besides linear layers
+//! and a norm: a causal depthwise convolution, the decay gate and the
+//! recurrence. F32 on 2-D `[tokens, columns]` tensors, except the weights
+//! that are stored in BF16.
+
+use crate::kernels::entries;
+use crate::{KernelError, dims_2d, tiles};
+use cutile::half::bf16;
+use cutile::prelude::*;
+
+/// Columns a block of the convolution holds.
+const CONV_COLUMNS: usize = 64;
+
+/// A causal depthwise convolution along the tokens, then SiLU: `x` is
+/// `[tokens, channels]` and `w` `[channels, 1, width]`, as PyTorch stores a
+/// depthwise `Conv1d`. `w[c][0][width - 1]` weighs the current token, and the
+/// tokens before the first are zero. No bias.
+///
+/// The whole sequence is in one tile: `tokens` is at most
+/// [`tiles::MAX_SEQUENCE`].
+pub fn causal_conv_silu(x: &Tensor<f32>, w: &Tensor<bf16>) -> Result<Tensor<f32>, KernelError> {
+    let (tokens, channels) = dims_2d("x", x.shape())?;
+    match w.shape() {
+        [c, 1, width] if *c as usize == channels && *width > 0 => {}
+        other => {
+            return Err(KernelError::shape(format!(
+                "the weight must be [{channels}, 1, width], got {other:?}"
+            )));
+        }
+    }
+    let bt = tiles::sequence_tile(tokens)?;
+    let (_, bc) = tiles::elementwise_tiles(tokens, channels.min(CONV_COLUMNS))?;
+    let mut y = api::zeros::<f32>(&[tokens, channels]).sync()?;
+    entries::causal_conv_silu((&mut y).partition([bt, bc]), x, w)
+        .generics(vec![
+            bf16::DTYPE.as_str().to_string(),
+            bt.to_string(),
+            bc.to_string(),
+        ])
+        .sync()?;
+    Ok(y)
+}
+
+/// The gated delta rule's decay, per token and head:
+/// `exp(-exp(a_log[h]) * softplus(a[t][h] + dt_bias[h]))`, with `a`
+/// `[tokens, heads]` and `a_log`, `dt_bias` `[heads]`.
+pub fn delta_decay(
+    a: &Tensor<f32>,
+    a_log: &Tensor<f32>,
+    dt_bias: &Tensor<bf16>,
+) -> Result<Tensor<f32>, KernelError> {
+    let (tokens, heads) = dims_2d("a", a.shape())?;
+    if a_log.shape() != [heads as i32] || dt_bias.shape() != [heads as i32] {
+        return Err(KernelError::shape(format!(
+            "a_log and dt_bias must be [{heads}], got {:?} and {:?}",
+            a_log.shape(),
+            dt_bias.shape()
+        )));
+    }
+    let (bm, bn) = tiles::elementwise_tiles(tokens, heads)?;
+    let mut y = api::zeros::<f32>(&[tokens, heads]).sync()?;
+    entries::delta_decay((&mut y).partition([bm, bn]), a, a_log, dt_bias)
+        .generics(vec![
+            bf16::DTYPE.as_str().to_string(),
+            bm.to_string(),
+            bn.to_string(),
+        ])
+        .sync()?;
+    Ok(y)
+}
+
+/// The gated delta rule over a whole sequence: `q`, `k`, `v` are
+/// `[tokens, heads * head_dim]`, `decay` and `beta` `[tokens, heads]`.
+///
+/// q and k are divided by `sqrt(sum(x^2) + 1e-6)` per head, and q then by
+/// `sqrt(head_dim)`. Each head keeps a `[head_dim, head_dim]` state `S`, zero
+/// before the first token, and for each token in order:
+/// `S *= decay`, `S += k ((v - S^T k) * beta)^T`, `out = S^T q`.
+///
+/// One block per head steps through the tokens. `head_dim` is a power of two
+/// and `tokens` at most [`tiles::MAX_SEQUENCE`].
+pub fn gated_delta(
+    q: &Tensor<f32>,
+    k: &Tensor<f32>,
+    v: &Tensor<f32>,
+    decay: &Tensor<f32>,
+    beta: &Tensor<f32>,
+    head_dim: usize,
+) -> Result<Tensor<f32>, KernelError> {
+    let (tokens, cols) = dims_2d("q", q.shape())?;
+    if k.shape() != q.shape() || v.shape() != q.shape() {
+        return Err(KernelError::shape(format!(
+            "q, k and v must have one shape, got {:?}, {:?} and {:?}",
+            q.shape(),
+            k.shape(),
+            v.shape()
+        )));
+    }
+    if !head_dim.is_power_of_two() || cols % head_dim != 0 {
+        return Err(KernelError::shape(format!(
+            "{cols} columns are not whole heads of {head_dim}, a power of two"
+        )));
+    }
+    let heads = cols / head_dim;
+    let gates = [tokens as i32, heads as i32];
+    if decay.shape() != gates || beta.shape() != gates {
+        return Err(KernelError::shape(format!(
+            "decay and beta must be [{tokens}, {heads}], got {:?} and {:?}",
+            decay.shape(),
+            beta.shape()
+        )));
+    }
+    let bt = tiles::sequence_tile(tokens)?;
+    let mut y = api::zeros::<f32>(&[tokens, cols]).sync()?;
+    entries::gated_delta(
+        (&mut y).partition([bt, head_dim]),
+        q,
+        k,
+        v,
+        decay,
+        beta,
+        1e-6,
+        1.0 / (head_dim as f32).sqrt(),
+    )
+    .generics(vec![bt.to_string(), head_dim.to_string()])
+    .sync()?;
+    Ok(y)
+}
