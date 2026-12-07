@@ -20,7 +20,7 @@ Work on a new branch `arc-forward` from `main`.
 | 16 | Done: this document, `config.json` in the download block, `tools/arc_reference.py` and the formulas below. |
 | 17 | Done: `linear_bf16w`, `rmsnorm_zero_centered` (the norm is `1 + w`), `silu_mul`, `sigmoid_mul`, `add`, the `arcmodel` crate and its MLP half. Layers 0 to 11 match the reference (largest relative error 1.2e-6). |
 | 18 | Done: `take_blocks`, `rotate_pairs`, `grouped_causal_attention`, the YaRN tables and full attention. The causal mask is built in the kernel (a `[T, T]` host mask would leave padded columns unmasked), and sequences are capped at 512 tokens. Layers 3, 7 and 11 match the reference; every intermediate of layer 3 is within 2.0e-6 relative. |
-| 19 | Not started. |
+| 19 | Done: `causal_conv_silu`, `delta_decay`, `sigmoid`, `gated_delta` and linear attention. No separate probe: the first test of the real kernel was it, and `cutile` expressed everything (row loads, `mma` with a dimension of 1, the state carried through the token loop). The convolution shifts rows with `P @ x` rather than the gather view, so it adds no `unsafe`. All 12 mixer halves match the reference; every intermediate of layer 0 is within 4.7e-7 relative. |
 | 20 | Not started. |
 | 21 | Not started. |
 
