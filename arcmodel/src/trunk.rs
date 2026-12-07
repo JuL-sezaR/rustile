@@ -72,14 +72,31 @@ pub fn embed(mgr: &mut Manager, arc: &ArcWeights, ids: &[i32]) -> Result<Tensor<
 /// ([`Manager::expect_accesses`]), then makes each stage's weights resident
 /// as it gets to it, so the budget only has to hold the largest stage (the
 /// embedding table).
+///
+/// The access plan is the pass's own: one declared before the call is
+/// discarded, and none is left behind, also when the pass fails.
 pub fn trunk(mgr: &mut Manager, arc: &ArcWeights, ids: &[i32]) -> Result<Tensor<f32>, ModelError> {
     check_ids(ids)?;
     let norm = weight(arc, "norm.weight")?;
     let mut order: Vec<TensorId> = vec![arc.embedding()];
     order.extend((0..LAYERS).flat_map(|i| arc.layer(i)));
     order.push(norm);
+    // Declarations are appended to what is there, and a failed pass would
+    // leave the rest of its own to steer later eviction.
+    mgr.clear_expected();
     mgr.expect_accesses(&order)?;
+    let out = forward(mgr, arc, ids, norm);
+    mgr.clear_expected();
+    out
+}
 
+/// The stages of [`trunk`], in the order it declares them.
+fn forward(
+    mgr: &mut Manager,
+    arc: &ArcWeights,
+    ids: &[i32],
+    norm: TensorId,
+) -> Result<Tensor<f32>, ModelError> {
     let mut x = embed(mgr, arc, ids)?;
     for i in 0..LAYERS {
         x = layer(mgr, arc, i, &x)?;
