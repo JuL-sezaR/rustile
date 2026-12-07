@@ -6,7 +6,7 @@ use common::{Num, dev, from_f32s, host, rnd, to_f64s, worst};
 use cutile::api;
 use cutile::half::bf16;
 use cutile::prelude::*;
-use tilekernels::{Float, KernelError, reference, rmsnorm, rmsnorm_into};
+use tilekernels::{Float, KernelError, reference, rmsnorm, rmsnorm_into, rmsnorm_zero_centered};
 
 const EPS: f64 = 1e-6;
 
@@ -152,4 +152,40 @@ fn rmsnorm_into_overwrites_the_output() {
     );
     println!("rmsnorm_into 3x100 over a filled output: worst error / limit {ratio:.3}");
     assert!(ratio <= 1.0);
+}
+
+#[test]
+fn zero_centred_with_bf16_weights_matches_the_reference() {
+    // ARC's layer norm (1024), its q and k norms (256), and around the tile.
+    for (rows, d) in [(23, 1024), (184, 256), (3, 1025), (1, 1), (33, 16)] {
+        let xs = rnd(rows * d, 11);
+        let ws: Vec<bf16> = from_f32s(&rnd(d, 12));
+        let x = dev(xs.clone(), &[rows, d]);
+        let w = dev(ws.clone(), &[d]);
+        let y = rmsnorm_zero_centered(&x, &w, EPS as f32).expect("rmsnorm_zero_centered");
+        assert_eq!(y.shape(), [rows as i32, d as i32]);
+        let got = to_f64s(&host(&y));
+        let want = reference::rmsnorm_zero_centered(&to_f64s(&xs), &to_f64s(&ws), rows, d, EPS);
+        let (abs, rel) = tolerance::<f32>();
+        let ratio = worst(
+            got.iter()
+                .zip(&want)
+                .map(|(g, w)| (g - w).abs() / (abs + rel * w.abs())),
+        );
+        println!("zero-centred {rows}x{d}: worst error / limit {ratio:.3}");
+        assert!(
+            ratio <= 1.0,
+            "zero-centred {rows}x{d}: {ratio:.3} times the limit"
+        );
+    }
+}
+
+#[test]
+fn zero_centred_reports_a_weight_of_the_wrong_length() {
+    let x = dev(rnd(2 * 8, 11), &[2, 8]);
+    let w: Tensor<bf16> = dev(from_f32s(&rnd(7, 12)), &[7]);
+    assert!(matches!(
+        rmsnorm_zero_centered(&x, &w, 1e-6),
+        Err(KernelError::Shape(_))
+    ));
 }
