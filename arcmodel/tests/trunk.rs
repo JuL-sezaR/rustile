@@ -11,8 +11,9 @@
 mod common;
 
 use arcmodel::rope::cos_sin;
-use arcmodel::{LAYERS, embed, layer, mixer, mixer_tapped, mlp, trunk};
+use arcmodel::{HIDDEN, LAYERS, ModelError, embed, layer, mixer, mixer_tapped, mlp, trunk};
 use common::{EVERYTHING, IDS, Reference, compare, host, load_arc};
+use tilekernels::tiles::MAX_SEQUENCE;
 
 /// The names `mixer_tapped` gives a full attention layer's intermediates,
 /// with the reference's names for them (saved for layer 3).
@@ -199,4 +200,44 @@ fn a_tight_budget_gives_the_same_bits_as_room_for_everything() {
     assert_eq!(s.clean_evictions, s.evictions);
     assert_eq!(s.bytes_to_host, 0, "every eviction reused the host copy");
     assert!(s.peak_resident_bytes <= TIGHT, "{}", s.peak_resident_bytes);
+}
+
+#[test]
+#[ignore = "needs ARC 1.0's files; set ARC_DIR"]
+fn the_trunk_leaves_no_access_plan_behind() {
+    // 400 MiB is below the embedding table, so the first stage fails.
+    let (mut m, arc) = load_arc(400 << 20);
+    for _ in 0..2 {
+        assert!(trunk(&mut m, &arc, &IDS).is_err());
+        assert_eq!(m.expected_accesses(), 0, "a failed pass left its plan");
+    }
+    drop(m);
+
+    // A plan the caller declared does not survive the pass either.
+    let (mut m, arc) = load_arc(EVERYTHING);
+    m.expect_accesses(&arc.layer(0)).unwrap();
+    trunk(&mut m, &arc, &IDS).expect("trunk");
+    assert_eq!(m.expected_accesses(), 0);
+}
+
+#[test]
+#[ignore = "needs ARC 1.0's files and the reference; set ARC_DIR and ARC_REF"]
+fn the_longest_sequence_runs_and_its_first_tokens_still_match() {
+    // The model is causal, so tokens after the reference's 23 must not change
+    // their rows.
+    let (mut m, arc) = load_arc(EVERYTHING);
+    let mut reference = Reference::open();
+    let mut ids: Vec<i32> = IDS.iter().copied().cycle().take(MAX_SEQUENCE).collect();
+    let y = trunk(&mut m, &arc, &ids).expect("trunk");
+    assert_eq!(y.shape(), [MAX_SEQUENCE as i32, HIDDEN as i32]);
+    let got = host(&y);
+    assert!(got.iter().all(|v| v.is_finite()));
+    let (want, _) = reference.values("norm");
+    compare("the first 23 rows of 64 tokens", &got[..want.len()], &want);
+
+    ids.push(1);
+    assert!(matches!(
+        trunk(&mut m, &arc, &ids),
+        Err(ModelError::Input(_))
+    ));
 }
