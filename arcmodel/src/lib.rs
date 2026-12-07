@@ -6,8 +6,12 @@
 //! manager's budget. Activations are F32 and are ordinary cutile
 //! allocations, outside the budget.
 
+mod attention;
+mod layer;
 mod mlp;
+pub mod rope;
 
+pub use layer::{Tap, is_full_attention, mixer, mixer_tapped};
 pub use mlp::mlp;
 
 use std::fmt;
