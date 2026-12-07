@@ -78,7 +78,8 @@ pub fn delta_decay(
 /// `S *= decay`, `S += k ((v - S^T k) * beta)^T`, `out = S^T q`.
 ///
 /// One block per head steps through the tokens. `head_dim` is a power of two
-/// and `tokens` at most [`tiles::MAX_SEQUENCE`].
+/// up to [`tiles::MAX_DELTA_HEAD`] and `tokens` at most
+/// [`tiles::MAX_SEQUENCE`].
 pub fn gated_delta(
     q: &Tensor<f32>,
     k: &Tensor<f32>,
@@ -96,9 +97,10 @@ pub fn gated_delta(
             v.shape()
         )));
     }
-    if !head_dim.is_power_of_two() || cols % head_dim != 0 {
+    tiles::check_head("head_dim", head_dim, tiles::MAX_DELTA_HEAD)?;
+    if cols % head_dim != 0 {
         return Err(KernelError::shape(format!(
-            "{cols} columns are not whole heads of {head_dim}, a power of two"
+            "{cols} columns are not whole heads of {head_dim}"
         )));
     }
     let heads = cols / head_dim;

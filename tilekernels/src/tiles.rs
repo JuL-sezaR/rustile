@@ -73,8 +73,6 @@ pub fn gather_tiles(n_ids: usize, d: usize) -> Result<(usize, usize), KernelErro
     Ok((bm, bd))
 }
 
-/// The tile of a linear layer: `bm × bn` outputs per block, stepping `bk`
-/// along the reduced axis.
 /// The `(rows, cols)` tile for an elementwise kernel on `[rows, cols]`: at
 /// most 16 rows and 256 columns.
 pub fn elementwise_tiles(rows: usize, cols: usize) -> Result<(usize, usize), KernelError> {
@@ -84,9 +82,31 @@ pub fn elementwise_tiles(rows: usize, cols: usize) -> Result<(usize, usize), Ker
 }
 
 /// The longest sequence the kernels that hold a whole sequence in one tile
-/// take. Attention's score tile is `[tokens, tokens]`, and the first call's
-/// compile time grows with a tile's element count.
-pub const MAX_SEQUENCE: usize = 512;
+/// take. This is the longest tile that has been compiled and tested. Their
+/// tiles grow with the sequence (attention and the convolution build
+/// `[tokens, tokens]` ones), and compiling for a few hundred tokens used all
+/// of a 31 GiB machine's memory.
+pub const MAX_SEQUENCE: usize = 64;
+
+/// The widest head [`crate::grouped_causal_attention`] takes, and the widest
+/// block [`crate::take_blocks`] and half [`crate::rotate_pairs`] take: a tile
+/// is that wide, and no wider one has been tested.
+pub const MAX_HEAD: usize = 256;
+
+/// The widest head [`crate::gated_delta`] takes. Its state is a
+/// `[head_dim, head_dim]` tile.
+pub const MAX_DELTA_HEAD: usize = 128;
+
+/// A head or block width must be a power of two no larger than `max`.
+pub(crate) fn check_head(name: &str, n: usize, max: usize) -> Result<(), KernelError> {
+    if n.is_power_of_two() && n <= max {
+        Ok(())
+    } else {
+        Err(KernelError::shape(format!(
+            "{name} = {n} is not a power of two up to {max}"
+        )))
+    }
+}
 
 /// The token dimension of a one-tile-per-sequence kernel: the next power of
 /// two, at least 16.
@@ -100,6 +120,8 @@ pub fn sequence_tile(tokens: usize) -> Result<usize, KernelError> {
     Ok(pow2("tokens", tokens)?.max(16))
 }
 
+/// The tile of a linear layer: `bm × bn` outputs per block, stepping `bk`
+/// along the reduced axis.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LinearTiles {
     pub bm: usize,
@@ -221,6 +243,21 @@ mod tests {
         assert_eq!(elementwise_tiles(23, 3584).unwrap(), (16, 256));
         assert!(elementwise_tiles(0, 8).is_err());
         assert!(elementwise_tiles(8, i32::MAX as usize + 1).is_err());
+    }
+
+    #[test]
+    fn sequences_stop_at_the_longest_tile_that_has_been_compiled() {
+        assert_eq!(sequence_tile(64).unwrap(), 64);
+        assert!(sequence_tile(65).is_err());
+    }
+
+    #[test]
+    fn heads_are_powers_of_two_up_to_the_widest_tested() {
+        assert!(check_head("head_dim", 256, MAX_HEAD).is_ok());
+        assert!(check_head("head_dim", 512, MAX_HEAD).is_err());
+        assert!(check_head("head_dim", 3, MAX_HEAD).is_err());
+        assert!(check_head("head_dim", 128, MAX_DELTA_HEAD).is_ok());
+        assert!(check_head("head_dim", 256, MAX_DELTA_HEAD).is_err());
     }
 
     #[test]

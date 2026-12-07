@@ -7,19 +7,9 @@ use crate::kernels::entries;
 use crate::{KernelError, dims_2d, tiles};
 use cutile::prelude::*;
 
-fn power_of_two(name: &str, n: usize) -> Result<(), KernelError> {
-    if n.is_power_of_two() {
-        Ok(())
-    } else {
-        Err(KernelError::shape(format!(
-            "{name} = {n} is not a power of two"
-        )))
-    }
-}
-
 /// Row by row, the `count` blocks of `width` columns of `x` that start at
-/// block `first` and are `step` blocks apart. `width` is a power of two and
-/// every block taken lies inside `x`.
+/// block `first` and are `step` blocks apart. `width` is a power of two up to
+/// [`tiles::MAX_HEAD`] and every block taken lies inside `x`.
 pub fn take_blocks(
     x: &Tensor<f32>,
     width: usize,
@@ -28,11 +18,11 @@ pub fn take_blocks(
     count: usize,
 ) -> Result<Tensor<f32>, KernelError> {
     let (rows, cols) = dims_2d("x", x.shape())?;
-    power_of_two("width", width)?;
+    tiles::check_head("width", width, tiles::MAX_HEAD)?;
     let end = count
         .checked_sub(1)
         .and_then(|last| last.checked_mul(step))
-        .and_then(|span| span.checked_add(first + 1))
+        .and_then(|span| span.checked_add(first)?.checked_add(1))
         .and_then(|blocks| blocks.checked_mul(width));
     match end {
         Some(end) if end <= cols => {}
@@ -62,7 +52,8 @@ pub fn take_blocks(
 ///
 /// This is rotary position embedding when the caller builds the tables: the
 /// signs go into `sin`, and columns that do not turn get `cos = 1` and
-/// `sin = 0`. `half` is a power of two and `dim` a multiple of `2 * half`.
+/// `sin = 0`. `half` is a power of two up to [`tiles::MAX_HEAD`] and `dim` a
+/// multiple of `2 * half`.
 pub fn rotate_pairs(
     x: &Tensor<f32>,
     cos: &Tensor<f32>,
@@ -71,7 +62,7 @@ pub fn rotate_pairs(
 ) -> Result<Tensor<f32>, KernelError> {
     let (rows, cols) = dims_2d("x", x.shape())?;
     let (cos_rows, dim) = dims_2d("cos", cos.shape())?;
-    power_of_two("half", half)?;
+    tiles::check_head("half", half, tiles::MAX_HEAD)?;
     if sin.shape() != cos.shape() || cos_rows != rows {
         return Err(KernelError::shape(format!(
             "cos and sin must both be [{rows}, dim], got {:?} and {:?}",
@@ -107,7 +98,7 @@ pub fn rotate_pairs(
 ///
 /// One block per query head holds the whole sequence in one tile, so
 /// `tokens` is at most [`tiles::MAX_SEQUENCE`]. `head_dim` is a power of two
-/// and `heads` a multiple of `kv_heads`.
+/// up to [`tiles::MAX_HEAD`] and `heads` a multiple of `kv_heads`.
 pub fn grouped_causal_attention(
     q: &Tensor<f32>,
     k: &Tensor<f32>,
@@ -116,7 +107,7 @@ pub fn grouped_causal_attention(
 ) -> Result<Tensor<f32>, KernelError> {
     let (tokens, q_cols) = dims_2d("q", q.shape())?;
     let (k_tokens, k_cols) = dims_2d("k", k.shape())?;
-    power_of_two("head_dim", head_dim)?;
+    tiles::check_head("head_dim", head_dim, tiles::MAX_HEAD)?;
     if k_tokens != tokens || v.shape() != k.shape() {
         return Err(KernelError::shape(format!(
             "k and v must both be [{tokens}, kv_heads * {head_dim}], got {:?} and {:?}",
