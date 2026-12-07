@@ -1,0 +1,230 @@
+# Design: ARC's shared trunk on managed tensors (steps 16 to 21)
+
+Written 2026-12-07 (design phase). It is a spec, not a result. It is the
+first part of Milestone 2 step c (issue #4) and continues
+[arc-weights.md](arc-weights.md). `main` is at `c316259`
+(PR #25): steps 1 to 15 are done and merged, Milestone 2 step b (ARC's
+weights as managed tensors) is checked, and the site is up to date.
+
+This round runs **the text path of ARC's lower twelve layers** (embedding,
+layers 0 to 11, final norm) on tensors the manager holds, and checks it layer
+by layer against a Python reference. The heads, the upper twelve layers, the
+vision tower and the budget benchmark (step d) are not in this round.
+
+Work on a new branch `arc-forward` from `main`.
+
+## Progress
+
+| Step | State |
+|---|---|
+| 16 | In progress. |
+| 17 | Not started. |
+| 18 | Not started. |
+| 19 | Not started. |
+| 20 | Not started. |
+| 21 | Not started. |
+
+## Rules (unchanged from the earlier rounds)
+
+- Steps in order, one at a time. A test for every behavior change.
+- Push each finished file with a brief commit message. No `Co-Authored-By`.
+  Never push to `main` and never open a PR; the user does both.
+- Never run `overbudget` or `kernelbench`. The user runs benchmarks. This
+  round has none.
+- README and site get only what is implemented and checked. Do not touch
+  `NOVELTIES.md`.
+- If `cutile` 0.4 cannot express something, stop, write down the exact error
+  and what was tried under "Open questions" in the design doc, and hand back.
+  No `unsafe` workarounds (the gather view's documented `unsafe` DSL calls
+  are the one exception, already in the repo).
+- `rust-reviewer` only when the user asks.
+
+## What exists that this builds on
+
+- `tilekernels`: `softmax`, `rmsnorm`, `gather` (I32 ids), `linear`
+  (`x @ w^T + bias`, **x and w the same element type**; BF16 or F32 give F32
+  out). The linear kernel already loops over K tiles inside one launch with a
+  loop-carried accumulator (`tilekernels/src/kernels.rs:154`), so in-kernel
+  loops with carried tiles work.
+- `weights::arc::load` registers all 583 tensors (581 managed);
+  `ArcWeights::layer(i)`, `find`, `embedding()`.
+- cutile facts and limits: `docs/design/kernels.md`, "What cutile 0.4 can and
+  cannot express". The ones that matter here: tile dims are powers of two;
+  reads past the end are zero and stores past the end are dropped; no
+  reduction across tiles in one launch, so a reduced row must fit one tile;
+  BF16 to F32 conversion inside a kernel works; F32 to BF16 on store was
+  never probed.
+- Architecture summary: `docs/milestone-2-feasibility.md`, "The
+  architecture". Everything below that says **verify** is not in that report
+  and must be read from the reference implementation's source before coding.
+
+## Decisions for this round (my calls; the user may override)
+
+1. **Activations are F32, weights stay BF16.** A new mixed linear,
+   `linear_bf16w(x: &Tensor<f32>, w: &Tensor<bf16>, bias)`, converts each
+   weight tile to F32 inside the kernel (fact 6) and runs an F32 `mma`.
+   Rejected: converting activations to BF16 between kernels (F32 to BF16 on
+   store is unprobed, and it would add BF16 rounding the reference would also
+   have to copy), and converting the weights to F32 at load (doubles their
+   bytes under the budget).
+2. **The reference runs in F32 on the CPU** with the BF16 weights upcast to
+   F32. Then the Rust path and the reference compute the same arithmetic up
+   to summation order, and the tolerance can be tight. CPU only, so no CUDA
+   build of torch is needed in WSL.
+3. **Fixed token ids, no tokenizer.** The reference and the test use one
+   pinned list of 23 ids (not a power of two on purpose, so padding is
+   exercised), written once in the script and in the test. The ids only have
+   to be inside the vocabulary (248,320).
+4. **Each layer is checked on the reference's own input**, not on the Rust
+   output of the layer before. Errors do not accumulate, and a layer type can
+   be checked before the others exist. One end-to-end check (embedding to
+   final norm, chained) comes last.
+5. **Short-sequence kernels, one tile per sequence.** Attention and the
+   recurrence keep the whole sequence in one tile per head. A sequence
+   longer than the tile limit returns `KernelError`. This is a stated
+   Limitation, not a hidden one. No flash attention in this round.
+6. **A new crate `arcmodel`** for the forward pass (depends on `tiermem`,
+   `tilekernels`, `weights`). `weights` stays a loader and `tilekernels`
+   stays independent of the manager.
+7. **No timing.** Correctness only. Step d measures.
+
+## Steps
+
+### 16. Design doc, download and reference
+
+a. Commit this file as `docs/design/arc-forward.md` (with a Progress table
+   like `arc-weights.md`), link it from `arc-weights.md` and comment on
+   issue #4.
+b. Download `config.json` from the pinned commit
+   `0062084a85e6c454ee331e290d108f4c8b87f91d` into
+   `$HOME/models/arc-1.0-20261111/` (it is not there now). Add it to the
+   download block in `arc-weights.md`, with its sha256 once computed.
+c. `tools/arc_reference.py`, a `uv` script with inline dependencies and
+   **pinned versions** (torch CPU, transformers, safetensors). **Verify**
+   with Context7 or the source that the pinned `transformers` has `qwen3_5`
+   and how ARC's text config and its RoPE (`yarn-f4`: mrope sections 11, 11,
+   10, theta 1e7, YaRN factor 4) are passed to it. Build only the text
+   model's lower 12 layers (layers 0 to 11 are the unchanged base), load the
+   weights from `model.safetensors` with a name mapping, cast to F32, run the
+   23 ids, and save to `$HOME/models/arc-ref/trunk.safetensors` (not in the
+   repo):
+   - the embedding output,
+   - each layer's input, its hidden state between the mixer and the MLP, and
+     its output, `[23, 1024]` F32,
+   - inside one linear-attention layer (0) and one full-attention layer (3):
+     the intermediate tensors that steps 18 and 19 will compare (q, k, v
+     after their norms, the RoPE cos and sin, the attention output before
+     `o_proj`, the gates, the recurrence output before its norm),
+   - the final norm's output.
+   Running it is allowed (it is a reference, not a benchmark). Put the exact
+   command in the design doc.
+d. **Verify and write in the design doc** before step 17, from the
+   `qwen3_5` source: whether its RMSNorm multiplies by `w` or by `1 + w`;
+   the epsilon; how `q_proj`'s 4096 outputs split into q and the output gate
+   (concatenated or per head interleaved); which quarter of each head RoPE
+   rotates and in which pairing (halves or interleaved); how the YaRN factor
+   changes the frequencies and whether it scales the attention logits;
+   the linear-attention order of operations (conv then SiLU?, q and k L2
+   norm?, the exact formulas for the decay from `A_log`, `dt_bias`,
+   `in_proj_a` and for beta from `in_proj_b`, the delta-rule update, the
+   gated norm with `in_proj_z`). Every formula with its source line.
+
+### 17. The MLP block
+
+- `linear_bf16w` and its CPU reference, tested like `linear` (shapes,
+  non-multiple sizes, a hand-worked case, the existing tolerance table).
+- Elementwise kernels in `tilekernels`: `silu_mul(gate, up)`, `add(a, b)`
+  (residual), `sigmoid_mul(x, gate)`. Each with a CPU reference and a test
+  at a size that is not a multiple of the tile.
+- If step 16d says the norm is `1 + w`: an `rmsnorm` option or variant for
+  it, tested. Do not change the existing `rmsnorm`'s meaning.
+- `arcmodel`: `mlp(mgr, layer, x)` = norm, gate and up, `silu_mul`, down,
+  residual. Ignored real-file test: layer 0's MLP half against the
+  reference (input: the saved mixer-to-MLP hidden state).
+
+### 18. Full attention (layers 3, 7, 11)
+
+- RoPE: the cos and sin table is computed on the host in `f64` from the
+  config (port the reference's YaRN code exactly, with its source line), then
+  a kernel applies it to the rotated part of each head. Test the table
+  against the reference's saved cos and sin, then the kernel against a CPU
+  reference.
+- q and k norm per head: `rmsnorm` over rows of 256 (view `[23 × heads, 256]`;
+  if cutile cannot reshape a tensor without a copy, write that down).
+- Attention: one kernel, one block per query head, the whole sequence in one
+  tile: `S = q k^T * scale`, plus a causal mask passed in as an additive
+  `[T, T]` F32 tensor built on the host (no in-kernel iota needed), softmax
+  across the row in the tile, `S @ v`. Grouped heads: query head `h` reads
+  key and value head `h / 4` (8 and 2 heads, dimension 256). Test against a
+  CPU reference, including T = 1 and T = 23.
+- Output gate (`sigmoid_mul`) and `o_proj`, then the residual.
+- Ignored real-file test: layer 3's mixer half against the reference,
+  intermediate tensors first, then the layer output.
+
+### 19. Gated delta (layers 0 to 2, 4 to 6, 8 to 10). The hard one
+
+- Start with a **probe** (a test, not shipped code): one block per head,
+  a `[128, 128]` state tile carried through an in-kernel loop over the
+  tokens, reading one token's row `[1, 128]` of k, v, q per iteration
+  and storing one output row. If row loads, the outer product or the state
+  update cannot be expressed, stop and write it down (rule above). Do not
+  fall back to a CPU loop or one launch per token without asking.
+- Then the pieces, each against a CPU reference: the causal depthwise
+  convolution of width 4, the gate formulas from 16d, the recurrence, the
+  gated per-head norm, `out_proj`.
+- Ignored real-file test: layer 0's mixer half, intermediates first.
+
+### 20. The trunk, under a budget
+
+- `arcmodel::trunk(mgr, arc, ids) -> Tensor<f32>`: gather (ids as
+  `Tensor<i32>`), then for each layer `ensure_resident(&arc.layer(i))` and
+  the layer, then the final norm. Hand the manager the access order with
+  `expect_accesses` (embedding, layers 0 to 11, norm).
+- Ignored real-file tests:
+  1. every layer's output against the reference (each on the reference's
+     input), and the chained output after the final norm;
+  2. **the same output bit for bit** with the manager at a budget that holds
+     everything and at 768 MiB (the step b test budget), where layers are
+     evicted and reloaded. Eviction is clean, so any difference is a bug.
+     Print the counters, as the step b test does; assert no bytes back to host.
+- Tolerance: record each layer's max absolute error and max relative error
+  (against the largest absolute reference value) in the design doc. Start
+  with 1e-4 relative per layer; if a layer is over it, find out why before
+  loosening, and write down why it was loosened.
+
+### 21. README, site, issue
+
+- README: the `arcmodel` crate row, a section on the trunk check (what was
+  compared, against which reference and versions, the errors per layer type,
+  the date, the GPU), the new kernels in the `tilekernels` list, and
+  Limitations (one tile per sequence; weights BF16, activations F32; the
+  heads and upper layers do not run yet; no timing).
+- Site (`docs/site/index.html`, copy only, same markup): the Milestone 2
+  rows, the kernel list, the crate list, Limitations. Same checks as last
+  time (the detector before and after, the same findings).
+- Comment on issue #4 with what was checked.
+- Hand back for review.
+
+## Not in this round (do not implement)
+
+- The signal heads (the activation between their two layers is not named in
+  the release; it needs a source first) and the question head (upper
+  layers, pointer).
+- The vision tower and the routing heads.
+- Step d: the benchmark at full, half and quarter budgets. Needs this round
+  first; the user runs it.
+- Long sequences, flash attention, a KV cache, batching.
+- Row-level residency for the embedding table; reading tensors straight into
+  page-locked memory.
+
+## Other open work (not this round, for the user to schedule)
+
+- #7: prefetch on a written workload raises reloads per epoch.
+- #8: review follow-ups for the host pool and write back.
+- #12: kernelbench cases differ by more than their own spread (about 35%).
+- #10: ideas to sort into `NOVELTIES.md` or drop (the user's call).
+
+## Open questions
+
+None yet. A blocked implementer writes the question here, with the exact
+error text and what was tried, and stops.

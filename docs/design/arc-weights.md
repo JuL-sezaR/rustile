@@ -13,7 +13,7 @@ The user asked for this on 2026-12-03: "write a todo file around loading
 ARC's weights as managed tensors". That is the decision to use ARC for step
 b; the rule "do not pick a model for Milestone 2" in kernels.md is lifted for
 step b only. Steps c (forward pass) and d (budget benchmark) are not part of
-it.
+it. The first part of step c is [arc-forward.md](arc-forward.md).
 
 Work is on the branch `arc-weights`.
 
