@@ -132,8 +132,9 @@
       <h3 class="title">In the repository</h3>
       <ul>
         <li><code>tiermem</code><span>The VRAM budget manager this page is about.</span></li>
-        <li><code>tilekernels</code><span>Tile kernels on cuTile Rust, each tested against a CPU reference: softmax, RMSNorm, embedding gather and a linear layer.</span></li>
+        <li><code>tilekernels</code><span>Tile kernels on cuTile Rust, each tested against a CPU reference: softmax, RMSNorm, embedding gather, a linear layer, and what ARC's decoder layers need on top of those.</span></li>
         <li><code>weights</code><span>Loads safetensors files into a tiermem manager from host memory. Knows ARC 1.0's three weight files and which of their tensors to keep on the device.</span></li>
+        <li><code>arcmodel</code><span>ARC 1.0's shared trunk on weights tiermem holds, checked layer by layer against transformers.</span></li>
         <li><code>vecadd</code><span>The original cuTile hello world: one tile kernel that adds two vectors.</span></li>
       </ul>
     </div>
@@ -277,10 +278,18 @@
         <p class="state">Done</p>
       </li>
       <li>
+        <span class="mark mark--done" aria-hidden="true"></span>
+        <div>
+          <h3 class="title">Milestone 2: ARC's shared trunk runs on managed weights</h3>
+          <p>The embedding, 12 decoder layers and the final norm, with new kernels for attention, rotary positions and the gated delta rule. Each layer matches <code>transformers</code> to within 1.3e-6 of its largest value. Under a 768 MiB budget, with tensors evicted and reloaded, the output is bit for bit the same as with room for everything. Checked <span class="nb">2026-12-07</span> on the RTX 5080 Laptop with one 23 token input; not timed.</p>
+        </div>
+        <p class="state">Done</p>
+      </li>
+      <li>
         <span class="mark mark--idea" aria-hidden="true"></span>
         <div>
-          <h3 class="title">Milestone 2: ARC's forward pass, then its benchmark</h3>
-          <p>Running the model layer by layer on managed memory needs kernels its backbone still lacks, among them attention, rotary positions and the gated delta recurrence. Then the benchmark at budgets that fit everything, about half and about a quarter.</p>
+          <h3 class="title">Milestone 2: the rest of ARC, then its benchmark</h3>
+          <p>The signal heads and the question head do not run yet. Then the benchmark at budgets that fit everything, about half and about a quarter.</p>
         </div>
         <p class="state">Not started</p>
       </li>
@@ -311,6 +320,7 @@
         <li>The benchmark GPU reports one async copy engine, so reloads and write backs take turns. Devices with more engines are untested.</li>
         <li>An eviction forced by an access still waits for its copy.</li>
         <li>Tensors move whole. ARC's 485 MiB embedding table is copied in full, although a request reads a few of its rows.</li>
+        <li>Only ARC's trunk runs: one sequence of up to 512 token ids, with no tokenizer, batching or KV cache.</li>
         <li>Kernel benchmark cases cannot be compared with each other to better than about 35% (issue 12).</li>
       </ul>
       <p class="fine">The full list is the Limitations section of the <a href="https://github.com/JuL-sezaR/rustile#limitations">README</a>. Open work is in the <a href="https://github.com/JuL-sezaR/rustile/issues">issues</a>.</p>
