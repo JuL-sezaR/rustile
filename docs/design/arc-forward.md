@@ -17,7 +17,7 @@ Work on a new branch `arc-forward` from `main`.
 
 | Step | State |
 |---|---|
-| 16 | In progress. |
+| 16 | Done: this document, `config.json` in the download block, `tools/arc_reference.py` and the formulas below. |
 | 17 | Not started. |
 | 18 | Not started. |
 | 19 | Not started. |
@@ -57,6 +57,82 @@ Work on a new branch `arc-forward` from `main`.
 - Architecture summary: `docs/milestone-2-feasibility.md`, "The
   architecture". Everything below that says **verify** is not in that report
   and must be read from the reference implementation's source before coding.
+
+## The reference, and what it fixed (step 16)
+
+```sh
+uv run tools/arc_reference.py ~/models/arc-1.0-20261111 ~/models/arc-ref/trunk.safetensors
+```
+
+`transformers` 5.26.0 and `torch` 2.15.0 (CPU), pinned in the script. The
+file holds 105 F32 tensors of shape `[23, D]` and the 23 ids: `embed`; for
+each layer `i`, `layers.i.{input, normed, mixer, mid, mid_normed, mlp,
+output}`; `norm`; and the insides of layers 0 and 3 as `dbg.*`. `mid` is
+`input + mixer`. It is 11 MB and is not in the repository.
+
+Read from the source on 2026-12-07. Line numbers are
+`transformers/models/qwen3_5/modeling_qwen3_5.py` of 5.26.0 unless said.
+`eps = 1e-6` everywhere (`rms_norm_eps`). The config is ARC's
+`text_config`: hidden 1024, MLP 3584, SiLU, no biases, 8 heads and 2
+key/value heads of 256, 16 linear-attention heads of 128, convolution
+width 4.
+
+- **Decoder layer** (951 to 991): `mid = x + mixer(norm1(x))`, then
+  `y = mid + mlp(norm2(mid))`.
+- **Layer norm, final norm, q and k norm** (917 to 933):
+  `y = x * rsqrt(mean(x^2) + eps) * (1 + w)`. **Zero-centred: `1 + w`.** The
+  file agrees: the final norm's `w` runs from -0.78 to 5.31.
+- **MLP** (912): `down(silu(gate(x)) * up(x))`.
+- **Full attention** (852 to 897). `q_proj` gives `[T, 8, 512]`; each head's
+  first 256 columns are q and its last 256 the output gate (863: per head,
+  not all q then all gates). q and k are normed per head; v is not. The
+  logits are `q k^T / sqrt(256)` (833), causal, softmax in F32. Query head
+  `h` reads key and value head `h / 4`. The output is multiplied by
+  `sigmoid(gate)` (894), then `o_proj`.
+- **RoPE** (749 to 781, 168 to 190). Only the first `256 * 0.25 = 64`
+  dimensions of each q and k head turn; the rest pass through. With `c`, `s`
+  of length 64: `y[i] = x[i] c[i] - x[i + 32] s[i]` for `i < 32` and
+  `y[i] = x[i] c[i] + x[i - 32] s[i]` for `i >= 32` (`rotate_half`). `c` and
+  `s` are the 32 frequencies' cosines and sines, repeated twice, times the
+  YaRN attention factor. `mrope_interleaved` mixes three position axes; for
+  text all three are the token index, so it changes nothing here (it would
+  with images).
+- **YaRN** (`modeling_rope_utils.py` 346 to 501), with `theta = 1e7`,
+  `dim = 64`, `factor = 4`, `original = 262144`, `beta_fast = 32`,
+  `beta_slow = 1`, `truncate = true`:
+  - `attention_factor = 0.1 ln(factor) + 1`, multiplied into both cos and
+    sin, so it reaches the logits squared on the turned part;
+  - `p[j] = theta^(2j / dim)`, `j < 32`;
+  - `corr(n) = dim ln(original / (2 pi n)) / (2 ln theta)`,
+    `low = max(floor(corr(beta_fast)), 0)`,
+    `high = min(ceil(corr(beta_slow)), dim - 1)`;
+  - `r[j] = 1 - clamp((j - low) / (high - low), 0, 1)` (`high += 0.001` if
+    equal);
+  - `inv_freq[j] = (1 / (factor p[j])) (1 - r[j]) + (1 / p[j]) r[j]`;
+  - angle at position `t`: `t * inv_freq[j]`, in F32.
+- **Linear attention** (599 to 737), for `T` tokens:
+  1. `qkv = in_proj_qkv(x)`, `[T, 6144]`; `z = in_proj_z(x)`, `[T, 2048]`;
+     `a = in_proj_a(x)`, `b = in_proj_b(x)`, `[T, 16]`.
+  2. A causal depthwise convolution of `qkv` along the tokens, no bias,
+     then SiLU: `y[t][c] = silu(sum_{j=0..3} w[c][0][j] * qkv[t - 3 + j][c])`,
+     zeros before the first token. `w[c][0][3]` weighs the current token.
+  3. Columns `0..2048` of that are q, `2048..4096` k, `4096..6144` v; head
+     `h` is columns `128h..128h + 128` of each.
+  4. `beta = sigmoid(b)` (649); `g = -exp(A_log) * softplus(a + dt_bias)`
+     (651), both per token and head.
+  5. In the delta rule (475 to 548, F32): q and k are each divided by
+     `sqrt(sum x^2 + eps)`; q is then divided by `sqrt(128)` (510). Per
+     head, from a state `S` of zeros, `[128 (key), 128 (value)]`, for each
+     token `t`: `S *= exp(g_t)`; `delta = (v_t - S^T k_t) * beta_t`;
+     `S += k_t delta^T`; `o_t = S^T q_t`. The reference computes this in
+     chunks, which is the same mathematics; the Rust kernel steps token by
+     token.
+  6. Gated norm per head, over 128 (201 to 209):
+     `o * rsqrt(mean(o^2) + eps) * w * silu(z)`. **`w`, not `1 + w`.**
+  7. `out_proj`.
+
+`linear_attn.norm.weight` and `A_log` are F32 in the file; every other
+weight of the trunk is BF16.
 
 ## Decisions for this round (my calls; the user may override)
 
