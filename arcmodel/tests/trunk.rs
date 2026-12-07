@@ -11,7 +11,7 @@
 mod common;
 
 use arcmodel::rope::cos_sin;
-use arcmodel::{LAYERS, mixer, mixer_tapped, mlp};
+use arcmodel::{LAYERS, embed, layer, mixer, mixer_tapped, mlp, trunk};
 use common::{EVERYTHING, IDS, Reference, compare, host, load_arc};
 
 /// The names `mixer_tapped` gives a full attention layer's intermediates,
@@ -139,4 +139,64 @@ fn every_mlp_half_matches_the_reference() {
             &format!("layers.{i}.output"),
         );
     }
+}
+
+/// The step b test budget: too small to keep the embedding table beside the
+/// lower layers, so a request evicts and reloads.
+const TIGHT: usize = 768 << 20;
+
+fn bits(values: &[f32]) -> Vec<u32> {
+    values.iter().map(|v| v.to_bits()).collect()
+}
+
+#[test]
+#[ignore = "needs ARC 1.0's files and the reference; set ARC_DIR and ARC_REF"]
+fn every_layer_and_the_whole_trunk_match_the_reference() {
+    let (mut m, arc) = load_arc(EVERYTHING);
+    let mut reference = Reference::open();
+    let embedded = embed(&mut m, &arc, &IDS).expect("embed");
+    // BF16 to F32 is exact.
+    assert_eq!(bits(&host(&embedded)), bits(&reference.values("embed").0));
+    // Each layer on the reference's input, so errors do not add up.
+    for i in 0..LAYERS {
+        let x = reference.tensor(&format!("layers.{i}.input"));
+        let y = layer(&mut m, &arc, i, &x).expect("layer");
+        reference.check(&format!("layer {i}"), &y, &format!("layers.{i}.output"));
+    }
+    // Then all of it chained, from the ids.
+    let y = trunk(&mut m, &arc, &IDS).expect("trunk");
+    reference.check("trunk from ids", &y, "norm");
+}
+
+#[test]
+#[ignore = "needs ARC 1.0's files; set ARC_DIR"]
+fn a_tight_budget_gives_the_same_bits_as_room_for_everything() {
+    let (mut roomy, arc) = load_arc(EVERYTHING);
+    let want = bits(&host(&trunk(&mut roomy, &arc, &IDS).expect("trunk")));
+    assert_eq!(roomy.stats().evictions, 0);
+    drop(roomy);
+
+    let (mut m, arc) = load_arc(TIGHT);
+    // Twice: the second request finds the embedding table evicted and has to
+    // push resident layers out to bring it back.
+    for request in 1..=2 {
+        let got = bits(&host(&trunk(&mut m, &arc, &IDS).expect("trunk")));
+        assert!(got == want, "request {request} differs from the roomy run");
+        let s = m.stats();
+        println!(
+            "after request {request}: evictions {}, clean {}, reloads {}, \
+             bytes_to_device {}, bytes_to_host {}, peak_resident_bytes {}",
+            s.evictions,
+            s.clean_evictions,
+            s.reloads,
+            s.bytes_to_device,
+            s.bytes_to_host,
+            s.peak_resident_bytes
+        );
+    }
+    let s = m.stats();
+    assert!(s.evictions > 0, "the budget did not force an eviction");
+    assert_eq!(s.clean_evictions, s.evictions);
+    assert_eq!(s.bytes_to_host, 0, "every eviction reused the host copy");
+    assert!(s.peak_resident_bytes <= TIGHT, "{}", s.peak_resident_bytes);
 }
