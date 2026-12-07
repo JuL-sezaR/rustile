@@ -125,6 +125,7 @@ fn wrong_arguments_are_reported_before_launching() {
     expect_shape_error(take_blocks(&x, 3, 0, 1, 1), "width not a power of two");
     expect_shape_error(take_blocks(&x, 4, 1, 1, 2), "past the last block");
     expect_shape_error(take_blocks(&x, 4, 0, 1, 0), "no blocks");
+    expect_shape_error(take_blocks(&x, 4, usize::MAX, 1, 1), "first overflows");
 
     let table = dev(rnd(4 * 8, 2), &[4, 8]);
     expect_shape_error(
@@ -142,6 +143,16 @@ fn wrong_arguments_are_reported_before_launching() {
     expect_shape_error(
         grouped_causal_attention(&x, &three, &three, 4),
         "2 heads over 3",
+    );
+    let wide = dev(vec![0.0f32; 1024], &[1, 1024]);
+    expect_shape_error(take_blocks(&wide, 512, 0, 1, 1), "width over the limit");
+    expect_shape_error(
+        rotate_pairs(&wide, &wide, &wide, 512),
+        "half over the limit",
+    );
+    expect_shape_error(
+        grouped_causal_attention(&wide, &wide, &wide, 512),
+        "head over the limit",
     );
     let long = dev(vec![0.0f32; (MAX_SEQUENCE + 1) * 4], &[MAX_SEQUENCE + 1, 4]);
     expect_shape_error(

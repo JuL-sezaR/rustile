@@ -131,6 +131,12 @@ fn wrong_arguments_are_reported_before_launching() {
         gated_delta(&x, &x, &x, &gates, &gates, 3),
         "dim not a power of two",
     );
+    let wide = dev(vec![0.0f32; 256], &[1, 256]);
+    let one = dev(vec![0.5f32; 1], &[1, 1]);
+    expect_shape_error(
+        gated_delta(&wide, &wide, &wide, &one, &one, 256),
+        "head over the limit",
+    );
     let wrong = dev(rnd(4 * 3, 5), &[4, 3]);
     expect_shape_error(
         gated_delta(&x, &x, &x, &wrong, &wrong, 4),
