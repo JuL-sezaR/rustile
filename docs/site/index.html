@@ -320,7 +320,7 @@
         <li>The benchmark GPU reports one async copy engine, so reloads and write backs take turns. Devices with more engines are untested.</li>
         <li>An eviction forced by an access still waits for its copy.</li>
         <li>Tensors move whole. ARC's 485 MiB embedding table is copied in full, although a request reads a few of its rows.</li>
-        <li>Only ARC's trunk runs: one sequence of up to 512 token ids, with no tokenizer, batching or KV cache.</li>
+        <li>Only ARC's trunk runs: one sequence of up to 64 token ids, with no tokenizer, batching or KV cache.</li>
         <li>Kernel benchmark cases cannot be compared with each other to better than about 35% (issue 12).</li>
       </ul>
       <p class="fine">The full list is the Limitations section of the <a href="https://github.com/JuL-sezaR/rustile#limitations">README</a>. Open work is in the <a href="https://github.com/JuL-sezaR/rustile/issues">issues</a>.</p>
