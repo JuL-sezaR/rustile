@@ -2,12 +2,15 @@
 //!
 //! The design is in `docs/design/kernels.md`. The kernels are [`softmax`],
 //! [`rmsnorm`], [`gather`] and [`linear`]. The ones ARC's trunk needs are in
-//! `docs/design/arc-forward.md`: [`linear_bf16w`], [`rmsnorm_zero_centered`]
-//! and the elementwise [`silu_mul`], [`sigmoid_mul`] and [`add`]. The
+//! `docs/design/arc-forward.md`: [`linear_bf16w`], [`rmsnorm_zero_centered`],
+//! the elementwise [`silu_mul`], [`sigmoid_mul`] and [`add`], and for full
+//! attention [`take_blocks`], [`rotate_pairs`] and
+//! [`grouped_causal_attention`]. The
 //! tile-shape rules are in
 //! [`tiles`] and the CPU references the kernels are tested against in
 //! [`reference`](mod@reference).
 
+mod attention;
 mod elementwise;
 mod gather;
 mod kernels;
@@ -17,6 +20,7 @@ mod rmsnorm;
 mod softmax;
 pub mod tiles;
 
+pub use attention::{grouped_causal_attention, rotate_pairs, take_blocks};
 pub use elementwise::{add, sigmoid_mul, silu_mul};
 pub use gather::{gather, gather_into, gather_into_with_tiles};
 pub use linear::{linear, linear_bf16w, linear_into};
