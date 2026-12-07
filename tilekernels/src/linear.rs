@@ -53,8 +53,6 @@ pub fn linear_into<E: Float>(
     }
 }
 
-/// `x` is `[m, k]`, `w` is `[n, k]` and `bias` is `[n]`, all non-empty;
-/// returns `(m, k, n)`.
 /// [`linear`] with F32 input and BF16 weights, which the kernel converts to
 /// F32 a tile at a time, so no F32 copy of the weight is ever made. F32
 /// output and bias.
@@ -85,6 +83,8 @@ pub fn linear_bf16w(
     Ok(y)
 }
 
+/// `x` is `[m, k]`, `w` is `[n, k]` and `bias` is `[n]`, all non-empty;
+/// returns `(m, k, n)`.
 fn check<X: DType, W: DType, B: DType>(
     x: &Tensor<X>,
     w: &Tensor<W>,

@@ -41,7 +41,6 @@ pub fn rmsnorm_into<E: Float>(
     E::launch_rmsnorm(y, x, gain, eps, bm, bd)
 }
 
-/// `x` is 2-D and `gain` has one element per column.
 /// RMSNorm with the gain `1 + w`, for F32 input and BF16 weights:
 /// `y = x / sqrt(mean(x^2) + eps) * (1 + w)` along the columns. This is the
 /// form Qwen3.5 stores its layer, final and q/k norms in.
@@ -63,6 +62,7 @@ pub fn rmsnorm_zero_centered(
     Ok(y)
 }
 
+/// `x` is 2-D and `gain` has one element per column.
 fn check<X: DType, G: DType>(
     x: &Tensor<X>,
     gain: &Tensor<G>,
