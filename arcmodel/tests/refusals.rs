@@ -2,7 +2,7 @@
 //! a tensor to hand over) but no weight files: the weights are empty, so a
 //! call that got past its checks would fail with `ModelError::Missing`.
 
-use arcmodel::{HIDDEN, ModelError, layer, mixer, mlp};
+use arcmodel::{HIDDEN, LAYERS, ModelError, layer, mixer, mlp};
 use cutile::api;
 use cutile::prelude::DeviceOp;
 use tiermem::{Config, Manager, Policy};
@@ -42,4 +42,25 @@ fn the_mlp_half_has_no_sequence_limit_of_its_own() {
     // It gets as far as looking for a weight.
     let out = mlp(&mut m, &arc, 0, &x);
     assert!(matches!(out, Err(ModelError::Missing(_))), "{out:?}");
+}
+
+#[test]
+fn a_layer_past_the_trunk_is_refused_by_every_entry_point_before_using_a_weight() {
+    // Layer 12 is the question head's, which the trunk does not run.
+    let (mut m, arc) = empty();
+    let x = api::zeros::<f32>(&[1, HIDDEN]).sync().expect("allocate");
+    for past in [LAYERS, LAYERS + 12, usize::MAX] {
+        let layer = layer(&mut m, &arc, past, &x);
+        assert!(
+            matches!(layer, Err(ModelError::Input(_))),
+            "{past}: {layer:?}"
+        );
+        let mixer = mixer(&mut m, &arc, past, &x);
+        assert!(
+            matches!(mixer, Err(ModelError::Input(_))),
+            "{past}: {mixer:?}"
+        );
+        let mlp = mlp(&mut m, &arc, past, &x);
+        assert!(matches!(mlp, Err(ModelError::Input(_))), "{past}: {mlp:?}");
+    }
 }
