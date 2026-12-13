@@ -35,6 +35,12 @@ fn check_ids(ids: &[i32]) -> Result<(), ModelError> {
     }
 }
 
+/// The embedding table's id, or [`ModelError::Missing`] if the weights have
+/// none (`ArcWeights::embedding` panics instead).
+fn embedding(arc: &ArcWeights) -> Result<TensorId, ModelError> {
+    weight(arc, "embed_tokens.weight")
+}
+
 /// Decoder layer `i` on `x`, `[tokens, 1024]`: both halves, with the layer's
 /// weights made resident once.
 pub fn layer(
@@ -52,7 +58,7 @@ pub fn layer(
 /// The embedding rows of `ids` as F32, `[tokens, 1024]`.
 pub fn embed(mgr: &mut Manager, arc: &ArcWeights, ids: &[i32]) -> Result<Tensor<f32>, ModelError> {
     check_ids(ids)?;
-    let table = arc.embedding();
+    let table = embedding(arc)?;
     mgr.ensure_resident(&[table])?;
     let ids_on_device = api::copy_host_vec_to_device(&Arc::new(ids.to_vec()))
         .sync()?
@@ -77,8 +83,9 @@ pub fn embed(mgr: &mut Manager, arc: &ArcWeights, ids: &[i32]) -> Result<Tensor<
 /// discarded, and none is left behind, also when the pass fails.
 pub fn trunk(mgr: &mut Manager, arc: &ArcWeights, ids: &[i32]) -> Result<Tensor<f32>, ModelError> {
     check_ids(ids)?;
+    let table = embedding(arc)?;
     let norm = weight(arc, "norm.weight")?;
-    let mut order: Vec<TensorId> = vec![arc.embedding()];
+    let mut order: Vec<TensorId> = vec![table];
     order.extend((0..LAYERS).flat_map(|i| arc.layer(i)));
     order.push(norm);
     // Declarations are appended to what is there, and a failed pass would
@@ -108,6 +115,8 @@ fn forward(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tiermem::{Config, Policy};
+    use weights::arc::EMBEDDING;
 
     fn refused(ids: &[i32]) -> bool {
         matches!(check_ids(ids), Err(ModelError::Input(_)))
@@ -125,5 +134,39 @@ mod tests {
         assert!(refused(&[-1]));
         assert!(refused(&[5, VOCABULARY as i32]));
         assert!(refused(&vec![1; MAX_SEQUENCE + 1]));
+    }
+
+    /// A manager and weights with no tensors at all, which need no device.
+    fn nothing() -> (Manager, ArcWeights) {
+        let arc = ArcWeights {
+            model: vec![],
+            upper: vec![],
+            pointer: vec![],
+        };
+        (
+            Manager::new(Config::new(1 << 20, Policy::EvictLookahead)),
+            arc,
+        )
+    }
+
+    fn missing<T>(result: Result<T, ModelError>) -> String {
+        match result {
+            Err(ModelError::Missing(name)) => name,
+            Err(other) => panic!("not a Missing error: {other}"),
+            Ok(_) => panic!("expected an error"),
+        }
+    }
+
+    #[test]
+    fn embed_reports_a_missing_embedding_table_instead_of_panicking() {
+        let (mut m, arc) = nothing();
+        assert_eq!(missing(embed(&mut m, &arc, &[1, 2, 3])), EMBEDDING);
+    }
+
+    #[test]
+    fn trunk_names_the_embedding_table_first_when_it_and_the_norm_are_missing() {
+        let (mut m, arc) = nothing();
+        assert_eq!(missing(trunk(&mut m, &arc, &[1, 2, 3])), EMBEDDING);
+        assert_eq!(m.expected_accesses(), 0, "no plan was left behind");
     }
 }
