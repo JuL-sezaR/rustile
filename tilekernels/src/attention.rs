@@ -99,6 +99,10 @@ pub fn rotate_pairs(
 /// One block per query head holds the whole sequence in one tile, so
 /// `tokens` is at most [`tiles::MAX_SEQUENCE`]. `head_dim` is a power of two
 /// up to [`tiles::MAX_HEAD`] and `heads` a multiple of `kv_heads`.
+///
+/// An `inf` or NaN in a token's `q` spoils that token's row for its head. One
+/// in `k` or `v` spoils the rows from that token on for the heads that read
+/// it, and an `inf` in `v` comes out as NaN. Earlier tokens are unaffected.
 pub fn grouped_causal_attention(
     q: &Tensor<f32>,
     k: &Tensor<f32>,

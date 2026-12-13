@@ -7,7 +7,7 @@ use tiermem::Manager;
 use tilekernels::{add, linear_bf16w, rmsnorm_zero_centered, silu_mul};
 use weights::arc::ArcWeights;
 
-use crate::{EPS, ModelError, check_layer_input, layer_weight};
+use crate::{EPS, ModelError, check_mlp_input, layer_weight};
 
 /// The second half of decoder layer `layer`: `x + mlp(norm(x))`, where `x`,
 /// `[tokens, 1024]`, is the layer's input plus its mixer's output. Makes the
@@ -18,7 +18,7 @@ pub fn mlp(
     layer: usize,
     x: &Tensor<f32>,
 ) -> Result<Tensor<f32>, ModelError> {
-    check_layer_input(layer, x)?;
+    check_mlp_input(layer, x)?;
     mgr.ensure_resident(&arc.layer(layer))?;
     resident(mgr, arc, layer, x)
 }

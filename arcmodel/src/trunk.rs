@@ -8,7 +8,7 @@ use cutile::prelude::*;
 use tiermem::{Manager, TensorId};
 use tilekernels::tiles::MAX_SEQUENCE;
 use tilekernels::{gather, rmsnorm_zero_centered};
-use weights::arc::ArcWeights;
+use weights::arc::{ArcWeights, EMBEDDING, MODEL};
 
 use crate::{EPS, HIDDEN, LAYERS, ModelError, check_mixer_input, mixer, mlp, weight};
 
@@ -38,7 +38,9 @@ fn check_ids(ids: &[i32]) -> Result<(), ModelError> {
 /// The embedding table's id, or [`ModelError::Missing`] if the weights have
 /// none (`ArcWeights::embedding` panics instead).
 fn embedding(arc: &ArcWeights) -> Result<TensorId, ModelError> {
-    weight(arc, "embed_tokens.weight")
+    arc.find(MODEL, EMBEDDING)
+        .and_then(|t| t.id)
+        .ok_or_else(|| ModelError::Missing(EMBEDDING.to_string()))
 }
 
 /// Decoder layer `i` on `x`, `[tokens, 1024]`: both halves, with the layer's
@@ -116,7 +118,6 @@ fn forward(
 mod tests {
     use super::*;
     use tiermem::{Config, Policy};
-    use weights::arc::EMBEDDING;
 
     fn refused(ids: &[i32]) -> bool {
         matches!(check_ids(ids), Err(ModelError::Input(_)))

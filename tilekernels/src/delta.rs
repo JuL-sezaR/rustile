@@ -18,6 +18,10 @@ const CONV_COLUMNS: usize = 64;
 ///
 /// The whole sequence is in one tile: `tokens` is at most
 /// [`tiles::MAX_SEQUENCE`].
+///
+/// An `inf` or NaN in `x` reaches only its own channel, in the rows whose
+/// window holds it, and there the result is NaN (an `inf` does not stay
+/// `inf`). Earlier rows and other channels are unaffected.
 pub fn causal_conv_silu(x: &Tensor<f32>, w: &Tensor<bf16>) -> Result<Tensor<f32>, KernelError> {
     let (tokens, channels) = dims_2d("x", x.shape())?;
     match w.shape() {
@@ -80,6 +84,11 @@ pub fn delta_decay(
 /// One block per head steps through the tokens. `head_dim` is a power of two
 /// up to [`tiles::MAX_DELTA_HEAD`] and `tokens` at most
 /// [`tiles::MAX_SEQUENCE`].
+///
+/// An `inf` or NaN in a token's `q` spoils that token's output for its head.
+/// One in `k` or `v` goes into the state and so into that token and every
+/// later one (all of the head for `k`, its own column for `v`). Earlier
+/// tokens and other heads are unaffected.
 pub fn gated_delta(
     q: &Tensor<f32>,
     k: &Tensor<f32>,

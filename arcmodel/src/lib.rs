@@ -132,7 +132,7 @@ pub(crate) fn check_hidden(
 
 /// [`check_hidden`] for a layer's MLP half, which holds no sequence in one
 /// tile and has no limit on the tokens.
-pub(crate) fn check_layer_input(layer: usize, x: &Tensor<f32>) -> Result<(), ModelError> {
+pub(crate) fn check_mlp_input(layer: usize, x: &Tensor<f32>) -> Result<(), ModelError> {
     check_hidden(layer, x.shape(), usize::MAX)
 }
 

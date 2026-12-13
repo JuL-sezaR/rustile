@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{check_contained, dev, host, rnd, to_f64s, worst};
+use common::{Reads, check_contained, dev, host, rnd, to_f64s, worst};
 use cutile::prelude::*;
 use tilekernels::tiles::MAX_SEQUENCE;
 use tilekernels::{KernelError, grouped_causal_attention, reference, rotate_pairs, take_blocks};
@@ -161,60 +161,80 @@ fn wrong_arguments_are_reported_before_launching() {
     );
 }
 
-#[test]
-fn a_bad_value_in_the_last_token_of_attention_stays_in_that_token() {
-    // 4 query heads over 2 key/value heads of 16, so heads 0 and 1 read key
-    // and value head 0.
+/// Attention with one bad element, in `q`, `k` or `v` of token `bad_token`
+/// (head 1, key/value head 0 and column 3). 4 query heads over 2 key/value
+/// heads of 16, so heads 0 and 1 read key/value head 0. `bad` may be a very
+/// large finite value too, which nothing must take for a bad one.
+fn check_bad_attention(which: &str, bad_token: usize, bad: f32) {
     let (tokens, heads, kv_heads, dim) = (8, 4, 2, 16);
-    let last = tokens - 1;
-    for bad in [f32::INFINITY, f32::NAN] {
-        for which in ["q", "k", "v"] {
-            let mut q: Vec<f32> = rnd(tokens * heads * dim, 1)
-                .into_iter()
-                .map(|v| v * 8.0)
-                .collect();
-            let mut k = rnd(tokens * kv_heads * dim, 2);
-            let mut v = rnd(tokens * kv_heads * dim, 3);
+    let mut q: Vec<f32> = rnd(tokens * heads * dim, 1)
+        .into_iter()
+        .map(|v| v * 8.0)
+        .collect();
+    let mut k = rnd(tokens * kv_heads * dim, 2);
+    let mut v = rnd(tokens * kv_heads * dim, 3);
+    match which {
+        "q" => q[(bad_token * heads + 1) * dim + 3] = bad,
+        "k" => k[(bad_token * kv_heads) * dim + 3] = bad,
+        _ => v[(bad_token * kv_heads) * dim + 3] = bad,
+    }
+    let y = grouped_causal_attention(
+        &dev(q.clone(), &[tokens, heads * dim]),
+        &dev(k.clone(), &[tokens, kv_heads * dim]),
+        &dev(v.clone(), &[tokens, kv_heads * dim]),
+        dim,
+    )
+    .expect("attention");
+    let want = reference::attention(
+        &to_f64s(&q),
+        &to_f64s(&k),
+        &to_f64s(&v),
+        tokens,
+        heads,
+        kv_heads,
+        dim,
+    );
+    let large = bad.is_finite();
+    let reads = match (which, large, bad.is_nan()) {
+        // A very large finite value may overflow where it is read, or not.
+        (_, true, _) => Reads::Anything,
+        // An `inf` key gives a score of +inf or -inf, and -inf is weight 0.
+        ("k", _, false) => Reads::SomeNonFinite,
+        _ => Reads::AllNonFinite,
+    };
+    check_contained(
+        &format!("attention {bad} in {which} of token {bad_token}"),
+        &host(&y),
+        &want,
+        heads * dim,
+        reads,
+        |row, col| {
+            let head = col / dim;
             match which {
-                // Query head 1, so only that head's last row is spoiled.
-                "q" => q[(last * heads + 1) * dim + 3] = bad,
-                // Key head 0 spoils the last row of the two heads reading it.
-                "k" => k[(last * kv_heads) * dim + 3] = bad,
-                // Value head 0, column 3: the last row of its two heads in
-                // that column. No earlier token reads it.
-                _ => v[(last * kv_heads) * dim + 3] = bad,
+                // Its own query row.
+                "q" => row == bad_token && head == 1,
+                // Every row from the bad token on that reads the key.
+                "k" => row >= bad_token && head < 2,
+                // Every row from the bad token on, in the one column.
+                _ => row >= bad_token && head < 2 && col % dim == 3,
             }
-            let y = grouped_causal_attention(
-                &dev(q.clone(), &[tokens, heads * dim]),
-                &dev(k.clone(), &[tokens, kv_heads * dim]),
-                &dev(v.clone(), &[tokens, kv_heads * dim]),
-                dim,
-            )
-            .expect("attention");
-            let want = reference::attention(
-                &to_f64s(&q),
-                &to_f64s(&k),
-                &to_f64s(&v),
-                tokens,
-                heads,
-                kv_heads,
-                dim,
-            );
-            check_contained(
-                &format!("attention {bad} in {which} of the last token"),
-                &host(&y),
-                &want,
-                heads * dim,
-                |row, col| {
-                    let head = col / dim;
-                    row == last
-                        && match which {
-                            "q" => head == 1,
-                            "k" => head < 2,
-                            _ => head < 2 && col % dim == 3,
-                        }
-                },
-            );
+        },
+    );
+}
+
+#[test]
+fn a_bad_value_in_attention_reaches_only_the_tokens_that_read_it() {
+    for bad_token in [3, 7] {
+        for which in ["q", "k", "v"] {
+            for bad in [f32::INFINITY, f32::NAN] {
+                check_bad_attention(which, bad_token, bad);
+            }
         }
     }
+}
+
+#[test]
+fn a_very_large_finite_value_in_attention_is_not_taken_for_a_bad_one() {
+    // 3e38 in the value of the last token: no earlier row may change.
+    check_bad_attention("v", 7, 3.0e38);
 }

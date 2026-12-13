@@ -93,25 +93,45 @@ pub fn max_abs_err(got: &[f64], want: &[f64]) -> f64 {
     worst(got.iter().zip(want).map(|(g, w)| (g - w).abs()))
 }
 
-/// The elements `got` may differ in when one input is `inf` or `NaN`: those
-/// for which `affected(row, col)` is true. Fails unless
-/// - every other element is within `1e-5 + 1e-5 * |want|` of the reference
-///   (a NaN there fails), and
-/// - some affected element is not finite, so the bad value was not hidden
-///   behind ordinary numbers.
+/// What must hold in the elements that read a bad input.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Reads {
+    /// Every one is non-finite. A kernel that marks only some of the rows
+    /// that read a bad value would hand the rest ordinary numbers computed
+    /// as if the value were 0.
+    AllNonFinite,
+    /// At least one is non-finite. For a bad key an `inf` can legitimately
+    /// give a row the weight 0 and leave it finite.
+    SomeNonFinite,
+    /// Nothing: a very large finite value may or may not overflow there.
+    Anything,
+}
+
+/// The elements `got` may differ in when one input is bad: those for which
+/// `affected(row, col)` is true. Fails unless every other element is within
+/// `1e-5 + 1e-5 * |want|` of the reference (a NaN there fails), and the
+/// affected ones satisfy `reads`.
 pub fn check_contained(
     label: &str,
     got: &[f32],
     want: &[f64],
     cols: usize,
+    reads: Reads,
     affected: impl Fn(usize, usize) -> bool,
 ) {
     assert_eq!(got.len(), want.len(), "{label}: length");
-    let mut some_bad = false;
+    let (mut count, mut bad) = (0, 0);
     for (i, (&g, &w)) in got.iter().zip(want).enumerate() {
         let (row, col) = (i / cols, i % cols);
         if affected(row, col) {
-            some_bad |= !g.is_finite();
+            count += 1;
+            bad += usize::from(!g.is_finite());
+            if reads == Reads::AllNonFinite {
+                assert!(
+                    !g.is_finite(),
+                    "{label}: [{row}][{col}] reads the bad input but is {g}"
+                );
+            }
             continue;
         }
         let ratio = (f64::from(g) - w).abs() / (1e-5 + 1e-5 * w.abs());
@@ -121,5 +141,8 @@ pub fn check_contained(
             "{label}: [{row}][{col}] is {g}, want {w}, but nothing there reads the bad input"
         );
     }
-    assert!(some_bad, "{label}: no affected element is non-finite");
+    assert!(count > 0, "{label}: the affected set is empty");
+    if reads == Reads::SomeNonFinite {
+        assert!(bad > 0, "{label}: no element that reads it is non-finite");
+    }
 }
