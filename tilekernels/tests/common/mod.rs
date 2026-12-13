@@ -92,3 +92,34 @@ pub fn max_abs_err(got: &[f64], want: &[f64]) -> f64 {
     assert_eq!(got.len(), want.len());
     worst(got.iter().zip(want).map(|(g, w)| (g - w).abs()))
 }
+
+/// The elements `got` may differ in when one input is `inf` or `NaN`: those
+/// for which `affected(row, col)` is true. Fails unless
+/// - every other element is within `1e-5 + 1e-5 * |want|` of the reference
+///   (a NaN there fails), and
+/// - some affected element is not finite, so the bad value was not hidden
+///   behind ordinary numbers.
+pub fn check_contained(
+    label: &str,
+    got: &[f32],
+    want: &[f64],
+    cols: usize,
+    affected: impl Fn(usize, usize) -> bool,
+) {
+    assert_eq!(got.len(), want.len(), "{label}: length");
+    let mut some_bad = false;
+    for (i, (&g, &w)) in got.iter().zip(want).enumerate() {
+        let (row, col) = (i / cols, i % cols);
+        if affected(row, col) {
+            some_bad |= !g.is_finite();
+            continue;
+        }
+        let ratio = (f64::from(g) - w).abs() / (1e-5 + 1e-5 * w.abs());
+        // `!(ratio <= 1.0)` is also true for a NaN.
+        assert!(
+            ratio <= 1.0,
+            "{label}: [{row}][{col}] is {g}, want {w}, but nothing there reads the bad input"
+        );
+    }
+    assert!(some_bad, "{label}: no affected element is non-finite");
+}

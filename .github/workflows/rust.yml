@@ -47,9 +47,11 @@ jobs:
       # Only the tests that need no GPU. The rest run in the gpu job.
       - name: Tests without a GPU
         run: |
-          cargo test -p tilekernels --test float_out
+          cargo test -p tilekernels --lib --test float_out
           cargo test -p weights --lib --test header
           cargo test -p arcmodel --lib
+          # The one tiermem unit test that opens a device runs in the gpu job.
+          cargo test -p tiermem --lib -- --skip load_refuses_a_partial_element_block
 
       - name: Install cargo-audit
         uses: taiki-e/install-action@v2

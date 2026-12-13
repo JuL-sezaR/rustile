@@ -22,7 +22,7 @@ Work on a new branch `arc-forward` from `main`.
 | 18 | Done: `take_blocks`, `rotate_pairs`, `grouped_causal_attention`, the YaRN tables and full attention. The causal mask is built in the kernel (a `[T, T]` host mask would leave padded columns unmasked), and sequences were capped at 512 tokens (now 64, see "Review"). Layers 3, 7 and 11 match the reference; every intermediate of layer 3 is within 2.0e-6 relative. |
 | 19 | Done: `causal_conv_silu`, `delta_decay`, `sigmoid`, `gated_delta` and linear attention. No separate probe: the first test of the real kernel was it, and `cutile` expressed everything (row loads, `mma` with a dimension of 1, the state carried through the token loop). The convolution shifts rows with `P @ x` rather than the gather view, so it adds no `unsafe`. All 12 mixer halves match the reference; every intermediate of layer 0 is within 4.7e-7 relative. |
 | 20 | Done: `embed`, `layer` and `trunk`, and the real-file checks below. |
-| 21 | Done: README, site copy (the detector reports the same 8 findings before and after; no browser here, so the page was not rendered) and a comment on issue #4. Waiting for review. |
+| 21 | Done: README, site copy (the detector reports the same 8 findings before and after; no browser here, so the page was not rendered) and a comment on issue #4. Reviewed and merged (PR #27, 2026-12-07); the follow-ups are at the end. |
 
 ## Rules (unchanged from the earlier rounds)
 
@@ -353,7 +353,62 @@ ones pass: no plan left behind, and 64 tokens whose first 23 rows match the
 reference (7.3e-7 relative).
 
 Longer sequences need kernels that work in blocks of a fixed size. That and
-the smaller findings are in a follow-up issue.
+the smaller findings are in a follow-up issue (#26).
+
+## Follow-ups (2026-12-13)
+
+Branch `arc-followups`, from `main` after PR #27. Items from issue #26 and one
+that was not in it.
+
+1. **`layer` and `mixer` refuse a sequence over 64 tokens before launching
+   anything.** Before, they made the weights resident and ran the norm and
+   projections first, and a kernel refused afterwards (`ModelError::Kernel`
+   instead of `ModelError::Input`). The check is now a function of the shape
+   (`check_hidden`), tested without a GPU. `mlp` still has no limit: it holds
+   no sequence in one tile.
+2. **`embed` and `trunk` return `ModelError::Missing` instead of panicking**
+   when the weights have no embedding table. `ArcWeights::embedding` is
+   unchanged. `trunk` now looks the table up before the final norm, so a set
+   with neither names the table.
+3. **A bad value stays where it belongs.** Three kernels combined rows with an
+   `mma` against a matrix of zeros, and `0 * inf` is NaN. Each test puts an
+   `inf` or a NaN in one input element of an 8-token sequence, requires every
+   element that does not read it to match the CPU reference, and requires that
+   some element that does is not finite.
+   - `causal_conv_silu`: an `inf` in the last token's input spoiled its channel
+     in every earlier row. Failed before, passes after.
+   - `gated_delta`: an `inf` in `q` of the last token spoiled that head in every
+     earlier row. Failed before (the case seen was `q`); passes after for `q`,
+     `k` and `v`.
+   - `grouped_causal_attention` (not in #26): an `inf` in `v` of the last token
+     spoiled that column in every earlier row of the heads reading it, because
+     a later token's weight is exactly 0. `q` and `k` were already contained.
+     Failed before for `v`, passes after.
+   Each test stops at its first failing case, so the red run showed only that
+   case; after the fix all cases pass, `inf` and NaN, in `q`, `k` and `v`.
+
+   How: `gated_delta` puts a token's output row into the tile with a `select`
+   on the row index. The convolution and attention take the product on the
+   input with its non-finite values set to 0, and take a second product on a
+   0/1 flag of where they were; a row that receives a flag is NaN. So **an
+   `inf` in the convolution input or in attention's `v` comes out as NaN, not
+   `inf`**. cutile 0.4 has no `f32::NAN` and no `f32::MAX` constant ("Constant
+   not supported"), so NaN is `inf - inf` and finiteness is `x - x == 0`.
+4. **CI runs the unit tests that need no GPU** of `tilekernels` and `tiermem`.
+   The one `tiermem` unit test that opens a device is skipped by name there and
+   still runs in the `gpu` job.
+
+Rerun on 2026-12-13, release build, RTX 5080 Laptop, WSL2, all nine real-file
+tests (`arcmodel --test trunk`, 52 s): they pass with the figures above
+unchanged. The worst layer is 1.3e-6 relative (layer 3), the chain from the
+ids 8.4e-7, and the first 23 rows of 64 tokens 7.3e-7. At 768 MiB the output is
+again bit for bit the roomy one: after the second request 66 evictions, all
+clean, 226 reloads, 1,717,979,264 bytes to the device, 0 to the host, peak
+resident 803,932,736. All `tilekernels` tests pass (debug build).
+
+Not done, and still open in #26: sequences over 64 tokens, and the two
+performance items (a bias-free linear entry, the rotary tables built once per
+pass), which wait for a timed trunk.
 
 ## Open questions
 

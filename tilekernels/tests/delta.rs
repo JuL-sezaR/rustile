@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{dev, from_f32s, host, rnd, to_f64s, worst};
+use common::{check_contained, dev, from_f32s, host, rnd, to_f64s, worst};
 use cutile::half::bf16;
 use cutile::prelude::*;
 use tilekernels::{KernelError, causal_conv_silu, delta_decay, gated_delta, reference, sigmoid};
@@ -142,4 +142,82 @@ fn wrong_arguments_are_reported_before_launching() {
         gated_delta(&x, &x, &x, &wrong, &wrong, 4),
         "3 gates for 2 heads",
     );
+}
+
+/// A value that must not spread: `inf` and `NaN`.
+const BAD: [f32; 2] = [f32::INFINITY, f32::NAN];
+
+#[test]
+fn a_bad_value_in_the_convolution_input_stays_in_its_channel_and_its_window() {
+    let (tokens, channels, width) = (8, 64, 4);
+    let ws: Vec<bf16> = from_f32s(&values(channels * width, 2, 1.0));
+    let w = dev(ws.clone(), &[channels, 1, width]);
+    // The last token, and token 2, whose window (tokens 2 to 5) ends well
+    // before the last two.
+    for (bad_token, window_end) in [(7, 7), (2, 5)] {
+        for bad in BAD {
+            let mut xs = values(tokens * channels, 1, 2.0);
+            xs[bad_token * channels + 5] = bad;
+            let y = causal_conv_silu(&dev(xs.clone(), &[tokens, channels]), &w).expect("conv");
+            let want =
+                reference::causal_conv_silu(&to_f64s(&xs), &to_f64s(&ws), tokens, channels, width);
+            check_contained(
+                &format!("conv {bad} in token {bad_token}"),
+                &host(&y),
+                &want,
+                channels,
+                |row, col| col == 5 && (bad_token..=window_end).contains(&row),
+            );
+        }
+    }
+}
+
+#[test]
+fn a_bad_value_in_the_last_token_of_the_delta_rule_stays_in_that_token() {
+    let (tokens, heads, dim) = (8, 2, 16);
+    let n = tokens * heads * dim;
+    let unit = |seed| -> Vec<f32> {
+        values(tokens * heads, seed, 0.5)
+            .into_iter()
+            .map(|v| v + 0.5)
+            .collect()
+    };
+    let (decay, beta) = (unit(4), unit(5));
+    let last = (tokens - 1) * heads * dim;
+    // Head 0 of the last token: a bad key or query spoils the whole head, a
+    // bad value only its own column.
+    for (which, whole_head) in [("q", true), ("k", true), ("v", false)] {
+        for bad in BAD {
+            let mut inputs = [values(n, 1, 1.0), values(n, 2, 1.0), values(n, 3, 1.0)];
+            let index = ["q", "k", "v"].iter().position(|&x| x == which).unwrap();
+            inputs[index][last + 3] = bad;
+            let tensor = |i: usize| dev(inputs[i].clone(), &[tokens, heads * dim]);
+            let y = gated_delta(
+                &tensor(0),
+                &tensor(1),
+                &tensor(2),
+                &dev(decay.clone(), &[tokens, heads]),
+                &dev(beta.clone(), &[tokens, heads]),
+                dim,
+            )
+            .expect("gated delta");
+            let want = reference::gated_delta(
+                &to_f64s(&inputs[0]),
+                &to_f64s(&inputs[1]),
+                &to_f64s(&inputs[2]),
+                &to_f64s(&decay),
+                &to_f64s(&beta),
+                tokens,
+                heads,
+                dim,
+            );
+            check_contained(
+                &format!("delta {bad} in {which} of the last token"),
+                &host(&y),
+                &want,
+                heads * dim,
+                |row, col| row == tokens - 1 && col < dim && (whole_head || col == 3),
+            );
+        }
+    }
 }

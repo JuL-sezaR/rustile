@@ -33,12 +33,12 @@ User-space tiering with a declared access order (Belady eviction) and a pool of 
 - Built on `cutile` 0.4 (pinned exactly in the workspace `Cargo.toml`), Rust edition 2024, an NVIDIA GPU and a CUDA toolkit that cutile 0.4 supports.
 - Measured on an RTX 5080 Laptop under WSL2. Run-to-run variance is about plus or minus 10 percent.
 - Install means cloning `github.com/JuL-sezaR/rustile`. The crate is not published to crates.io.
-- Workspace crates: `tiermem`, `tilekernels` (softmax, RMSNorm, embedding gather, linear), `vecadd`.
+- Workspace crates: `tiermem`, `tilekernels` (softmax, RMSNorm, embedding gather, linear, and the kernels of ARC's attention and gated delta rule), `weights` (safetensors files as managed tensors, ARC 1.0's three files), `arcmodel` (ARC's shared trunk), `vecadd`.
 
 ## Capabilities and Constraints
 
 - Done and measured (Milestone 1): lookahead eviction, clean host copies, pinned host pool with a limit, prefetch and asynchronous write-back on copy streams, soft-limit pressure callbacks with hysteresis, recoverable budget errors with a snapshot, Chrome-trace timeline, any element type under one budget.
-- On hold (Milestone 2): a real model through tiermem. The ARC 1.0 route is on hold (issue #4); the model is chosen after the basic tile kernels exist.
+- Under way (Milestone 2, issue #4): ARC 1.0 through tiermem. Done and checked: its weights as managed tensors (2026-12-03) and its shared trunk (embedding, 12 decoder layers, final norm) matching `transformers` layer by layer, with the same output under a 768 MiB budget (2026-12-07); one 23-token input, not timed. Not done: the signal heads (the activation between their two layers is not named in the release), the question head, sequences over 64 tokens, and the benchmark at full, half and quarter budgets.
 - Proposed, not built (Milestone 3): memory-aware model routing (NOVELTIES.md, issue #6).
 - Not started: cgroups, eBPF, HMM and multi-process enforcement.
 - Limits to state honestly: single GPU, single thread; the budget is the manager's own accounting; element type is checked at runtime (`WrongDType`); the benchmark GPU reports one async copy engine; `kernelbench` cases are not comparable to better than about 35 percent.

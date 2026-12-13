@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{dev, host, rnd, to_f64s, worst};
+use common::{check_contained, dev, host, rnd, to_f64s, worst};
 use cutile::prelude::*;
 use tilekernels::tiles::MAX_SEQUENCE;
 use tilekernels::{KernelError, grouped_causal_attention, reference, rotate_pairs, take_blocks};
@@ -159,4 +159,62 @@ fn wrong_arguments_are_reported_before_launching() {
         grouped_causal_attention(&long, &long, &long, 4),
         "sequence over the limit",
     );
+}
+
+#[test]
+fn a_bad_value_in_the_last_token_of_attention_stays_in_that_token() {
+    // 4 query heads over 2 key/value heads of 16, so heads 0 and 1 read key
+    // and value head 0.
+    let (tokens, heads, kv_heads, dim) = (8, 4, 2, 16);
+    let last = tokens - 1;
+    for bad in [f32::INFINITY, f32::NAN] {
+        for which in ["q", "k", "v"] {
+            let mut q: Vec<f32> = rnd(tokens * heads * dim, 1)
+                .into_iter()
+                .map(|v| v * 8.0)
+                .collect();
+            let mut k = rnd(tokens * kv_heads * dim, 2);
+            let mut v = rnd(tokens * kv_heads * dim, 3);
+            match which {
+                // Query head 1, so only that head's last row is spoiled.
+                "q" => q[(last * heads + 1) * dim + 3] = bad,
+                // Key head 0 spoils the last row of the two heads reading it.
+                "k" => k[(last * kv_heads) * dim + 3] = bad,
+                // Value head 0, column 3: the last row of its two heads in
+                // that column. No earlier token reads it.
+                _ => v[(last * kv_heads) * dim + 3] = bad,
+            }
+            let y = grouped_causal_attention(
+                &dev(q.clone(), &[tokens, heads * dim]),
+                &dev(k.clone(), &[tokens, kv_heads * dim]),
+                &dev(v.clone(), &[tokens, kv_heads * dim]),
+                dim,
+            )
+            .expect("attention");
+            let want = reference::attention(
+                &to_f64s(&q),
+                &to_f64s(&k),
+                &to_f64s(&v),
+                tokens,
+                heads,
+                kv_heads,
+                dim,
+            );
+            check_contained(
+                &format!("attention {bad} in {which} of the last token"),
+                &host(&y),
+                &want,
+                heads * dim,
+                |row, col| {
+                    let head = col / dim;
+                    row == last
+                        && match which {
+                            "q" => head == 1,
+                            "k" => head < 2,
+                            _ => head < 2 && col % dim == 3,
+                        }
+                },
+            );
+        }
+    }
 }

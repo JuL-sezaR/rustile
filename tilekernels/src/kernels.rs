@@ -354,8 +354,22 @@ pub(crate) mod entries {
         let den: Tile<f32, { [BT] }> = reduce_sum(num, 1i32);
         let den: Tile<f32, { [BT, BT] }> = den.reshape(shape![BT, 1]).broadcast(shape![BT, BT]);
         let weights: Tile<f32, { [BT, BT] }> = num / den;
-        let out: Tile<f32, { [BT, BD] }> = constant(0.0f32, shape![BT, BD]);
-        y.store(mma(weights, tv, out));
+        // A later token's weight is exactly 0, and `0 * inf` is NaN, so a bad
+        // value in `v` would reach every earlier row. The product is taken
+        // on `v` with the non-finite values set to 0, and a second one with
+        // the causal mask on a 0/1 flag of where they were says which rows
+        // read one: those are NaN. (An `inf` comes out as NaN.)
+        let zeros: Tile<f32, { [BT, BD] }> = constant(0.0f32, shape![BT, BD]);
+        let ones: Tile<f32, { [BT, BD] }> = constant(1.0f32, shape![BT, BD]);
+        let inf: Tile<f32, { [BT, BD] }> = constant(f32::INFINITY, shape![BT, BD]);
+        let finite: Tile<bool, { [BT, BD] }> = eq_tile(tv - tv, zeros);
+        let flag: Tile<f32, { [BT, BD] }> = select(finite, zeros, ones);
+        let tv: Tile<f32, { [BT, BD] }> = select(finite, tv, zeros);
+        let one: Tile<f32, { [BT, BT] }> = constant(1.0f32, shape![BT, BT]);
+        let visible: Tile<f32, { [BT, BT] }> = select(seen, one, zero);
+        let out: Tile<f32, { [BT, BD] }> = mma(weights, tv, zeros);
+        let spoiled: Tile<f32, { [BT, BD] }> = mma(visible, flag, zeros);
+        y.store(select(gt_tile(spoiled, zeros), inf - inf, out));
     }
 
     /// `1 / (1 + exp(-x))`, elementwise.
@@ -374,6 +388,12 @@ pub(crate) mod entries {
     /// holds the whole sequence. The rows `s` back are `P @ x`, where `P` is
     /// the identity moved `s` below the diagonal, so the rows before the
     /// first are zero. `w` is `[channels, 1, width]`.
+    ///
+    /// An `inf` or NaN in `x` must stay in its channel and its window, but
+    /// `0 * inf` is NaN, so the matrix product would carry it to every row.
+    /// The product is taken on `x` with the non-finite values set to 0, and
+    /// again on a 0/1 flag of where they were; a row that receives a flag is
+    /// NaN. An `inf` in the input therefore comes out as NaN, not `inf`.
     #[cutile::entry()]
     fn causal_conv_silu<E: ElementType, const BT: i32, const BC: i32>(
         y: &mut Tensor<f32, { [BT, BC] }>,
@@ -389,13 +409,24 @@ pub(crate) mod entries {
         let col: Tile<i32, { [BT, BT] }> = idx.reshape(shape![1, BT]).broadcast(shape![BT, BT]);
         let one: Tile<f32, { [BT, BT] }> = constant(1.0f32, shape![BT, BT]);
         let none: Tile<f32, { [BT, BT] }> = constant(0.0f32, shape![BT, BT]);
+        let zeros: Tile<f32, { [BT, BC] }> = constant(0.0f32, shape![BT, BC]);
+        let ones_c: Tile<f32, { [BT, BC] }> = constant(1.0f32, shape![BT, BC]);
+        // cutile 0.4 has no NaN constant ("Constant not supported").
+        let inf: Tile<f32, { [BT, BC] }> = constant(f32::INFINITY, shape![BT, BC]);
+        let nan: Tile<f32, { [BT, BC] }> = inf - inf;
+        // `x - x` is 0 for a finite x and NaN for `inf` and NaN, and a
+        // comparison with NaN is false. (cutile 0.4 has no `f32::MAX`.)
+        let finite: Tile<bool, { [BT, BC] }> = eq_tile(tx - tx, zeros);
+        let flag: Tile<f32, { [BT, BC] }> = select(finite, zeros, ones_c);
+        let tx: Tile<f32, { [BT, BC] }> = select(finite, tx, zeros);
         let mut acc: Tile<f32, { [BT, BC] }> = constant(0.0f32, shape![BT, BC]);
         for back in 0i32..width {
             let backs: Tile<i32, { [BT, BT] }> = back.broadcast(shape![BT, BT]);
             let at: Tile<bool, { [BT, BT] }> = eq_tile(col + backs, row);
             let shift: Tile<f32, { [BT, BT] }> = select(at, one, none);
-            let zero: Tile<f32, { [BT, BC] }> = constant(0.0f32, shape![BT, BC]);
-            let moved: Tile<f32, { [BT, BC] }> = mma(shift, tx, zero);
+            let moved: Tile<f32, { [BT, BC] }> = mma(shift, tx, zeros);
+            let spoiled: Tile<f32, { [BT, BC] }> = mma(shift, flag, zeros);
+            let moved: Tile<f32, { [BT, BC] }> = select(gt_tile(spoiled, zeros), nan, moved);
             let tw: Tile<E, { [BC, 1, 1] }> = part_w.load([pid.1, 0i32, width - 1 - back]);
             let tw: Tile<f32, { [BC, 1, 1] }> = convert_tile(tw);
             let tw: Tile<f32, { [1, BC] }> = tw.reshape(shape![1, BC]);
@@ -435,7 +466,9 @@ pub(crate) mod entries {
 
     /// The gated delta rule for head `p1`, one token after another, with the
     /// `[BD, BD]` state carried through the loop. Each token's output row is
-    /// added into the output tile through a one-hot column.
+    /// put into the output tile with a `select` on the row index, not an
+    /// `mma` with a one-hot column: `0 * inf` is NaN, so that would spread a
+    /// bad value in one token to every row of the head.
     #[cutile::entry()]
     fn gated_delta<const BT: i32, const BD: i32>(
         y: &mut Tensor<f32, { [BT, BD] }>,
@@ -456,8 +489,7 @@ pub(crate) mod entries {
         let part_decay = decay.partition(shape![1, 1]);
         let part_beta = beta.partition(shape![1, 1]);
         let idx: Tile<i32, { [BT] }> = iota(shape![BT]);
-        let hot: Tile<f32, { [BT] }> = constant(1.0f32, shape![BT]);
-        let cold: Tile<f32, { [BT] }> = constant(0.0f32, shape![BT]);
+        let rows: Tile<i32, { [BT, BD] }> = idx.reshape(shape![BT, 1]).broadcast(shape![BT, BD]);
         let eps_row: Tile<f32, { [1, BD] }> = eps.broadcast(shape![1, BD]);
         let scale_row: Tile<f32, { [1, BD] }> = q_scale.broadcast(shape![1, BD]);
         let mut state: Tile<f32, { [BD, BD] }> = constant(0.0f32, shape![BD, BD]);
@@ -487,11 +519,10 @@ pub(crate) mod entries {
 
             let none: Tile<f32, { [1, BD] }> = constant(0.0f32, shape![1, BD]);
             let row: Tile<f32, { [1, BD] }> = mma(query, state, none);
-            let now: Tile<i32, { [BT] }> = t.broadcast(shape![BT]);
-            let at: Tile<bool, { [BT] }> = eq_tile(idx, now);
-            let column: Tile<f32, { [BT] }> = select(at, hot, cold);
-            let column: Tile<f32, { [BT, 1] }> = column.reshape(shape![BT, 1]);
-            out = mma(column, row, out);
+            let now: Tile<i32, { [BT, BD] }> = t.broadcast(shape![BT, BD]);
+            let at: Tile<bool, { [BT, BD] }> = eq_tile(rows, now);
+            let row: Tile<f32, { [BT, BD] }> = row.broadcast(shape![BT, BD]);
+            out = select(at, row, out);
         }
         y.store(out);
     }
