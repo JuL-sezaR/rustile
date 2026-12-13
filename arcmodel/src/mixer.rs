@@ -7,7 +7,7 @@ use tiermem::Manager;
 use tilekernels::{add, rmsnorm_zero_centered};
 use weights::arc::ArcWeights;
 
-use crate::{EPS, ModelError, attention, check_layer_input, layer_weight, linear_attention};
+use crate::{EPS, ModelError, attention, check_mixer_input, layer_weight, linear_attention};
 
 /// Receives each intermediate of a forward pass by name, so a test can
 /// compare it with the reference's.
@@ -39,7 +39,7 @@ pub fn mixer_tapped(
     x: &Tensor<f32>,
     tap: Tap<'_>,
 ) -> Result<Tensor<f32>, ModelError> {
-    check_layer_input(layer, x)?;
+    check_mixer_input(layer, x)?;
     mgr.ensure_resident(&arc.layer(layer))?;
     resident(mgr, arc, layer, x, tap)
 }

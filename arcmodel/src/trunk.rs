@@ -10,7 +10,7 @@ use tilekernels::tiles::MAX_SEQUENCE;
 use tilekernels::{gather, rmsnorm_zero_centered};
 use weights::arc::ArcWeights;
 
-use crate::{EPS, HIDDEN, LAYERS, ModelError, check_layer_input, mixer, mlp, weight};
+use crate::{EPS, HIDDEN, LAYERS, ModelError, check_mixer_input, mixer, mlp, weight};
 
 /// Rows of the embedding table.
 pub const VOCABULARY: usize = 248_320;
@@ -43,7 +43,7 @@ pub fn layer(
     i: usize,
     x: &Tensor<f32>,
 ) -> Result<Tensor<f32>, ModelError> {
-    check_layer_input(i, x)?;
+    check_mixer_input(i, x)?;
     mgr.ensure_resident(&arc.layer(i))?;
     let mid = mixer::resident(mgr, arc, i, x, &mut |_, _| {})?;
     mlp::resident(mgr, arc, i, &mid)

@@ -22,6 +22,7 @@ use std::fmt;
 use cutile::prelude::Tensor;
 use tiermem::{TensorId, TierError};
 use tilekernels::KernelError;
+use tilekernels::tiles::MAX_SEQUENCE;
 use weights::arc::{ArcWeights, MODEL};
 
 /// Decoder layers in the trunk.
@@ -101,18 +102,93 @@ pub(crate) fn layer_weight(
     weight(arc, &format!("layers.{layer}.{name}"))
 }
 
-/// Checks that `layer` is one of the trunk's and `x` is `[tokens, HIDDEN]`.
-pub(crate) fn check_layer_input(layer: usize, x: &Tensor<f32>) -> Result<(), ModelError> {
+/// Checks that `layer` is one of the trunk's and `shape` is
+/// `[tokens, HIDDEN]` with at most `max_tokens` tokens.
+pub(crate) fn check_hidden(
+    layer: usize,
+    shape: &[i32],
+    max_tokens: usize,
+) -> Result<(), ModelError> {
     if layer >= LAYERS {
         return Err(ModelError::Input(format!(
             "the trunk has layers 0 to {}, not {layer}",
             LAYERS - 1
         )));
     }
-    match x.shape() {
-        [tokens, width] if *tokens > 0 && *width as usize == HIDDEN => Ok(()),
+    match shape {
+        [tokens, width] if *tokens > 0 && *width as usize == HIDDEN => {
+            if *tokens as usize > max_tokens {
+                return Err(ModelError::Input(format!(
+                    "a sequence has 1 to {max_tokens} tokens, not {tokens}"
+                )));
+            }
+            Ok(())
+        }
         other => Err(ModelError::Input(format!(
             "a hidden state is [tokens, {HIDDEN}], not {other:?}"
         ))),
+    }
+}
+
+/// [`check_hidden`] for a layer's MLP half, which holds no sequence in one
+/// tile and has no limit on the tokens.
+pub(crate) fn check_layer_input(layer: usize, x: &Tensor<f32>) -> Result<(), ModelError> {
+    check_hidden(layer, x.shape(), usize::MAX)
+}
+
+/// [`check_hidden`] for a layer's mixer half, whose kernels hold the whole
+/// sequence in one tile: at most [`MAX_SEQUENCE`] tokens.
+pub(crate) fn check_mixer_input(layer: usize, x: &Tensor<f32>) -> Result<(), ModelError> {
+    check_hidden(layer, x.shape(), MAX_SEQUENCE)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const H: i32 = HIDDEN as i32;
+
+    fn refused(layer: usize, shape: &[i32], max_tokens: usize) -> Option<String> {
+        match check_hidden(layer, shape, max_tokens) {
+            Err(ModelError::Input(why)) => Some(why),
+            Ok(()) => None,
+            Err(other) => panic!("not an input error: {other}"),
+        }
+    }
+
+    #[test]
+    fn a_hidden_state_of_the_right_shape_is_accepted() {
+        for tokens in [1, 23, 64] {
+            assert_eq!(refused(0, &[tokens, H], MAX_SEQUENCE), None, "{tokens}");
+        }
+        assert_eq!(refused(LAYERS - 1, &[1, H], MAX_SEQUENCE), None);
+    }
+
+    #[test]
+    fn a_layer_past_the_trunk_is_refused() {
+        let why = refused(LAYERS, &[1, H], MAX_SEQUENCE).expect("layer 12");
+        assert!(why.contains("layers 0 to 11"), "{why}");
+    }
+
+    #[test]
+    fn no_tokens_the_wrong_width_and_the_wrong_rank_are_refused() {
+        assert!(refused(0, &[0, H], MAX_SEQUENCE).is_some());
+        assert!(refused(0, &[1, H - 1], MAX_SEQUENCE).is_some());
+        assert!(refused(0, &[H], MAX_SEQUENCE).is_some());
+        assert!(refused(0, &[1, 1, H], MAX_SEQUENCE).is_some());
+    }
+
+    #[test]
+    fn a_sequence_over_the_limit_is_refused_and_the_message_names_it() {
+        let over = MAX_SEQUENCE as i32 + 1;
+        let why = refused(0, &[over, H], MAX_SEQUENCE).expect("65 tokens");
+        assert!(why.contains(&MAX_SEQUENCE.to_string()), "{why}");
+    }
+
+    #[test]
+    fn without_a_limit_the_same_sequence_is_accepted() {
+        // The MLP half has no limit of its own.
+        let over = MAX_SEQUENCE as i32 + 1;
+        assert_eq!(refused(0, &[over, H], usize::MAX), None);
     }
 }
