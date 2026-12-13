@@ -995,12 +995,15 @@ What this shows:
   across blocks. The first call's compile time grows with the row width
   (0.20 s for a 4096-element tile, 0.80 s for 32,768).
 - The kernels write F32 for BF16 input; there is no BF16 output.
-- An `inf` or NaN in one token stays in that token, but `causal_conv_silu`
-  and the `v` input of `grouped_causal_attention` turn an `inf` into NaN, not
-  `inf`: they take a second matrix product on a flag of where the bad values
-  are, because `0 * inf` is NaN. Checked with one bad element in 8 tokens
-  (`tilekernels/tests/delta.rs` and `attention.rs`); not checked at other
-  lengths.
+- An `inf` or NaN in one token does not reach earlier tokens, or elements
+  that do not read it, but it does reach later ones that read it (a bad key or
+  value in attention and in the delta rule, the next three rows of the
+  convolution). `causal_conv_silu` and the `v` input of
+  `grouped_causal_attention` turn an `inf` into NaN, not `inf`: they take a
+  second matrix product on a flag of where the bad values are, because
+  `0 * inf` is NaN. Checked with one bad element, `inf` or NaN, in token 3 and
+  in the last of 8 tokens (`tilekernels/tests/delta.rs` and `attention.rs`),
+  and a finite 3e38 in the last token; not checked at other lengths.
 - The F32 linear layer reaches 1.8 TFLOP/s against about 26 for BF16 input
   on the same shape.
 - The linear layer pads a short input to a 16-row tile, so `m = 1` uses a
