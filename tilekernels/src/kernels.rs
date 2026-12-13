@@ -433,9 +433,7 @@ pub(crate) mod entries {
             let tw: Tile<f32, { [BT, BC] }> = tw.broadcast(shape![BT, BC]);
             acc = acc + moved * tw;
         }
-        let zero: Tile<f32, { [BT, BC] }> = constant(0.0f32, shape![BT, BC]);
-        let ones: Tile<f32, { [BT, BC] }> = constant(1.0f32, shape![BT, BC]);
-        y.store(acc / (ones + exp(zero - acc)));
+        y.store(acc / (ones_c + exp(zeros - acc)));
     }
 
     /// `exp(-exp(a_log) * softplus(a + dt))` per token and head, with
