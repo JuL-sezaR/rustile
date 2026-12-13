@@ -354,8 +354,22 @@ pub(crate) mod entries {
         let den: Tile<f32, { [BT] }> = reduce_sum(num, 1i32);
         let den: Tile<f32, { [BT, BT] }> = den.reshape(shape![BT, 1]).broadcast(shape![BT, BT]);
         let weights: Tile<f32, { [BT, BT] }> = num / den;
-        let out: Tile<f32, { [BT, BD] }> = constant(0.0f32, shape![BT, BD]);
-        y.store(mma(weights, tv, out));
+        // A later token's weight is exactly 0, and `0 * inf` is NaN, so a bad
+        // value in `v` would reach every earlier row. The product is taken
+        // on `v` with the non-finite values set to 0, and a second one with
+        // the causal mask on a 0/1 flag of where they were says which rows
+        // read one: those are NaN. (An `inf` comes out as NaN.)
+        let zeros: Tile<f32, { [BT, BD] }> = constant(0.0f32, shape![BT, BD]);
+        let ones: Tile<f32, { [BT, BD] }> = constant(1.0f32, shape![BT, BD]);
+        let inf: Tile<f32, { [BT, BD] }> = constant(f32::INFINITY, shape![BT, BD]);
+        let finite: Tile<bool, { [BT, BD] }> = eq_tile(tv - tv, zeros);
+        let flag: Tile<f32, { [BT, BD] }> = select(finite, zeros, ones);
+        let tv: Tile<f32, { [BT, BD] }> = select(finite, tv, zeros);
+        let one: Tile<f32, { [BT, BT] }> = constant(1.0f32, shape![BT, BT]);
+        let visible: Tile<f32, { [BT, BT] }> = select(seen, one, zero);
+        let out: Tile<f32, { [BT, BD] }> = mma(weights, tv, zeros);
+        let spoiled: Tile<f32, { [BT, BD] }> = mma(visible, flag, zeros);
+        y.store(select(gt_tile(spoiled, zeros), inf - inf, out));
     }
 
     /// `1 / (1 + exp(-x))`, elementwise.
