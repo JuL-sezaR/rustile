@@ -23,7 +23,17 @@ ARC_DIR holds config.json and model.safetensors of release 20261111 (see
 docs/design/arc-weights.md, "Download"). Nothing here is a benchmark.
 
 Every saved tensor is captured from the reference's own modules and
-functions; nothing is recomputed here.
+functions; nothing is recomputed here, with one exception: the rotary
+frequencies. `transformers` computes YaRN's correction range from 262144
+positions, which gives pairs 14 to 22. ARC was trained and served with a
+positions factor of 4, which gives pairs 16 to 24 (rayline-ai/vllm-arc a7128a1,
+docs/vllm-internals.md section 1). So the module's `inv_freq` is replaced by
+Rayline's own table, `FORK_YARN_INV_FREQ` in vllm_arc/engine/startup.py,
+copied below as F32 bits. It is copied, not recomputed, so that this script and
+arcmodel/src/rope.rs (which has a formula and the same table in a test) stay
+independent of each other. Before the replacement the built-in frequencies are
+checked to be the 14-to-22 ones: a `transformers` release that changes them is
+noticed instead of silently overwritten.
 """
 
 import json
@@ -32,6 +42,7 @@ import sys
 
 os.environ["HF_HUB_OFFLINE"] = "1"
 
+import numpy as np  # noqa: E402
 import torch  # noqa: E402
 import transformers  # noqa: E402
 from safetensors import safe_open  # noqa: E402
@@ -47,6 +58,21 @@ IDS = [
     760, 6511, 314, 9338, 369, 11, 248044, 1024, 77, 130000, 42, 9,
     200001, 5, 3333, 18, 99999, 2, 248319, 0, 4096, 65535, 12345,
 ]  # fmt: skip
+
+# Rayline's inverse frequencies for ARC's rotary table (rayline-ai/vllm-arc
+# a7128a1, vllm_arc/engine/startup.py, FORK_YARN_INV_FREQ), as F32 bits. The
+# same 32 values are in arcmodel/src/rope.rs, in its unit tests.
+PUBLISHED_INV_FREQ_BITS = [
+    0x3F800000, 0x3F1AB32B, 0x3EBAF81B, 0x3E61F835, 0x3E088D77, 0x3DA50956,
+    0x3D47763F, 0x3CF11177, 0x3C91AD39, 0x3C301052, 0x3BD4CA15, 0x3B80967D,
+    0x3B1B690D, 0x3ABBD3ED, 0x3A6301E2, 0x3A092E02, 0x39A5CB60, 0x393597AF,
+    0x38C4C478, 0x38525F36, 0x37DD1726, 0x37632086, 0x36E20FEB, 0x3656ABAE,
+    0x35BCB0C1, 0x35640CC6, 0x3509CF4A, 0x34A68E4C, 0x34494C57, 0x33F3499D,
+    0x3393048E, 0x3331AF44,
+]  # fmt: skip
+# `transformers` (14 to 22) and Rayline (16 to 24) agree on every pair but
+# these: 15 to 23.
+PAIRS_THAT_DIFFER = set(range(15, 24))
 
 PREFIX = "model.language_model."
 # The first layer of each kind: their insides are saved too.
@@ -95,6 +121,35 @@ def load_model(arc_dir):
     # strict: every weight of the model comes from the file, none is left random.
     model.load_state_dict(state, strict=True, assign=True)
     return model
+
+
+def use_arcs_rotary_frequencies(model):
+    """Replaces `transformers`' YaRN frequencies by Rayline's table."""
+    published = torch.from_numpy(
+        np.array(PUBLISHED_INV_FREQ_BITS, dtype=np.uint32).view(np.float32)
+    )
+    rotary = model.rotary_emb
+    if rotary.inv_freq.shape != published.shape:
+        raise RuntimeError(
+            f"the rotary table has {tuple(rotary.inv_freq.shape)} frequencies, "
+            f"Rayline's has {tuple(published.shape)}"
+        )
+    # The built-in ones must be the 14-to-22 version: they differ from the
+    # published table in pairs 15 to 23 and nowhere else (one F32 step is
+    # 1.2e-7 relative; the range changes the pairs by up to 43%).
+    relative = ((rotary.inv_freq - published).abs() / published).tolist()
+    differ = {j for j, r in enumerate(relative) if r > 1e-5}
+    if differ != PAIRS_THAT_DIFFER:
+        raise RuntimeError(
+            "transformers' own YaRN frequencies are no longer the 14-to-22 ones "
+            f"(they differ from Rayline's in pairs {sorted(differ)}, expected "
+            f"{sorted(PAIRS_THAT_DIFFER)}); look at this before going on"
+        )
+    # Both buffers: `inv_freq` is what `forward` reads, `original_inv_freq` is
+    # what a dynamic rope would restore. `attention_scaling` (1.1386) is kept:
+    # the goldens support it.
+    rotary.inv_freq.copy_(published)
+    rotary.original_inv_freq.copy_(published)
 
 
 def hook_layers(model, kept):
@@ -171,6 +226,7 @@ def hook_full_insides(model, kept):
 
 def main(arc_dir, out_path):
     model = load_model(arc_dir)
+    use_arcs_rotary_frequencies(model)
     kept = Kept()
     hook_layers(model, kept)
     hook_linear_insides(model, kept)
@@ -187,7 +243,11 @@ def main(arc_dir, out_path):
     tensors = dict(kept.tensors)
     tensors["ids"] = torch.tensor(IDS, dtype=torch.int64)
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
-    versions = {"torch": torch.__version__, "transformers": transformers.__version__}
+    versions = {
+        "torch": torch.__version__,
+        "transformers": transformers.__version__,
+        "rotary": "rayline-ai/vllm-arc a7128a1 FORK_YARN_INV_FREQ (pairs 16 to 24)",
+    }
     save_file(tensors, out_path, metadata=versions)
     print(f"{len(tensors)} tensors to {out_path} ({versions})")
     print(f"final norm: max |x| {kept.tensors['norm'].abs().max().item():.4f}")
