@@ -511,6 +511,98 @@ tests see the range, and only because the reference now has ARC's. A check at
 a few hundred tokens would see it in the chain too (4.6e-4 at 321 tokens);
 that needs sequences over 64 tokens.
 
+## The signal heads' activation (inferred, 2026-12-15)
+
+Each head is a standardization, two linear layers and a Platt map, read from
+`norm(h_12)` at the last token of the request (the last readout offset in
+Rayline's fixture is the last token in all 26 rows):
+
+```text
+x = (h - mean) / scale
+z = net.2.weight @ act(net.0.weight @ x + net.0.bias) + net.2.bias
+p = sigmoid(platt[:, 0] * z + platt[:, 1])        # platt is F64
+```
+
+The tensors are `signals.<head>.{mean, scale, net.0.weight, net.0.bias,
+net.2.weight, net.2.bias, platt}`. **Nothing in the release, in `vllm-arc` or
+in `rayline-cli`, and nothing in the technical report, names `act`.** It is
+*inferred* here from results, not published.
+
+**Method.** `tools/signal_activation.py` puts each of 11 candidates in place of
+`act`, runs the F32 reference trunk (ARC's rotary table) on the token ids of
+the 26 golden requests that carry probabilities (28 of the 54 rows have empty
+`scopes`), 30 probabilities each, 780 in all, and takes the absolute
+difference from the published probabilities. Same setup for every candidate.
+The output is in
+[benchmarks/reference/2026-12-15-signal-activation.txt](../benchmarks/reference/2026-12-15-signal-activation.txt)
+(commit `ea858bb`, 25 s on the CPU).
+
+| Candidate | Largest error | Mean error |
+|---|---|---|
+| **ReLU** | **0.0254** | **0.0012** |
+| Leaky ReLU (0.01) | 0.0319 | 0.0015 |
+| GELU (exact) | 0.0909 | 0.0060 |
+| GELU (tanh) | 0.0910 | 0.0060 |
+| Mish | 0.1304 | 0.0110 |
+| SiLU | 0.1577 | 0.0148 |
+| Softplus | 0.2460 | 0.0180 |
+| ELU | 0.4108 | 0.0351 |
+| Sigmoid | 0.6320 | 0.1245 |
+| Tanh | 0.9453 | 0.2380 |
+| None (identity) | 0.9929 | 0.1987 |
+
+On the 20 rows of at most 64 tokens (the ones `arcmodel` can run today): ReLU
+0.0254 and 0.0012, GELU 0.0909 and 0.0064, SiLU 0.1577 and 0.0154.
+
+**What this supports.** Of 11 candidates, ReLU is closest by a wide margin
+(3.6 times lower largest error than GELU, and its mean error is 5 times
+lower). A leaky ReLU with a slope between -0.02 and 0.02 is no better: the
+mean error is smallest at slope 0 (0.00120, against 0.00122 at +0.002 and
+0.00121 at -0.002), and rises on both sides.
+
+**What it does not support.**
+
+- It is not an exact match. The remaining error, 0.0254 at most and 0.0012 on
+  average, is of the size that two precisions give by themselves: our own F32
+  and BF16 runs of the same trunk differ by 0.0256 at most and 0.0012 on
+  average. That is consistent with the goldens coming from a BF16 engine; it
+  does not prove it. Our BF16 run is no closer to the goldens than the F32 one
+  (0.0419 and 0.0017), which fits: two BF16 implementations do not agree with
+  each other either.
+- The slope is not pinned to exactly 0. The mean error is flat within ±0.002
+  of it, and the *largest* error is slightly lower at +0.002 (0.0247). The
+  data say "ReLU, or a leaky one with a very small slope".
+- An activation outside the 11 that behaves almost like ReLU cannot be ruled
+  out.
+
+`vllm-arc`'s `stage_one` head also uses ReLU, which is a hint and not evidence
+for these heads.
+
+### Golden files
+
+`~/models/arc-goldens` holds what `tools/arc_goldens.py` reads (about 450 KB):
+
+```sh
+mkdir -p ~/models/arc-goldens && cd ~/models/arc-goldens
+HF=https://huggingface.co/rayline-ai/ARC-1.0/resolve/3b581eac6613d0bc680d28059bd643dbbd3d8304
+curl -fsSL -o goldens.signals.jsonl $HF/goldens.signals.jsonl
+curl -fsSL -o provenance.json $HF/provenance.json
+curl -fsSL -o manifest.json $HF/question_head/qh4in-full-e3/manifest.json
+curl -fsSL -o tokens.jsonl https://raw.githubusercontent.com/rayline-ai/rayline-cli/7096ee7537069b784411550864af9f705452343f/crates/rayline-arc-input/tests/fixtures/arc-1.0-20261111-goldens.jsonl
+sha256sum -c <<'EOF'
+881858c6cef513b1b39d3adba5708175abbff63d3387abc2a46f57d948c0e462  goldens.signals.jsonl
+a60e609f3d420e9ec8166a8fe5b3a8c79adaf8b1a1bbb01a405af01158c3530b  provenance.json
+8cce3fd341f2ff591d48cadd699385a8f37ad3c464a467167587d6648091dd0a  manifest.json
+e2d2368e6a23e7eaed0d28af4d04fd63b13296d19cdd346351a42ac40b458307  tokens.jsonl
+EOF
+```
+
+`manifest.json` is the question head's, not used yet. The goldens and the token
+fixture name a request differently (`...@4a773c` suffix, and 3 of the
+fixture's 54 rows repeat another's request), so rows are matched by request
+body; `python3 -I tools/arc_goldens.py ~/models/arc-goldens` prints what it
+finds (26 rows, 780 probabilities, 23 to 274 tokens, 20 rows at most 64).
+
 ## Reference files
 
 Kept in `~/models/arc-ref/`, not in the repository. A reference is never
