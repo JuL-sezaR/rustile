@@ -884,7 +884,9 @@ reaches it, and the order is given to the manager with `expect_accesses`.
 The reference is the same model in `transformers` 5.26.0 with `torch` 2.15.0,
 in F32 on the CPU, run on 23 fixed token ids by
 [`tools/arc_reference.py`](tools/arc_reference.py), which saves every layer's
-input, intermediates and output:
+input, intermediates and output. It differs from stock `transformers` in one
+thing: the rotary frequencies are Rayline's published table for ARC (YaRN over
+pairs 16 to 24), not the 14 to 22 that `transformers` computes (see below).
 
 ```sh
 uv run tools/arc_reference.py ~/models/arc-1.0-20261111 ~/models/arc-ref/trunk.safetensors
@@ -892,37 +894,59 @@ ARC_DIR=$HOME/models/arc-1.0-20261111 ARC_REF=$HOME/models/arc-ref/trunk.safeten
   cargo test --release -p arcmodel --test trunk -- --ignored --nocapture --test-threads=1
 ```
 
-RTX 5080 Laptop, WSL2, 2026-12-07, commit `420be6c`. Each error is the
-largest absolute difference over the largest magnitude in the reference
-tensor; each half and layer runs on the reference's own input. The table
-gives the worst layer of each kind, and
+RTX 5080 Laptop, WSL2, 2026-12-15, commit `835fd6f` (the raw output is in
+[docs/benchmarks/reference/2026-12-15-trunk-tests-rotary-16-24.txt](docs/benchmarks/reference/2026-12-15-trunk-tests-rotary-16-24.txt)).
+Each error is the largest absolute difference over the largest magnitude in
+the reference tensor; each half and layer runs on the reference's own input.
+The table gives the worst layer of each kind, and
 [docs/design/arc-forward.md](docs/design/arc-forward.md) all twelve.
 
 | Layers | Mixer half | MLP half | Whole layer |
 |---|---|---|---|
-| Linear attention (0–2, 4–6, 8–10) | 4.6e-7 | 4.3e-7 | 6.6e-7 |
+| Linear attention (0–2, 4–6, 8–10) | 3.2e-7 | 4.3e-7 | 6.6e-7 |
 | Full attention (3, 7, 11) | 5.9e-7 | 1.2e-6 | 1.3e-6 |
 
 | Check | Result |
 |---|---|
 | Intermediates inside layers 0 and 3 | within 2.0e-6 |
 | Embedding rows | bit for bit |
-| 64 tokens (the 23, then repeats of them), first 23 rows | 7.3e-7 |
-| Token ids through the final norm, chained | 8.4e-7 (3.5e-5 absolute) |
+| 64 tokens (the 23, then repeats of them), first 23 rows | 6.6e-7 |
+| Token ids through the final norm, chained | 7.0e-7 (2.9e-5 absolute) |
 | 768 MiB budget against room for everything | bit for bit, on two requests in a row |
 | At 768 MiB, after both requests | 66 evictions (66 clean), 226 reloads, 1,717,979,264 bytes to the device, 0 to the host, peak resident 803,932,736 bytes |
 
 What this shows:
 
-- **The trunk computes what `transformers` computes**, for this input, to
-  within F32 rounding. The limit set before the run was 1e-4; the worst
-  layer is more than 70 times under it.
+- **The trunk computes what `transformers` computes with ARC's rotary
+  frequencies**, for this input, to within F32 rounding. The limit set before
+  the run was 1e-4; the worst layer is more than 70 times under it.
 - **Evicting does not change the answer.** At 768 MiB the embedding table
   and the lower layers do not fit together, so tensors are dropped and copied
   in again between and during requests, and the output has the same bits.
 - **Nothing is copied back to the host**: the pass writes no weight, so every
   eviction reuses the copy made at registration.
 - **It does not show speed.** Nothing here is timed.
+
+**The rotary range was wrong until 2026-12-15 (issue #30).** Until commit
+`fd0814b` the trunk and its reference both computed YaRN's correction range as
+`transformers` does, from 262144 positions: pairs 14 to 22. ARC was trained and
+served with a positions factor of 4, which gives pairs 16 to 24
+(`rayline-ai/vllm-arc` at `a7128a1`, `docs/vllm-internals.md` section 1, and its
+table of the 32 inverse frequencies, which the formula now matches to within
+one F32 step; a unit test holds it to 1.2e-7 relative). So until then the
+trunk matched `transformers`, not ARC. Inverse frequencies 15 to 23 were off by
+up to 43%. On the golden requests the trunk's output moved by 2.3e-5 of its
+largest value at 23 tokens, 5.7e-5 at 61 and 4.6e-4 at 321 (a throwaway probe;
+not in the repository).
+
+What this does not show: that the new range is right. The public signal
+goldens come from a BF16 engine and cannot tell the two ranges apart; the
+evidence is Rayline's written statement and their table. What the tests do
+show is that they notice the range: against the old 14-to-22 reference the new
+code fails the rotary-table test (1.3e-5 against a limit of 2e-6) and the
+full-attention step test (`q_rope`, 5.2e-4 against 1e-4), but not the chained
+check, which moves by 1.8e-5 and stays under its limit. At 23 tokens only
+those two tests see it.
 
 ## Limitations
 
@@ -949,6 +973,11 @@ What this shows:
   and lists tensors with no elements without managing them.
 - ARC's embedding table (485 MiB) moves as a whole, although a request reads
   a few of its rows.
+- Where the trunk departs from what Rayline publishes (F32 activations, token
+  ids instead of requests, the 64-token limit, and the rotary range until
+  2026-12-15) is listed in
+  [docs/design/arc-forward.md](docs/design/arc-forward.md), "Deviations from
+  the published reference behavior".
 - Under a host limit, `register_host` can succeed and leave tensors that
   cannot be loaded. It takes the clean copies of resident tensors to make
   room, so evicting one of those needs a new copy. If the limit is then full,
