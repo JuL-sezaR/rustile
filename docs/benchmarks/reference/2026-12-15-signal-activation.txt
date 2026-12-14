@@ -1,0 +1,69 @@
+SCOPE: signal heads' activation, inferred from the goldens (correctness, not timed)
+What:   output of tools/signal_activation.py: 11 candidate activations against the
+        26 published golden results that carry probabilities (780 numbers).
+Date:   2026-12-15
+Commit: ea858bb (tools/signal_activation.py, tools/arc_goldens.py 95f5197, tools/arc_reference.py 835fd6f)
+Command:
+        uv run tools/signal_activation.py ~/models/arc-1.0-20261111     (25 s, CPU)
+        torch 2.15.0+cpu, transformers 5.26.0, rotary table: rayline-ai/vllm-arc a7128a1
+Inputs (sha256):
+        model.safetensors  87938497338ec46f0d8ff68b8d3203d4d3846fd0bd4b4037bfce020a737d7bda
+        goldens.signals.jsonl 881858c6cef513b1b39d3adba5708175abbff63d3387abc2a46f57d948c0e462
+        tokens.jsonl       e2d2368e6a23e7eaed0d28af4d04fd63b13296d19cdd346351a42ac40b458307
+        provenance.json    a60e609f3d420e9ec8166a8fe5b3a8c79adaf8b1a1bbb01a405af01158c3530b
+Below: the output as printed (the "falling back to its reference PyTorch
+implementation" warnings of transformers are dropped).
+------------------------------------------------------------------------
+SCOPE: which activation sits between the signal heads' two linear layers (inferred, not published)
+rows: 26 with probabilities, 780 probabilities; 20 rows have at most 64 tokens
+tokens: 23 to 274
+reference trunk: transformers 5.26.0 torch 2.15.0+cpu F32, ARC's rotary table (pairs 16 to 24)
+
+All 26 rows, F32 trunk:
+| Candidate | Largest error | Mean error |
+|---|---|---|
+| ReLU | 0.0254 | 0.0012 |
+| Leaky ReLU (0.01) | 0.0319 | 0.0015 |
+| GELU (exact) | 0.0909 | 0.0060 |
+| GELU (tanh) | 0.0910 | 0.0060 |
+| Mish | 0.1304 | 0.0110 |
+| SiLU | 0.1577 | 0.0148 |
+| Softplus | 0.2460 | 0.0180 |
+| ELU | 0.4108 | 0.0351 |
+| Sigmoid | 0.6320 | 0.1245 |
+| Tanh | 0.9453 | 0.2380 |
+| None (identity) | 0.9929 | 0.1987 |
+
+Leaky slope scan, F32 trunk (mean error over all rows):
+| Slope | Largest error | Mean error |
+|---|---|---|
+| -0.020 | 0.0358 | 0.00210 |
+| -0.010 | 0.0301 | 0.00148 |
+| -0.005 | 0.0277 | 0.00127 |
+| -0.002 | 0.0263 | 0.00121 |
+| +0.000 | 0.0254 | 0.00120 |
+| +0.002 | 0.0247 | 0.00122 |
+| +0.005 | 0.0274 | 0.00127 |
+| +0.010 | 0.0319 | 0.00146 |
+| +0.020 | 0.0411 | 0.00214 |
+best slope: +0.000
+
+The 20 rows of at most 64 tokens, F32 trunk:
+| Candidate | Largest error | Mean error |
+|---|---|---|
+| ReLU | 0.0254 | 0.0012 |
+| GELU (exact) | 0.0909 | 0.0064 |
+| SiLU | 0.1577 | 0.0154 |
+
+Our own BF16 run (parameters and activations in BF16, CPU, torch's kernels; not Rayline's engine):
+
+Against the goldens:
+| Candidate | Largest error | Mean error |
+|---|---|---|
+| ReLU | 0.0419 | 0.0017 |
+| Leaky ReLU (0.01) | 0.0463 | 0.0019 |
+| GELU (exact) | 0.0888 | 0.0062 |
+| SiLU | 0.1557 | 0.0149 |
+
+ReLU, our F32 run against our BF16 run: largest 0.0256, mean 0.0012
+(the size of the difference two precisions make by themselves)
