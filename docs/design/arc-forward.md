@@ -645,7 +645,9 @@ and each part's report repeats the new ones. State as of 2026-12-15.
 | Input | a request, rendered and tokenized | token ids; no rendering, no tokenizer | Intended |
 | Length | `decisions_context_tokens` 32,768 (question head manifest) | 64 tokens | Open, issue #26 |
 | Images | supported (vision tower) | not supported | Out of scope |
-| Heads, upper layers, routing | in the release | not run yet | Milestone 2, in progress |
+| Signal activation | not stated (the release has the heads' tensors, not the function between their layers) | ReLU, **inferred** from the closest of 11 candidates to the 26 published results (`tools/signal_activation.py`) | Open: not confirmed by Rayline; the fit to the goldens is not independent of the choice |
+| Signal output | probabilities, thresholds, `present`, `unknown` | probabilities only (`arcmodel::signals`) | Intended for now |
+| Upper layers, routing | in the release | not run yet | Milestone 2, in progress |
 
 ## Open questions
 
