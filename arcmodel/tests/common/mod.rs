@@ -48,24 +48,53 @@ pub struct Reference {
 impl Reference {
     /// Opens `$ARC_REF` and checks that it was made from [`IDS`].
     pub fn open() -> Self {
-        let path = env_path("ARC_REF", "the file tools/arc_reference.py wrote");
-        let mut file = File::open(path).expect("open the reference");
+        let mut reference =
+            Self::open_unchecked("ARC_REF", "the file tools/arc_reference.py wrote");
+        let ids: Vec<i32> = reference
+            .i64s("ids")
+            .into_iter()
+            .map(|id| id as i32)
+            .collect();
+        assert_eq!(ids, IDS, "the reference was made from other token ids");
+        reference
+    }
+
+    /// Opens the file the environment variable `var` names, whatever it was
+    /// made from. `what` says what the variable should hold.
+    pub fn open_unchecked(var: &str, what: &str) -> Self {
+        let mut file = File::open(env_path(var, what)).expect("open the reference");
         let len = file.metadata().unwrap().len();
         let tensors = read_header(&mut file, len)
             .expect("reference header")
             .into_iter()
             .map(|t| (t.name.clone(), t))
             .collect();
-        let mut reference = Reference { file, tensors };
-        let ids: Vec<i32> = reference
-            .bytes("ids", Element::I64)
+        Reference { file, tensors }
+    }
+
+    /// Whether the file has a tensor called `name`.
+    pub fn has(&self, name: &str) -> bool {
+        self.tensors.contains_key(name)
+    }
+
+    /// An I64 tensor's values.
+    pub fn i64s(&mut self, name: &str) -> Vec<i64> {
+        self.bytes(name, Element::I64)
             .as_chunks::<8>()
             .0
             .iter()
-            .map(|&b| i64::from_le_bytes(b) as i32)
-            .collect();
-        assert_eq!(ids, IDS, "the reference was made from other token ids");
-        reference
+            .map(|&b| i64::from_le_bytes(b))
+            .collect()
+    }
+
+    /// An F64 tensor's values.
+    pub fn f64s(&mut self, name: &str) -> Vec<f64> {
+        self.bytes(name, Element::F64)
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|&b| f64::from_le_bytes(b))
+            .collect()
     }
 
     fn bytes(&mut self, name: &str, element: Element) -> Vec<u8> {
