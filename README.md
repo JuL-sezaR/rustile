@@ -925,7 +925,7 @@ What this shows:
   in again between and during requests, and the output has the same bits.
 - **Nothing is copied back to the host**: the pass writes no weight, so every
   eviction reuses the copy made at registration.
-- **It does not show speed.** Nothing here is timed.
+- **It does not show speed.** Nothing in this section is timed; the trunk is timed under a budget in "ARC's trunk under a budget" below.
 
 **The rotary range was wrong until 2026-12-15 (issue #30).** Until commit
 `fd0814b` the trunk and its reference both computed YaRN's correction range as
@@ -1005,6 +1005,112 @@ What this does not show:
   with itself.
 - **Anything about requests over 64 tokens**: six of the 26 are not run.
 - **Speed.** Nothing here is timed.
+
+### ARC's trunk under a budget (trunk only)
+
+**Scope: the trunk alone, not the whole model.** `arcmodel/examples/trunkbench.rs`
+times a request when the weights do not fit the budget. The embedding table is
+485 MiB and moves whole, so no budget below that can run `arcmodel::trunk`; so
+there are two series. `trunk` runs `arcmodel::trunk` as a caller does (960 MiB of
+weights) at 1024 MiB (fits), 768 and 512. `layers` runs layers 0 to 11 on a
+fixed hidden state, with no embedding and no norm (475 MiB of weights), at 512
+MiB (fits), 240 (about half) and 120 (about a quarter). Each configuration is a
+new manager with 3 untimed warmup requests, then 20 timed ones in the same
+manager, at 64 tokens. Every kernel is waited for. Not timed: loading and
+page-locking the weights, compiling the kernels, the warmup, reading the output
+back.
+
+```sh
+export ARC_DIR=$HOME/models/arc-1.0-20261111
+cargo run --release -p arcmodel --example trunkbench -- --series trunk
+cargo run --release -p arcmodel --example trunkbench -- --series layers
+```
+
+RTX 5080 Laptop, WSL2, 2026-12-15, commit `d41565f`, run by the user on a laptop
+whose GPU already had 2.3 GiB in use by other programs when it was checked. The `trunk` series ran in 4
+separate processes and `layers` in 2; the raw outputs are in
+`docs/benchmarks/2026-12-15-trunkbench-{trunk-run1..4,layers-run1..2}.txt`, and
+[tools/trunkbench_tables.py](tools/trunkbench_tables.py) makes the tables below
+from them. Times are the median of each process's 20 requests, given as the
+lowest to the highest over the processes; counters were identical in every
+process. Nothing was copied to the host in any configuration (the weights are
+only read), so that column is left out.
+
+Series `trunk` (embedding, layers 0 to 11, norm):
+
+| Budget (MiB) | Configuration | Median per request (ms), over the processes | Reloads | To device (MiB) | Prefetches (cancelled) | Stall (ms) | Hidden (share of the overhead), over the processes | Peak resident (MiB) |
+|---|---|---|---|---|---|---|---|---|
+| 1024 | fits | 53 to 63 | 0 | 0.0 | 0 (0) | 0.0 | — | 960 |
+| 768 | LRU | 84 to 91 | 66 | 677.5 | 0 (0) | 29.0 to 29.6 | — | 767 |
+| 768 | lookahead | 84 to 93 | 65 | 678.4 | 0 (0) | 29.1 to 29.8 | — | 766 |
+| 768 | lookahead, prefetch 14 | 78 to 85 | 65 | 678.4 | 64 (0) | 18.4 to 19.0 | none, 39%, 28%, 19% | 766 |
+| 768 | lookahead, prefetch 28 | 79 to 83 | 65 | 678.4 | 64 (0) | 18.5 to 18.7 | 15%, 33%, 28%, 24% | 766 |
+| 512 | LRU | 99 to 107 | 152 | 939.0 | 0 (0) | 43.8 to 44.4 | — | 506 |
+| 512 | lookahead | 97 to 106 | 151 | 939.9 | 0 (0) | 43.6 to 45.4 | — | 505 |
+| 512 | lookahead, prefetch 14 | 87 to 93 | 151 | 939.9 | 146 (0) | 19.5 to 19.6 | 33%, 43%, 20%, 22% | 505 |
+| 512 | lookahead, prefetch 28 | 86 to 94 | 151 | 939.9 | 146 (0) | 19.4 to 19.7 | 43%, 34%, 19%, none | 505 |
+
+Series `layers` (layers 0 to 11 only):
+
+| Budget (MiB) | Configuration | Median per request (ms), over the processes | Reloads | To device (MiB) | Prefetches (cancelled) | Stall (ms) | Hidden (share of the overhead), over the processes | Peak resident (MiB) |
+|---|---|---|---|---|---|---|---|---|
+| 512 | fits | 50 to 54 | 0 | 0.0 | 0 (0) | 0.0 | — | 475 |
+| 240 | LRU | 84 to 94 | 159 | 475.0 | 0 (0) | 26.9 to 28.0 | — | 239 |
+| 240 | lookahead | 69 to 71 | 53.3 | 266.4 | 0 (0) | 13.1 to 13.2 | — | 239 |
+| 240 | lookahead, prefetch 14 | 54 to 59 | 67.8 | 289.4 | 67.8 (0) | 0.1 | 70%, 75% | 239 |
+| 240 | lookahead, prefetch 28 | 52 to 61 | 70.8 | 319.4 | 70.8 (0) | 0.1 | 106%, 39% | 239 |
+| 120 | LRU | 78 to 92 | 159 | 475.0 | 0 (0) | 26.0 to 27.3 | — | 119 |
+| 120 | lookahead | 81 | 78.2 | 394.8 | 0 (0) | 19.7 to 19.9 | — | 119 |
+| 120 | lookahead, prefetch 14 | 60 to 64 | 87.6 | 433.2 | 87.6 (0) | 0.1 | 64%, 67% | 119 |
+| 120 | lookahead, prefetch 28 | 61 to 71 | 93 | 474.0 | 93 (0) | 0.1 | 72%, 33% | 119 |
+
+"Hidden" is `(lookahead - prefetch) / (lookahead - fits)` from the medians of
+one process, the measure of "Overhead hidden" above; "none" is below 10%. Stall
+is the sum of the durations of the `Reload` events per request: the time a
+request waited for the copy engine.
+
+What this shows:
+
+- **Evicting does not change the answer.** Every timed output, in all 54
+  configuration runs (9 configurations in each of 6 processes), has the same
+  bits as the run that fits.
+- **Not fitting costs time, and it is the waiting.** The trunk takes 53 to 63 ms
+  per request when it fits, 84 to 93 ms at 768 MiB and 97 to 107 ms at 512. The
+  gap is about the same size as the stall (29 and 44 ms).
+- **Lookahead beats LRU only when the order is declared across requests.** In
+  `trunk` the order is declared inside each call and cleared on exit, and
+  lookahead reloads 65 tensors against LRU's 66, with the same times to within the
+  noise. In `layers` the order is declared two requests ahead, and at 240 MiB
+  lookahead reloads 53.3 tensors per request against LRU's 159 (LRU reloads every
+  tensor, which is the worst case for a cyclic walk), and the time falls from 84 to
+  94 ms to 69 to 71. At 120 MiB lookahead reloads half as many (78.2) but the time
+  is not clearly different (81 against 78 to 92 ms).
+- **Prefetch removes most of the waiting when it can see the next layers.** In
+  `layers` the stall goes from 13 to 0.1 ms at 240 MiB and from 20 to 0.1 ms at
+  120, with no prefetch cancelled. It costs a few more reloads (67.8 against 53.3
+  at 240 MiB), because the incoming layer takes a slot. In `trunk` the stall falls
+  from 29 to 19 ms at 768 MiB and from 44 to 20 ms at 512, and stays there.
+- **A depth of 28 tensors is no better than 14**, to within the noise.
+
+What this does not show:
+
+- **A reliable "hidden" figure.** The time is noisy: the run that fits alone varied
+  from 53 to 63 ms between processes, and the min-to-max ranges of neighbouring
+  configurations overlap. The shares range from none to 43% in `trunk` and from 33%
+  to 106% in `layers` (above 100% means the prefetch run was faster than the run
+  that fits in that process). The stall is the steadier number.
+- **Why `trunk` keeps about 19 ms of stall.** That is about what 485 MiB takes at
+  25 GB/s, and the embedding table is the one tensor `trunk` never prefetches. But
+  the two series differ in two things (no table, and the order declared across
+  requests), so this does not separate them. Whether to let `trunk` keep a plan
+  across requests, or to avoid moving the table whole, is a product change to judge,
+  not something this table decided.
+- **Anything about longer sequences.** 64 tokens is a short request; the compute that
+  a copy can overlap with probably grows with the length, but that is not measured. To be run again with `--tokens 512`
+  after sequences over 64 tokens work.
+- **A whole-model number.** Neither series runs the vision tower, the upper layers
+  or the heads.
+- **A comparison with another implementation.** One machine, one GPU, a laptop.
 
 ## Limitations
 
@@ -1120,8 +1226,9 @@ What this does not show:
 - The trunk keeps ARC's weights in BF16 (two small tensors per linear
   attention layer are F32) and computes activations in F32. It was compared
   with an F32 reference on one 23-token input, not with a BF16 run.
-- The trunk is not timed. It launches one kernel per step and waits for each,
-  and has not been tuned.
+- The trunk is timed only under a budget, at 64 tokens, and only the trunk (see
+  "ARC's trunk under a budget"). It launches one kernel per step and waits for
+  each, and has not been tuned.
 
 ## Building
 
