@@ -18,9 +18,21 @@ layers 0 to 11, in F32 on the CPU, on ARC 1.0's weights (the BF16 ones
 upcast). It saves what `arcmodel`'s ignored tests compare against.
 
     uv run tools/arc_reference.py ARC_DIR OUT.safetensors
+    uv run tools/arc_reference.py --signals GOLDENS_DIR ARC_DIR OUT.safetensors
 
 ARC_DIR holds config.json and model.safetensors of release 20261111 (see
 docs/design/arc-weights.md, "Download"). Nothing here is a benchmark.
+
+The first form saves the trunk's layers on 23 fixed ids. The second, `--signals`,
+runs the trunk on the token ids of the 26 golden requests that carry
+probabilities (GOLDENS_DIR, see docs/design/arc-forward.md, "Golden files")
+and saves, per row `i`: `row{i}.ids` (I64), `row{i}.norm` (the final norm at
+the last token, F32 [1024]) and, per head, `row{i}.ours.<head>` and
+`row{i}.golden.<head>` (F64, in class order): the head's probabilities from
+this reference and Rayline's published ones. The heads are not in
+`transformers`, so this mode does compute them here, in F64, with ReLU between
+their layers: that activation is inferred from the goldens, not published
+(tools/signal_activation.py).
 
 Every saved tensor is captured from the reference's own modules and
 functions; nothing is recomputed here, with one exception: the rotary
@@ -36,6 +48,7 @@ checked to be the 14-to-22 ones: a `transformers` release that changes them is
 noticed instead of silently overwritten.
 """
 
+import hashlib
 import json
 import os
 import sys
@@ -51,6 +64,8 @@ from transformers.models.qwen3_5 import modeling_qwen3_5 as qwen  # noqa: E402
 from transformers.models.qwen3_5.configuration_qwen3_5 import (  # noqa: E402
     Qwen3_5TextConfig,
 )
+
+import arc_goldens  # noqa: E402
 
 # The same list is in arcmodel/tests/common/mod.rs, which checks it against
 # the one saved here. 23 is not a power of two, so tiles have padding.
@@ -73,6 +88,15 @@ PUBLISHED_INV_FREQ_BITS = [
 # `transformers` (14 to 22) and Rayline (16 to 24) agree on every pair but
 # these: 15 to 23.
 PAIRS_THAT_DIFFER = set(range(15, 24))
+
+# What sits between the signal heads' two linear layers. Rayline does not
+# publish it: it is inferred from their goldens (tools/signal_activation.py).
+SIGNAL_ACTIVATION = torch.relu
+SIGNAL_TENSORS = ("mean", "scale", "net.0.weight", "net.0.bias", "net.2.weight", "net.2.bias", "platt")
+# What tools/signal_activation.py finds for ReLU on the 26 rows (largest and
+# mean absolute difference from the goldens). `--signals` stops if it does not.
+EXPECTED_FIT = (0.0254, 0.0012)
+SHORT = 64  # the longest sequence arcmodel runs today
 
 PREFIX = "model.language_model."
 # The first layer of each kind: their insides are saved too.
@@ -150,6 +174,42 @@ def use_arcs_rotary_frequencies(model):
     # the goldens support it.
     rotary.inv_freq.copy_(published)
     rotary.original_inv_freq.copy_(published)
+
+
+def data_sha256(tensors):
+    """A hash of what a file holds: every tensor's name, type, shape and bytes,
+    in name order. The file's own hash is not stable: `safetensors` writes the
+    metadata in an arbitrary order, so two runs with identical tensors give
+    two files with different sha256."""
+    digest = hashlib.sha256()
+    for name in sorted(tensors):
+        t = tensors[name]
+        for part in (name, str(t.dtype), str(tuple(t.shape))):
+            digest.update(part.encode() + b"\0")
+        digest.update(t.numpy().tobytes())
+    return digest.hexdigest()
+
+
+def load_signal_heads(arc_dir):
+    """`{head: {name: F64 tensor}}` from `signals.<head>.<name>` in model.safetensors."""
+    heads = {}
+    with safe_open(os.path.join(arc_dir, "model.safetensors"), framework="pt") as f:
+        for head in arc_goldens.HEADS:
+            heads[head] = {n: f.get_tensor(f"signals.{head}.{n}").double() for n in SIGNAL_TENSORS}
+    return heads
+
+
+def signal_probabilities(h, tensors, activation):
+    """One head's probabilities, in F64, from the final norm's output `h` at the
+    last token (F64, [1024]):
+
+        z = net.2(activation(net.0((h - mean) / scale)))
+        p = sigmoid(platt[:, 0] * z + platt[:, 1])
+    """
+    x = (h - tensors["mean"]) / tensors["scale"]
+    z = tensors["net.2.weight"] @ activation(tensors["net.0.weight"] @ x + tensors["net.0.bias"]) + tensors["net.2.bias"]
+    platt = tensors["platt"]
+    return torch.sigmoid(platt[:, 0] * z + platt[:, 1])
 
 
 def hook_layers(model, kept):
@@ -250,10 +310,71 @@ def main(arc_dir, out_path):
     }
     save_file(tensors, out_path, metadata=versions)
     print(f"{len(tensors)} tensors to {out_path} ({versions})")
+    print(f"data sha256 {data_sha256(tensors)}")
     print(f"final norm: max |x| {kept.tensors['norm'].abs().max().item():.4f}")
 
 
+def signals_main(arc_dir, goldens_dir, out_path):
+    rows = arc_goldens.load_rows(goldens_dir)
+    model = load_model(arc_dir)
+    use_arcs_rotary_frequencies(model)
+    heads = load_signal_heads(arc_dir)
+    tensors = {}
+    errors, short_errors = [], []
+    for i, row in enumerate(rows):
+        with torch.no_grad():
+            normed = model(input_ids=torch.tensor([row["ids"]]), use_cache=False).last_hidden_state[0]
+        h = normed[-1]
+        tensors[f"row{i}.ids"] = torch.tensor(row["ids"], dtype=torch.int64)
+        tensors[f"row{i}.norm"] = h.to(torch.float32).contiguous().clone()
+        for head in arc_goldens.HEADS:
+            ours = signal_probabilities(h.double(), heads[head], SIGNAL_ACTIVATION)
+            golden = torch.tensor(row["golden"][head], dtype=torch.float64)
+            tensors[f"row{i}.ours.{head}"] = ours.contiguous().clone()
+            tensors[f"row{i}.golden.{head}"] = golden
+            errors.append((ours - golden).abs())
+            if len(row["ids"]) <= SHORT:
+                short_errors.append(errors[-1])
+
+    def fit(errs):
+        e = torch.cat(errs)
+        return e.max().item(), e.mean().item()
+
+    largest, mean = fit(errors)
+    short_largest, short_mean = fit(short_errors)
+    n_short = sum(len(r["ids"]) <= SHORT for r in rows)
+    print(f"ReLU against the goldens, all {len(rows)} rows: largest {largest:.4f}, mean {mean:.4f}")
+    print(f"ReLU against the goldens, the {n_short} rows of at most {SHORT} tokens: largest {short_largest:.4f}, mean {short_mean:.4f}")
+    # The activation is inferred from exactly this fit (docs/design/arc-forward.md).
+    # A different one means the trunk, the rotary table or the goldens changed.
+    if abs(largest - EXPECTED_FIT[0]) > 5e-4 or abs(mean - EXPECTED_FIT[1]) > 5e-5:
+        raise RuntimeError(
+            f"the fit to the goldens is {largest:.4f} / {mean:.4f}, not {EXPECTED_FIT[0]} / {EXPECTED_FIT[1]}: "
+            "look at this before using the file"
+        )
+
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    metadata = {
+        "torch": torch.__version__,
+        "transformers": transformers.__version__,
+        "rotary": "rayline-ai/vllm-arc a7128a1 FORK_YARN_INV_FREQ (pairs 16 to 24)",
+        "activation": "relu (inferred from the goldens, not published)",
+        "rows": str(len(rows)),
+        "case_ids": json.dumps([r["case_id"] for r in rows]),
+    }
+    save_file(tensors, out_path, metadata=metadata)
+    print(f"{len(tensors)} tensors to {out_path}")
+    print(f"data sha256 {data_sha256(tensors)}")
+
+
 if __name__ == "__main__":
-    if len(sys.argv) != 3:
-        sys.exit("usage: arc_reference.py ARC_DIR OUT.safetensors")
-    main(sys.argv[1], sys.argv[2])
+    args = sys.argv[1:]
+    if len(args) == 4 and args[0] == "--signals":
+        signals_main(args[2], os.path.expanduser(args[1]), args[3])
+    elif len(args) == 2 and not args[0].startswith("--"):
+        main(args[0], args[1])
+    else:
+        sys.exit(
+            "usage: arc_reference.py ARC_DIR OUT.safetensors\n"
+            "       arc_reference.py --signals GOLDENS_DIR ARC_DIR OUT.safetensors"
+        )
