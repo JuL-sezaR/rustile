@@ -4,7 +4,7 @@
 //! [`rmsnorm`], [`gather`] and [`linear`]. The ones ARC's trunk needs are in
 //! `docs/design/arc-forward.md`: [`linear_bf16w`], [`rmsnorm_zero_centered`],
 //! the elementwise [`silu_mul`], [`sigmoid_mul`], [`sigmoid`] and [`add`];
-//! for full attention [`take_blocks`], [`rotate_pairs`] and
+//! for the signal heads [`standardize`] and [`relu`]; for full attention [`take_blocks`], [`rotate_pairs`] and
 //! [`grouped_causal_attention`]; and for linear attention
 //! [`causal_conv_silu`], [`delta_decay`] and [`gated_delta`]. The
 //! tile-shape rules are in
@@ -24,7 +24,7 @@ pub mod tiles;
 
 pub use attention::{grouped_causal_attention, rotate_pairs, take_blocks};
 pub use delta::{causal_conv_silu, delta_decay, gated_delta};
-pub use elementwise::{add, sigmoid, sigmoid_mul, silu_mul};
+pub use elementwise::{add, relu, sigmoid, sigmoid_mul, silu_mul, standardize};
 pub use gather::{gather, gather_into, gather_into_with_tiles};
 pub use linear::{linear, linear_bf16w, linear_into};
 pub use rmsnorm::{rmsnorm, rmsnorm_into, rmsnorm_zero_centered};

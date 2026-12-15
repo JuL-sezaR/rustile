@@ -384,6 +384,39 @@ pub(crate) mod entries {
         y.store(one / (one + exp(zero - tx)));
     }
 
+    /// `max(x, 0)`, elementwise. A NaN stays NaN: a comparison with NaN is
+    /// false, so `x <= 0` is false for it and `select` keeps `x`. The other way
+    /// round (`x > 0 ? x : 0`) would turn it into 0 and hide a bad value.
+    #[cutile::entry()]
+    fn relu<const BM: i32, const BN: i32>(
+        y: &mut Tensor<f32, { [BM, BN] }>,
+        x: &Tensor<f32, { [-1, -1] }>,
+    ) {
+        let tx: Tile<f32, { [BM, BN] }> = x.load_like(y);
+        let zero: Tile<f32, { [BM, BN] }> = constant(0.0f32, shape![BM, BN]);
+        y.store(select(le_tile(tx, zero), zero, tx));
+    }
+
+    /// `(x - mean) / scale`, with one mean and one scale per column. The
+    /// columns past the end of `mean` and `scale` read as 0, so the padding of
+    /// the last column block divides by 0; those elements are past the end of
+    /// `y` and the store drops them.
+    #[cutile::entry()]
+    fn standardize<const BM: i32, const BN: i32>(
+        y: &mut Tensor<f32, { [BM, BN] }>,
+        x: &Tensor<f32, { [-1, -1] }>,
+        mean: &Tensor<f32, { [-1] }>,
+        scale: &Tensor<f32, { [-1] }>,
+    ) {
+        let pid: (i32, i32, i32) = get_tile_block_id();
+        let tx: Tile<f32, { [BM, BN] }> = x.load_like(y);
+        let tm: Tile<f32, { [BN] }> = mean.partition(shape![BN]).load([pid.1]);
+        let tm: Tile<f32, { [BM, BN] }> = tm.reshape(shape![1, BN]).broadcast(shape![BM, BN]);
+        let ts: Tile<f32, { [BN] }> = scale.partition(shape![BN]).load([pid.1]);
+        let ts: Tile<f32, { [BM, BN] }> = ts.reshape(shape![1, BN]).broadcast(shape![BM, BN]);
+        y.store((tx - tm) / ts);
+    }
+
     /// A causal depthwise convolution along the rows, then SiLU. The tile
     /// holds the whole sequence. The rows `s` back are `P @ x`, where `P` is
     /// the identity moved `s` below the diagonal, so the rows before the
