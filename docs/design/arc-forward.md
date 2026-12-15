@@ -606,14 +606,30 @@ finds (26 rows, 780 probabilities, 23 to 274 tokens, 20 rows at most 64).
 ## Reference files
 
 Kept in `~/models/arc-ref/`, not in the repository. A reference is never
-overwritten: a changed one gets a new name. A rerun on another CPU or another
-`torch` build may differ in the last bits, so the hashes identify these files,
-not what a rerun will give.
+overwritten: a changed one gets a new name.
 
-| File | sha256 | Size (bytes) | Made by | Inputs (sha256) |
+Two hashes. The **file's sha256** identifies these exact files, but a rerun does
+not reproduce it: `safetensors` writes the metadata in an arbitrary order, so
+two runs with identical tensors give files with different hashes (seen on
+2026-12-15: all 106 tensors of two trunk runs were identical bit for bit, the
+files were not). The **data sha256**, which `tools/arc_reference.py` prints
+since `08f035b`, covers each tensor's name, type, shape and bytes, in name
+order; it was the same in repeated runs on this machine. A rerun on another CPU
+or another `torch` build may still differ in the last bits.
+
+| File | File sha256 | Data sha256 | Size (bytes) | Made by |
 |---|---|---|---|---|
-| `trunk.safetensors` | `d50c4a1506ad27c24b4a71136aefbabe4b05d41f81a8271be427b3b6717114cf` | 11,093,408 | `uv run tools/arc_reference.py ARC_DIR OUT` at `835fd6f` (2026-12-15), rotary: Rayline's table | `model.safetensors` `87938497338ec46f0d8ff68b8d3203d4d3846fd0bd4b4037bfce020a737d7bda`, `config.json` `7c7b7e9ebf9ae653091d85d3df3b6fe0c3c20b633a3d789b0431d01c372c17cd` |
-| `trunk-14-22.safetensors` | `501fd4e224040b34d294acd316d21d3f4a431880a3a3ca9fa875ba4ea7d0b22e` | 11,093,328 | the same script at `f3d970a` (2026-12-07), rotary: `transformers`' own (pairs 14 to 22). Wrong for ARC; kept to show what the tests see | the same two files |
+| `trunk.safetensors` | `d50c4a1506ad27c24b4a71136aefbabe4b05d41f81a8271be427b3b6717114cf` | `8db66e8d5b3a928a32b259c7d7cf072aee9c7db8491e25966989eb116f9699f8` | 11,093,408 | `uv run tools/arc_reference.py ARC_DIR OUT` at `835fd6f` (2026-12-15); rotary: Rayline's table |
+| `signals.safetensors` | `1b5fba59c61b0c449ccbda066d7d8b0c7ba5a7cd860007604ac367c3a550b159` | `93c66246ba780182111ad8e5550f25b37bb23af1c8a7d5cbb1d3d48c14c62377` | 153,096 | `uv run tools/arc_reference.py --signals ~/models/arc-goldens ARC_DIR OUT` at `08f035b` (2026-12-15); 208 tensors: for each of the 26 rows `row{i}.ids`, `row{i}.norm`, and `row{i}.ours.<head>` and `row{i}.golden.<head>` for the three heads |
+| `trunk-14-22.safetensors` | `501fd4e224040b34d294acd316d21d3f4a431880a3a3ca9fa875ba4ea7d0b22e` | not computed (made before the data hash existed) | 11,093,328 | the same script at `f3d970a` (2026-12-07); rotary: `transformers`' own (pairs 14 to 22). Wrong for ARC; kept to show what the tests see |
+
+Inputs (sha256): `model.safetensors`
+`87938497338ec46f0d8ff68b8d3203d4d3846fd0bd4b4037bfce020a737d7bda` and
+`config.json` `7c7b7e9ebf9ae653091d85d3df3b6fe0c3c20b633a3d789b0431d01c372c17cd`
+for all three; the signals file also reads the four golden files listed under
+"Golden files". `signals.safetensors` holds the ReLU fit to the goldens that
+the activation section reports (0.0254 largest, 0.0012 mean); the script stops
+if it does not get it.
 
 ## Deviations from the published reference behavior
 
