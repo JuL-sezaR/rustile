@@ -50,7 +50,6 @@ os.environ["HF_HUB_OFFLINE"] = "1"
 
 import torch  # noqa: E402
 import torch.nn.functional as F  # noqa: E402
-from safetensors import safe_open  # noqa: E402
 
 import arc_goldens  # noqa: E402
 import arc_reference  # noqa: E402
@@ -72,16 +71,6 @@ SLOPES = [-0.02, -0.01, -0.005, -0.002, 0.0, 0.002, 0.005, 0.01, 0.02]
 SHORT = 64  # the longest sequence arcmodel runs today
 
 
-def load_heads(arc_dir):
-    """`{head: {name: F64 tensor}}` from `signals.<head>.<name>`."""
-    names = ("mean", "scale", "net.0.weight", "net.0.bias", "net.2.weight", "net.2.bias", "platt")
-    heads = {}
-    with safe_open(os.path.join(arc_dir, "model.safetensors"), framework="pt") as f:
-        for head in arc_goldens.HEADS:
-            heads[head] = {n: f.get_tensor(f"signals.{head}.{n}").double() for n in names}
-    return heads
-
-
 def last_hidden(model, rows):
     """The final norm's output at the last token of each row, in F64."""
     with torch.no_grad():
@@ -91,20 +80,13 @@ def last_hidden(model, rows):
         ]
 
 
-def head_probabilities(h, tensors, activation):
-    x = (h - tensors["mean"]) / tensors["scale"]
-    z = tensors["net.2.weight"] @ activation(tensors["net.0.weight"] @ x + tensors["net.0.bias"]) + tensors["net.2.bias"]
-    platt = tensors["platt"]
-    return torch.sigmoid(platt[:, 0] * z + platt[:, 1])
-
-
 def errors(hidden, rows, heads, activation):
     """Absolute differences from the goldens, every probability of every row."""
     out = []
     for h, row in zip(hidden, rows):
         for head in arc_goldens.HEADS:
             golden = torch.tensor(row["golden"][head], dtype=torch.float64)
-            out.append((head_probabilities(h, heads[head], activation) - golden).abs())
+            out.append((arc_reference.signal_probabilities(h, heads[head], activation) - golden).abs())
     return torch.cat(out)
 
 
@@ -135,7 +117,7 @@ def bf16_copy(arc_dir):
 
 def main(arc_dir, goldens_dir):
     rows = arc_goldens.load_rows(goldens_dir)
-    heads = load_heads(arc_dir)
+    heads = arc_reference.load_signal_heads(arc_dir)
     short = [i for i, r in enumerate(rows) if len(r["ids"]) <= SHORT]
     probabilities = sum(len(r["golden"][h]) for r in rows for h in arc_goldens.HEADS)
     print("SCOPE: which activation sits between the signal heads' two linear layers (inferred, not published)")
@@ -172,7 +154,7 @@ def main(arc_dir, goldens_dir):
     table("Against the goldens:", bf_hidden, rows, heads, [c for c in CANDIDATES if c[0] in {"ReLU", "Leaky ReLU (0.01)", "GELU (exact)", "SiLU"}])
     relu = dict(CANDIDATES)["ReLU"]
     diff = torch.cat([
-        (head_probabilities(a, heads[h], relu) - head_probabilities(b, heads[h], relu)).abs()
+        (arc_reference.signal_probabilities(a, heads[h], relu) - arc_reference.signal_probabilities(b, heads[h], relu)).abs()
         for a, b in zip(hidden, bf_hidden) for h in arc_goldens.HEADS
     ])
     print(f"\nReLU, our F32 run against our BF16 run: largest {diff.max().item():.4f}, mean {diff.mean().item():.4f}")
