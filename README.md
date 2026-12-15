@@ -948,6 +948,64 @@ full-attention step test (`q_rope`, 5.2e-4 against 1e-4), but not the chained
 check, which moves by 1.8e-5 and stays under its limit. At 23 tokens only
 those two tests see it.
 
+### The signal heads
+
+`arcmodel::signals(&mut manager, &arc, &normed, row)` runs ARC's three signal
+heads (`pii.payload` with 15 classes, `topic.domain` with 6, `topic.operation`
+with 9) on one row of the trunk's output, normally the last token's, and gives
+one probability per class. Each head standardizes the row with its stored mean
+and scale, applies a 1024-to-256 linear layer, an activation, a 256-to-classes
+linear layer and a Platt sigmoid. The matrix work runs in F32 on the device, the
+Platt step on the host in F64. The result is probabilities only: what a server
+does with them (thresholds, routing) is not here, and neither is turning a
+request into token ids.
+
+**The activation is inferred, not published.** Rayline's release holds the
+heads' tensors but not the function between their two layers. ReLU is the
+closest of 11 candidates to the 26 published results: largest difference 0.0254,
+against 0.0319 for the next (a leaky ReLU with slope 0.01), 0.0909 for GELU and
+0.1577 for SiLU. The whole table, and how it was made, is in
+[docs/design/arc-forward.md](docs/design/arc-forward.md), "The signal heads'
+activation". It is a fit, not a statement from Rayline.
+
+```sh
+uv run tools/arc_reference.py --signals ~/models/arc-goldens ~/models/arc-1.0-20261111 \
+  ~/models/arc-ref/signals.safetensors
+ARC_DIR=$HOME/models/arc-1.0-20261111 ARC_SIGNALS=$HOME/models/arc-ref/signals.safetensors \
+  cargo test --release -p arcmodel --test signals -- --ignored --nocapture --test-threads=1
+```
+
+RTX 5080 Laptop, WSL2, 2026-12-15, commit `6b950f7` (raw output in
+[docs/benchmarks/reference/2026-12-15-signals-test.txt](docs/benchmarks/reference/2026-12-15-signals-test.txt)).
+The test runs the trunk and the heads on the 20 of the 26 published requests
+that have at most 64 tokens (the other six have 66 to 274), starting from their
+token ids, and compares 600 probabilities:
+
+| Check | Result | Limit |
+|---|---|---|
+| Trunk's last row against `transformers` | within 2.1e-6, relative | 1e-4 |
+| Heads against the reference's own heads (F64, ReLU) | largest difference 2.9e-6 | 1e-4 |
+| Heads against Rayline's published probabilities | largest 0.0254, mean 0.0012 | 0.04, 0.003 |
+| Most likely class of each head against the published one | 60 of 60 | none |
+
+What this shows:
+
+- **The code computes the formula.** It agrees with the same formula in F64 on
+  `transformers`' trunk output to 2.9e-6.
+- **It stays close to Rayline's numbers.** The published probabilities come from
+  a BF16 engine; in `tools/signal_activation.py`, the same heads in F32 and in
+  BF16 differ from each other by 0.0256 at most (mean 0.0012), the same size as
+  what is left against the published results (0.0254 and 0.0012). The limits
+  against them were set from this fit, not from anything Rayline states.
+
+What this does not show:
+
+- **That ReLU is what Rayline uses.** It was chosen with the same published
+  numbers the test compares to, so a good fit here is the inference agreeing
+  with itself.
+- **Anything about requests over 64 tokens**: six of the 26 are not run.
+- **Speed.** Nothing here is timed.
+
 ## Limitations
 
 - The budget is the manager's own accounting, not the driver's free-memory
@@ -973,11 +1031,11 @@ those two tests see it.
   and lists tensors with no elements without managing them.
 - ARC's embedding table (485 MiB) moves as a whole, although a request reads
   a few of its rows.
-- Where the trunk departs from what Rayline publishes (F32 activations, token
-  ids instead of requests, the 64-token limit, and the rotary range until
-  2026-12-15) is listed in
-  [docs/design/arc-forward.md](docs/design/arc-forward.md), "Deviations from
-  the published reference behavior".
+- The places where the trunk and the signal heads depart from what Rayline
+  publishes (F32 activations, token ids instead of requests, the 64-token
+  limit, the inferred activation, and the rotary range until 2026-12-15) are
+  listed in [docs/design/arc-forward.md](docs/design/arc-forward.md),
+  "Deviations from the published reference behavior".
 - Under a host limit, `register_host` can succeed and leave tensors that
   cannot be loaded. It takes the clean copies of resident tensors to make
   room, so evicting one of those needs a new copy. If the limit is then full,
@@ -1050,9 +1108,10 @@ those two tests see it.
 - No benchmark runs these kernels on managed tensors; only tests do. Softmax
   on its own has not been run on them (attention has its own inside the
   kernel).
-- `arcmodel` runs only the trunk. The signal heads, the question head (upper
-  layers and pointer), the vision tower and the routing heads load but do not
-  run.
+- `arcmodel` runs the trunk and the three signal heads. The question head
+  (upper layers and pointer), the vision tower and the routing heads load but
+  do not run. The signal heads' activation (ReLU) is inferred from the
+  published results, not published.
 - The trunk takes one sequence of 1 to 64 token ids, with no batching and no
   KV cache. There is no tokenizer. Attention, the convolution and the delta
   rule hold the sequence in one tile; a run that included 100 and 512 tokens
