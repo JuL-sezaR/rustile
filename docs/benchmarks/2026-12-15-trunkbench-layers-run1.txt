@@ -1,0 +1,31 @@
+SCOPE: layers 0-11 only (no embedding, no norm). Not a whole-model number, and less than the trunk.
+What: stdout of trunkbench --series layers, run 1 of 2, each in its own process, one after the other.
+When: 2026-12-15, commit d41565f (arcmodel/examples/trunkbench.rs).
+Command: ARC_DIR=$HOME/models/arc-1.0-20261111 cargo run --release -p arcmodel --example trunkbench -- --series layers
+Machine: RTX 5080 Laptop, WSL2, driver 621.40; run by the user (not by Claude).
+The progress lines on stderr are not part of this file. The GPU/Date/Commit placeholders in the output are filled in by this header.
+----------------------------------------------------------------------
+SCOPE: layers 0-11 only (no embedding, no norm)
+- Timed: one `arcmodel::layer` call for each of layers 0 to 11 (475 MiB of weights), on a hidden state made once and uploaded before the timer starts. The embedding table (unregistered, so out of the budget) and the final norm are not run. Every kernel is waited for, so the timer stops when the call returns.
+- Not timed: loading and page-locking the weights, compiling the kernels, the 3 warmup requests, and reading the output back.
+- Each configuration is a new manager: 3 warmup requests, then 20 timed ones in the same manager.
+- The order of the layers is declared two requests ahead at the start and one more request after each request, so lookahead and prefetch see across requests.
+- Reloads, MiB moved and prefetches are per timed request. Stall is the sum of the durations of the `Reload` events per request: for a prefetched tensor, only what was left of the wait. Peak resident is over the whole run.
+- Hidden = (lookahead - prefetch) / (lookahead - fits) from the medians, the measure of "Overhead hidden" in the README; "none" below 10%.
+- This is layers 0 to 11 alone, less than the trunk and not a whole-model number.
+
+GPU: (fill in)   Date: (fill in)   Commit: (fill in)   Flags: --series layers --tokens 64 --runs 20 --warmup 3
+
+| Budget (MiB) | Configuration | Per request, ms: median (min to max) | Reloads | To device (MiB) | To host (MiB) | Prefetches (cancelled) | Stall (ms) | Hidden | Peak resident (MiB) |
+|---|---|---|---|---|---|---|---|---|---|
+| 512 | fits | 53.6 (41.3 to 73.4) | 0 | 0.0 | 0.0 | 0 (0) | 0.0 | — | 475 |
+| 240 | LRU | 83.5 (75.9 to 100.8) | 159 | 475.0 | 0.0 | 0 (0) | 26.9 | — | 239 |
+| 240 | lookahead | 70.7 (57.5 to 79.5) | 53.3 | 266.4 | 0.0 | 0 (0) | 13.2 | — | 239 |
+| 240 | lookahead, prefetch 14 | 58.8 (51.1 to 66.2) | 67.8 | 289.4 | 0.0 | 67.8 (0) | 0.1 | 70% | 239 |
+| 240 | lookahead, prefetch 28 | 52.5 (49.9 to 70.0) | 70.8 | 319.4 | 0.0 | 70.8 (0) | 0.1 | 106% | 239 |
+| 120 | LRU | 78.5 (72.2 to 93.0) | 159 | 475.0 | 0.0 | 0 (0) | 26.0 | — | 119 |
+| 120 | lookahead | 80.8 (68.6 to 88.0) | 78.2 | 394.8 | 0.0 | 0 (0) | 19.9 | — | 119 |
+| 120 | lookahead, prefetch 14 | 63.5 (53.1 to 76.0) | 87.6 | 433.2 | 0.0 | 87.6 (0) | 0.1 | 64% | 119 |
+| 120 | lookahead, prefetch 28 | 61.2 (50.1 to 76.2) | 93 | 474.0 | 0.0 | 93 (0) | 0.1 | 72% | 119 |
+
+Every timed request had the bits of the run that fits (20 requests per configuration).

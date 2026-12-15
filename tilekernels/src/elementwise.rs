@@ -46,6 +46,42 @@ pub fn sigmoid(x: &Tensor<f32>) -> Result<Tensor<f32>, KernelError> {
     Ok(y)
 }
 
+/// `y = max(x, 0)`: the activation between the two linear layers of ARC's
+/// signal heads (inferred from Rayline's goldens, not published; see
+/// `docs/design/arc-forward.md`). A NaN stays NaN and `-inf` becomes 0.
+pub fn relu(x: &Tensor<f32>) -> Result<Tensor<f32>, KernelError> {
+    let (mut y, bm, bn) = output(x, x)?;
+    entries::relu((&mut y).partition([bm, bn]), x)
+        .generics(vec![bm.to_string(), bn.to_string()])
+        .sync()?;
+    Ok(y)
+}
+
+/// `y[i][j] = (x[i][j] - mean[j]) / scale[j]` for `x` of shape `[rows, cols]`
+/// and `mean` and `scale` of shape `[cols]`: the standardization at the start
+/// of each of ARC's signal heads. A zero scale gives infinity or NaN; nothing
+/// replaces it.
+pub fn standardize(
+    x: &Tensor<f32>,
+    mean: &Tensor<f32>,
+    scale: &Tensor<f32>,
+) -> Result<Tensor<f32>, KernelError> {
+    let (_, cols) = dims_2d("x", x.shape())?;
+    for (name, v) in [("mean", mean), ("scale", scale)] {
+        if v.shape() != [cols as i32] {
+            return Err(KernelError::shape(format!(
+                "{name} has shape {:?}, but x has {cols} columns",
+                v.shape()
+            )));
+        }
+    }
+    let (mut y, bm, bn) = output(x, x)?;
+    entries::standardize((&mut y).partition([bm, bn]), x, mean, scale)
+        .generics(vec![bm.to_string(), bn.to_string()])
+        .sync()?;
+    Ok(y)
+}
+
 /// `y = a + b`: a residual connection.
 pub fn add(a: &Tensor<f32>, b: &Tensor<f32>) -> Result<Tensor<f32>, KernelError> {
     let (mut y, bm, bn) = output(a, b)?;

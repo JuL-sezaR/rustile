@@ -11,10 +11,12 @@ mod linear_attention;
 mod mixer;
 mod mlp;
 pub mod rope;
+mod signals;
 mod trunk;
 
 pub use mixer::{Tap, is_full_attention, mixer, mixer_tapped};
 pub use mlp::mlp;
+pub use signals::{PII_PAYLOAD, Signals, TOPIC_DOMAIN, TOPIC_OPERATION, signals};
 pub use trunk::{VOCABULARY, embed, layer, trunk};
 
 use std::fmt;

@@ -103,7 +103,10 @@ width 4.
   - `attention_factor = 0.1 ln(factor) + 1`, multiplied into both cos and
     sin, so it reaches the logits squared on the turned part;
   - `p[j] = theta^(2j / dim)`, `j < 32`;
-  - `corr(n) = dim ln(original / (2 pi n)) / (2 ln theta)`,
+  - `corr(n) = dim ln(positions / (2 pi n)) / (2 ln theta)`, **with
+    `positions = original * 4 = 1,048,576` for ARC** (corrected 2026-12-15, see
+    "Rotary range"; `transformers` uses `original`, which gives the pairs 14
+    to 22 instead of ARC's 16 to 24),
     `low = max(floor(corr(beta_fast)), 0)`,
     `high = min(ceil(corr(beta_slow)), dim - 1)`;
   - `r[j] = 1 - clamp((j - low) / (high - low), 0, 1)` (`high += 0.001` if
@@ -302,6 +305,10 @@ d. **Verify and write in the design doc** before step 17, from the
 
 ## Results (step 20)
 
+**Superseded by "Rotary range (2026-12-15)" below.** These figures were
+measured against a reference with `transformers`' own rotary range (pairs 14
+to 22), which is not ARC's. They are kept as written.
+
 `arcmodel/tests/trunk.rs`, release build, RTX 5080 Laptop, WSL2, 2026-12-07,
 against `transformers` 5.26.0 in F32. All seven tests passed. Errors are the
 largest absolute difference, and that difference over the largest magnitude
@@ -409,6 +416,238 @@ resident 803,932,736. All `tilekernels` tests pass (debug build).
 Not done, and still open in #26: sequences over 64 tokens, and the two
 performance items (a bias-free linear entry, the rotary tables built once per
 pass), which wait for a timed trunk.
+
+## Rotary range (2026-12-15)
+
+Branch `arc-signals-bench`, issue #30.
+
+**What was wrong.** YaRN blends the kept and the divided frequencies over a
+range of pairs. `arcmodel/src/rope.rs` computed it from 262144 positions, as
+`transformers` does, which gives pairs 14 to 22. ARC was trained and served
+with a positions factor of 4 (`262144 * 4`), which gives pairs **16 to 24**.
+Inverse frequencies 15 to 23 were off by up to 43%. The reference
+(`tools/arc_reference.py`) is `transformers`, which has the same 14 to 22, so
+the two sides agreed on the wrong model: until this fix the trunk matched
+`transformers` but not ARC.
+
+**Evidence.**
+
+- `rayline-ai/vllm-arc` at `a7128a15904a123a61af337d2f88a9e608735f03`,
+  `docs/vllm-internals.md` section 1: "The ARC encoder was trained and
+  qualified with a positions factor of 4 (correction range (16, 24)). vLLM
+  0.33.0 uses 1 unless video pruning is on (range (14, 22)), which moves 9 of
+  32 inverse frequencies." Their start-up probe (`rope_effective_check` in
+  `vllm_arc/engine/startup.py`) compares the built frequencies with
+  `FORK_YARN_INV_FREQ` by the sha256 of their F32 bytes, and reports the
+  differing pairs on a mismatch.
+- Those 32 values have the sha256 the file states (`07e55d7e...`). The formula
+  with 16 to 24 matches them to 8.9e-8 relative (one F32 step is 6e-8 to
+  1.2e-7); with 14 to 22, pairs 15 to 23 differ.
+- Effect on the trunk's output on the golden requests (a throwaway probe, not
+  in the repository): 2.3e-5 of the largest value at 23 tokens, 5.7e-5 at 61,
+  4.6e-4 at 321.
+
+**Not checked.** The public signal goldens (`goldens.signals.jsonl`) come from
+a BF16 engine and cannot tell the two ranges apart: the difference is far
+below their noise. The evidence is Rayline's written statement and their
+table, not a result of theirs that we reproduce.
+
+**What changed.**
+
+- `arcmodel/src/rope.rs`: `CORRECTION_POSITIONS = 262144 * 4`, used by the
+  correction. A unit test holds `inverse_frequencies()` to Rayline's table as F32 bits
+  (within 1.2e-7 relative); before the change it failed for pairs 15 to 23 and
+  no others. The test for the ramp now names 16 and 24.
+  `attention_factor()` stays at `0.1 ln 4 + 1 = 1.1386`; the signal goldens
+  support it (without it the best error is about five times larger).
+- `tools/arc_reference.py` replaces the rotary module's `inv_freq` by the same
+  table (copied, not recomputed, so the script and the Rust formula stay
+  independent). Before it does, it checks that the built-in frequencies differ
+  from the table in pairs 15 to 23 and nowhere else, so a `transformers`
+  release that changes them is noticed. The saved file's metadata names the
+  source.
+
+**Results.** `arcmodel/tests/trunk.rs`, release build, RTX 5080 Laptop, WSL2,
+commit `835fd6f`, all nine tests passed (49 s), against the regenerated
+reference. Raw output:
+[benchmarks/reference/2026-12-15-trunk-tests-rotary-16-24.txt](../benchmarks/reference/2026-12-15-trunk-tests-rotary-16-24.txt).
+Same columns and limit (1e-4) as the 2026-12-07 table under "Results (step
+20)", which this replaces.
+
+| Layer | Mixer | Mixer half: abs, rel | MLP half: abs, rel | Whole layer: abs, rel |
+|---|---|---|---|---|
+| 0 | linear | 3.0e-07, 3.2e-07 | 2.4e-07, 4.0e-07 | 3.9e-07, 6.6e-07 |
+| 1 | linear | 4.8e-07, 3.1e-07 | 4.2e-07, 4.3e-07 | 4.5e-07, 4.7e-07 |
+| 2 | linear | 3.6e-07, 2.1e-07 | 4.8e-07, 3.4e-07 | 7.7e-07, 5.6e-07 |
+| 3 | full | 4.8e-07, 3.1e-07 | 1.2e-06, 1.2e-06 | 1.3e-06, 1.3e-06 |
+| 4 | linear | 4.8e-07, 3.1e-07 | 3.0e-07, 2.7e-07 | 3.6e-07, 3.2e-07 |
+| 5 | linear | 3.6e-07, 2.3e-07 | 4.2e-07, 3.5e-07 | 7.2e-07, 6.0e-07 |
+| 6 | linear | 1.2e-06, 3.0e-07 | 4.8e-07, 1.2e-07 | 1.2e-06, 3.0e-07 |
+| 7 | full | 1.4e-06, 5.9e-07 | 1.5e-07, 7.3e-08 | 1.4e-06, 7.0e-07 |
+| 8 | linear | 3.6e-07, 1.7e-07 | 2.4e-07, 1.2e-07 | 5.4e-07, 2.7e-07 |
+| 9 | linear | 2.4e-07, 1.2e-07 | 1.2e-07, 6.1e-08 | 2.4e-07, 1.2e-07 |
+| 10 | linear | 3.6e-07, 1.7e-07 | 2.4e-07, 1.1e-07 | 4.2e-07, 1.9e-07 |
+| 11 | full | 3.0e-07, 2.3e-07 | 1.8e-07, 1.6e-07 | 2.7e-07, 2.4e-07 |
+
+- The intermediates inside layers 0 and 3 are all within 2.0e-6 relative (the
+  largest, 1.9e-6, is layer 3's attention output).
+- The embedding rows are bit for bit the reference's.
+- The rotary tables: `dbg.cos` 8.9e-7 absolute, `dbg.sin` 5.7e-7 (limit 2e-6).
+- Chained from the token ids through the final norm: 2.9e-5 absolute, 7.0e-7
+  relative. The first 23 rows of the 64-token run: 2.7e-5 absolute, 6.6e-7
+  relative.
+- At 768 MiB the output is again bit for bit the roomy one, with the same
+  counters as before: after the second request 66 evictions, all clean, 226
+  reloads, 1,717,979,264 bytes to the device, 0 to the host, peak resident
+  803,932,736.
+
+**Would the tests have seen the bug?** With the new code against the old
+14-to-22 reference (kept as `trunk-14-22.safetensors`), two of the nine fail:
+`the_rotary_tables_match_the_reference` (`dbg.cos` 1.3e-5 against 2e-6) and
+`a_full_attention_layer_matches_the_reference_step_by_step` (layer 3's
+`q_rope` 5.2e-4 relative against 1e-4). The whole-layer checks and the chained
+check pass (the chain moves by 1.8e-5 relative). So at 23 tokens only those two
+tests see the range, and only because the reference now has ARC's. A check at
+a few hundred tokens would see it in the chain too (4.6e-4 at 321 tokens);
+that needs sequences over 64 tokens.
+
+## The signal heads' activation (inferred, 2026-12-15)
+
+Each head is a standardization, two linear layers and a Platt map, read from
+`norm(h_12)` at the last token of the request (the last readout offset in
+Rayline's fixture is the last token in all 26 rows):
+
+```text
+x = (h - mean) / scale
+z = net.2.weight @ act(net.0.weight @ x + net.0.bias) + net.2.bias
+p = sigmoid(platt[:, 0] * z + platt[:, 1])        # platt is F64
+```
+
+The tensors are `signals.<head>.{mean, scale, net.0.weight, net.0.bias,
+net.2.weight, net.2.bias, platt}`. **Nothing in the release, in `vllm-arc` or
+in `rayline-cli`, and nothing in the technical report, names `act`.** It is
+*inferred* here from results, not published.
+
+**Method.** `tools/signal_activation.py` puts each of 11 candidates in place of
+`act`, runs the F32 reference trunk (ARC's rotary table) on the token ids of
+the 26 golden requests that carry probabilities (28 of the 54 rows have empty
+`scopes`), 30 probabilities each, 780 in all, and takes the absolute
+difference from the published probabilities. Same setup for every candidate.
+The output is in
+[benchmarks/reference/2026-12-15-signal-activation.txt](../benchmarks/reference/2026-12-15-signal-activation.txt)
+(commit `ea858bb`, 25 s on the CPU).
+
+| Candidate | Largest error | Mean error |
+|---|---|---|
+| **ReLU** | **0.0254** | **0.0012** |
+| Leaky ReLU (0.01) | 0.0319 | 0.0015 |
+| GELU (exact) | 0.0909 | 0.0060 |
+| GELU (tanh) | 0.0910 | 0.0060 |
+| Mish | 0.1304 | 0.0110 |
+| SiLU | 0.1577 | 0.0148 |
+| Softplus | 0.2460 | 0.0180 |
+| ELU | 0.4108 | 0.0351 |
+| Sigmoid | 0.6320 | 0.1245 |
+| Tanh | 0.9453 | 0.2380 |
+| None (identity) | 0.9929 | 0.1987 |
+
+On the 20 rows of at most 64 tokens (the ones `arcmodel` can run today): ReLU
+0.0254 and 0.0012, GELU 0.0909 and 0.0064, SiLU 0.1577 and 0.0154.
+
+**What this supports.** Of 11 candidates, ReLU is closest by a wide margin
+(3.6 times lower largest error than GELU, and its mean error is 5 times
+lower). A leaky ReLU with a slope between -0.02 and 0.02 is no better: the
+mean error is smallest at slope 0 (0.00120, against 0.00122 at +0.002 and
+0.00121 at -0.002), and rises on both sides.
+
+**What it does not support.**
+
+- It is not an exact match. The remaining error, 0.0254 at most and 0.0012 on
+  average, is of the size that two precisions give by themselves: our own F32
+  and BF16 runs of the same trunk differ by 0.0256 at most and 0.0012 on
+  average. That is consistent with the goldens coming from a BF16 engine; it
+  does not prove it. Our BF16 run is no closer to the goldens than the F32 one
+  (0.0419 and 0.0017), which fits: two BF16 implementations do not agree with
+  each other either.
+- The slope is not pinned to exactly 0. The mean error is flat within ±0.002
+  of it, and the *largest* error is slightly lower at +0.002 (0.0247). The
+  data say "ReLU, or a leaky one with a very small slope".
+- An activation outside the 11 that behaves almost like ReLU cannot be ruled
+  out.
+
+`vllm-arc`'s `stage_one` head also uses ReLU, which is a hint and not evidence
+for these heads.
+
+### Golden files
+
+`~/models/arc-goldens` holds what `tools/arc_goldens.py` reads (about 450 KB):
+
+```sh
+mkdir -p ~/models/arc-goldens && cd ~/models/arc-goldens
+HF=https://huggingface.co/rayline-ai/ARC-1.0/resolve/3b581eac6613d0bc680d28059bd643dbbd3d8304
+curl -fsSL -o goldens.signals.jsonl $HF/goldens.signals.jsonl
+curl -fsSL -o provenance.json $HF/provenance.json
+curl -fsSL -o manifest.json $HF/question_head/qh4in-full-e3/manifest.json
+curl -fsSL -o tokens.jsonl https://raw.githubusercontent.com/rayline-ai/rayline-cli/7096ee7537069b784411550864af9f705452343f/crates/rayline-arc-input/tests/fixtures/arc-1.0-20261111-goldens.jsonl
+sha256sum -c <<'EOF'
+881858c6cef513b1b39d3adba5708175abbff63d3387abc2a46f57d948c0e462  goldens.signals.jsonl
+a60e609f3d420e9ec8166a8fe5b3a8c79adaf8b1a1bbb01a405af01158c3530b  provenance.json
+8cce3fd341f2ff591d48cadd699385a8f37ad3c464a467167587d6648091dd0a  manifest.json
+e2d2368e6a23e7eaed0d28af4d04fd63b13296d19cdd346351a42ac40b458307  tokens.jsonl
+EOF
+```
+
+`manifest.json` is the question head's, not used yet. The goldens and the token
+fixture name a request differently (`...@4a773c` suffix, and 3 of the
+fixture's 54 rows repeat another's request), so rows are matched by request
+body; `python3 -I tools/arc_goldens.py ~/models/arc-goldens` prints what it
+finds (26 rows, 780 probabilities, 23 to 274 tokens, 20 rows at most 64).
+
+## Reference files
+
+Kept in `~/models/arc-ref/`, not in the repository. A reference is never
+overwritten: a changed one gets a new name.
+
+Two hashes. The **file's sha256** identifies these exact files, but a rerun does
+not reproduce it: `safetensors` writes the metadata in an arbitrary order, so
+two runs with identical tensors give files with different hashes (seen on
+2026-12-15: all 106 tensors of two trunk runs were identical bit for bit, the
+files were not). The **data sha256**, which `tools/arc_reference.py` prints
+since `08f035b`, covers each tensor's name, type, shape and bytes, in name
+order; it was the same in repeated runs on this machine. A rerun on another CPU
+or another `torch` build may still differ in the last bits.
+
+| File | File sha256 | Data sha256 | Size (bytes) | Made by |
+|---|---|---|---|---|
+| `trunk.safetensors` | `d50c4a1506ad27c24b4a71136aefbabe4b05d41f81a8271be427b3b6717114cf` | `8db66e8d5b3a928a32b259c7d7cf072aee9c7db8491e25966989eb116f9699f8` | 11,093,408 | `uv run tools/arc_reference.py ARC_DIR OUT` at `835fd6f` (2026-12-15); rotary: Rayline's table |
+| `signals.safetensors` | `1b5fba59c61b0c449ccbda066d7d8b0c7ba5a7cd860007604ac367c3a550b159` | `93c66246ba780182111ad8e5550f25b37bb23af1c8a7d5cbb1d3d48c14c62377` | 153,096 | `uv run tools/arc_reference.py --signals ~/models/arc-goldens ARC_DIR OUT` at `08f035b` (2026-12-15); 208 tensors: for each of the 26 rows `row{i}.ids`, `row{i}.norm`, and `row{i}.ours.<head>` and `row{i}.golden.<head>` for the three heads |
+| `trunk-14-22.safetensors` | `501fd4e224040b34d294acd316d21d3f4a431880a3a3ca9fa875ba4ea7d0b22e` | not computed (made before the data hash existed) | 11,093,328 | the same script at `f3d970a` (2026-12-07); rotary: `transformers`' own (pairs 14 to 22). Wrong for ARC; kept to show what the tests see |
+
+Inputs (sha256): `model.safetensors`
+`87938497338ec46f0d8ff68b8d3203d4d3846fd0bd4b4037bfce020a737d7bda` and
+`config.json` `7c7b7e9ebf9ae653091d85d3df3b6fe0c3c20b633a3d789b0431d01c372c17cd`
+for all three; the signals file also reads the four golden files listed under
+"Golden files". `signals.safetensors` holds the ReLU fit to the goldens that
+the activation section reports (0.0254 largest, 0.0012 mean); the script stops
+if it does not get it.
+
+## Deviations from the published reference behavior
+
+"Published" means Rayline's release files and the two repositories
+`vllm-arc` and `rayline-cli`. Every deviation is listed here when it is made,
+and each part's report repeats the new ones. State as of 2026-12-15.
+
+| What | Published | rustile | State |
+|---|---|---|---|
+| Rotary range | pairs 16 to 24 (positions factor 4) | pairs 14 to 22 until `fd0814b` | Fixed, issue #30 |
+| The Python reference | Rayline's vLLM fork, BF16 | `transformers` 5.26.0 in F32 on the CPU, its rotary table replaced by Rayline's | Intended |
+| Precision | BF16 engine | F32 activations, BF16 weights | Intended; BF16 is not reproduced bit for bit |
+| Input | a request, rendered and tokenized | token ids; no rendering, no tokenizer | Intended |
+| Length | `decisions_context_tokens` 32,768 (question head manifest) | 64 tokens | Open, issue #26 |
+| Images | supported (vision tower) | not supported | Out of scope |
+| Signal activation | not stated (the release has the heads' tensors, not the function between their layers) | ReLU, **inferred** from the closest of 11 candidates to the 26 published results (`tools/signal_activation.py`) | Open: not confirmed by Rayline; the fit to the goldens is not independent of the choice |
+| Signal output | probabilities, thresholds, `present`, `unknown` | probabilities only (`arcmodel::signals`) | Intended for now |
+| Upper layers, routing | in the release | not run yet | Milestone 2, in progress |
 
 ## Open questions
 

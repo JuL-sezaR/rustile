@@ -109,6 +109,11 @@ From `config.json` (`model_type: qwen3_5`, architecture
   block. Each is a standardization (`mean`, `scale`), two linear layers
   (1024 → 256 → classes) and a Platt map. The activation between the two
   layers is not named anywhere in the release.
+  *Update 2026-12-15:* still true of every file read since (the release, the
+  `vllm-arc` and `rayline-cli` repositories at the commits below, the
+  technical report). It can be inferred from the 54 signal goldens; that is
+  Milestone 2 part 2, and it will be written down as "inferred", not
+  "published".
 - The question head runs all 24 layers and scores options with a bilinear
   pointer head.
 
@@ -162,6 +167,29 @@ custom work the plan says to stop for.
   tokenize it to confirm), so something is probably added. The
   public `vllm-arc` plugin has the model classes and the stage-one head only;
   its README says signals, the question head and serving are not included.
+  *Update 2026-12-15:* the rendering is published after all, and more:
+  - `rayline-ai/rayline-cli` at `7096ee7537069b784411550864af9f705452343f`,
+    crate `crates/rayline-arc-input` (Apache-2.0), renders a request to tokens
+    (`canonical_v2` only). Its fixture
+    `tests/fixtures/arc-1.0-20261111-goldens.jsonl` holds the **token ids and
+    readout offsets of every public golden request**. So the signal goldens
+    can be checked without a rendering of our own; rustile takes token ids and
+    offsets and renders nothing.
+  - `rayline-ai/vllm-arc` at `a7128a15904a123a61af337d2f88a9e608735f03` has
+    ARC's real rotary frequencies (`docs/vllm-internals.md` section 1 and
+    `FORK_YARN_INV_FREQ`). They showed that the YaRN range used so far was
+    `transformers`' and not ARC's (issue #30; see
+    [arc-forward.md](design/arc-forward.md), "Rotary range").
+  - Hugging Face `rayline-ai/ARC-1.0` at
+    `3b581eac6613d0bc680d28059bd643dbbd3d8304`: `provenance.json` has the
+    heads' class order, and `question_head/qh4in-full-e3/manifest.json` the
+    question head's formula, prompt template and temperatures. No public
+    goldens for the question head were found.
+  - Of the 54 signal goldens, 28 have empty `scopes`; 26 carry probabilities.
+    They were made by a BF16 engine, so they can only check to BF16 noise.
+  - The technical report (`static.rayline.ai/rayline/reports/arc/latest`, 23
+    pages): a text search found nothing on the activation, the rotary range
+    or the pointer formula.
 - **A Python reference is the workable check.** `transformers` has a
   `qwen3_5` model. Feeding it the same token ids, with ARC's RoPE setting,
   and saving the hidden state after every layer gives a layer-by-layer
