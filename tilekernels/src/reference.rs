@@ -75,6 +75,39 @@ pub fn add(a: &[f64], b: &[f64]) -> Vec<f64> {
     zip_map(a, b, |a, b| a + b)
 }
 
+/// `y[i] = max(x[i], 0)`. A NaN stays NaN (unlike `f64::max`, which would
+/// return 0): the kernel must not hide a bad value either.
+pub fn relu(x: &[f64]) -> Vec<f64> {
+    x.iter().map(|&v| if v <= 0.0 { 0.0 } else { v }).collect()
+}
+
+/// `y[i][j] = (x[i][j] - mean[j]) / scale[j]`: a standardization with one mean
+/// and one scale per column. A zero scale gives infinity or NaN, as in the
+/// kernel.
+pub fn standardize(x: &[f64], mean: &[f64], scale: &[f64], rows: usize, cols: usize) -> Vec<f64> {
+    assert_eq!(x.len(), rows * cols, "x is not rows × cols");
+    assert_eq!(
+        mean.len(),
+        cols,
+        "mean does not have one element per column"
+    );
+    assert_eq!(
+        scale.len(),
+        cols,
+        "scale does not have one element per column"
+    );
+    let mut y = vec![0.0; x.len()];
+    for (src, dst) in x
+        .chunks_exact(cols.max(1))
+        .zip(y.chunks_exact_mut(cols.max(1)))
+    {
+        for (((d, &v), &m), &s) in dst.iter_mut().zip(src).zip(mean).zip(scale) {
+            *d = (v - m) / s;
+        }
+    }
+    y
+}
+
 /// [`rmsnorm`] with the gain `1 + w`.
 pub fn rmsnorm_zero_centered(x: &[f64], w: &[f64], rows: usize, cols: usize, eps: f64) -> Vec<f64> {
     let gain: Vec<f64> = w.iter().map(|w| 1.0 + w).collect();
@@ -364,6 +397,38 @@ mod tests {
     #[test]
     fn add_is_elementwise() {
         close(&add(&[1.0, -2.0], &[0.5, 2.0]), &[1.5, 0.0], 0.0);
+    }
+
+    #[test]
+    fn relu_zeroes_what_is_not_positive_and_keeps_infinity() {
+        let y = relu(&[-3.0, -0.0, 0.0, 2.5, f64::INFINITY, f64::NEG_INFINITY]);
+        assert_eq!(y, [0.0, 0.0, 0.0, 2.5, f64::INFINITY, 0.0]);
+    }
+
+    #[test]
+    fn relu_keeps_nan_where_f64_max_would_hide_it() {
+        assert!(relu(&[f64::NAN])[0].is_nan());
+        assert_eq!(f64::NAN.max(0.0), 0.0, "this is what the reference avoids");
+    }
+
+    #[test]
+    fn standardize_subtracts_each_columns_mean_and_divides_by_its_scale() {
+        let x = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let y = standardize(&x, &[1.0, 2.0, 3.0], &[1.0, 2.0, 4.0], 2, 3);
+        close(&y, &[0.0, 0.0, 0.0, 3.0, 1.5, 0.75], 0.0);
+    }
+
+    #[test]
+    fn standardize_with_a_zero_scale_is_not_finite() {
+        let y = standardize(&[1.0, 2.0], &[0.0, 2.0], &[0.0, 0.0], 1, 2);
+        assert_eq!(y[0], f64::INFINITY);
+        assert!(y[1].is_nan());
+    }
+
+    #[test]
+    #[should_panic(expected = "mean does not have one element per column")]
+    fn standardize_panics_on_a_mean_of_the_wrong_length() {
+        standardize(&[1.0, 2.0], &[0.0], &[1.0, 1.0], 1, 2);
     }
 
     #[test]
