@@ -2011,3 +2011,96 @@ fn free_victim_slack_is_ignored_without_lookahead() {
     assert!(m.is_resident(b));
     assert_eq!(m.stats().free_victims_chosen, 0);
 }
+
+// Issue #8.
+
+#[test]
+fn a_full_trace_counts_new_events_and_keeps_old_indexes() {
+    assert_eq!(
+        Config::new(BYTES, Policy::EvictLru).trace_capacity,
+        1_000_000
+    );
+    let mut m = Manager::new(Config {
+        trace_capacity: 3,
+        ..Config::new(3 * BYTES, Policy::EvictLru)
+    });
+    let seen = |m: &Manager| -> Vec<(EventKind, u64)> {
+        let events = m.trace().events().iter();
+        events.map(|e| (e.kind, e.start_us)).collect()
+    };
+    m.register(tensor(0.0), Hint::Evictable).unwrap();
+    assert_eq!(m.trace().dropped(), 0);
+    let first = seen(&m);
+    assert_eq!(first.len(), 2, "the new total and the admission");
+    for v in 1..3 {
+        m.register(tensor(v as f32), Hint::Evictable).unwrap();
+    }
+    // Three admissions make six events and a pressure one.
+    let full = seen(&m);
+    assert_eq!(full.len(), 3);
+    assert_eq!(full[..2], first[..]);
+    assert_eq!(m.trace().dropped(), 4);
+    assert_eq!(m.trace().to_chrome_json().matches("\"ph\"").count(), 3);
+
+    m.clear_trace();
+    assert!(m.trace().events().is_empty());
+    assert_eq!(m.trace().dropped(), 0);
+    m.register(tensor(3.0), Hint::Evictable).unwrap();
+    assert_eq!(m.trace().events().len(), 3, "it records again");
+    assert!(m.trace().dropped() > 0);
+}
+
+#[test]
+fn a_rebuilt_tensor_of_another_shape_is_refused() {
+    // More elements, and as many elements in another shape.
+    for shape in [&[2 * N][..], &[32, 32]] {
+        let mut m = manager(Policy::EvictLru);
+        let a = m
+            .register_reconstructible(tensor(5.0), Hint::Evictable, move || {
+                let len = shape.iter().product();
+                let t = api::full(5.0f32, &[len]).sync()?;
+                t.reshape(shape)
+            })
+            .unwrap();
+        let b = m.register(tensor(1.0), Hint::Evictable).unwrap();
+        m.register(tensor(2.0), Hint::Evictable).unwrap();
+        m.register(tensor(3.0), Hint::Evictable).unwrap(); // evicts a
+        assert!(!m.is_resident(a));
+        m.unregister::<f32>(b).unwrap(); // room, so that nothing is evicted
+        let before = m.stats();
+
+        for attempt in 0..2 {
+            let err = m.ensure_resident(&[a]).unwrap_err();
+            assert!(
+                matches!(err, TierError::InvalidArgument(_)),
+                "{shape:?} {attempt}: {err}"
+            );
+            assert!(!m.is_resident(a), "{shape:?}: it stays evicted");
+            assert_eq!(m.shape(a).unwrap(), &[N]);
+            let s = m.stats();
+            assert_eq!(s.resident_bytes, before.resident_bytes, "{shape:?}");
+            assert_eq!(s.reconstructions, 0, "{shape:?}");
+        }
+    }
+}
+
+#[test]
+fn write_behind_without_host_memory_is_counted() {
+    let mut m = Manager::new(Config {
+        prefetch_depth: 1,
+        host_limit_bytes: BYTES,
+        ..Config::new(2 * BYTES, Policy::EvictLru)
+    });
+    // `a` holds the only block the host limit allows.
+    let a = from_host(&mut m, 0.0);
+    let b = m.register(tensor(1.0), Hint::Evictable).unwrap();
+    let c = m.register(tensor(2.0), Hint::Evictable).unwrap();
+    m.expect_accesses(&[b, a]).unwrap();
+
+    // Prefetching `a` needs `c` out of the way, which needs a host block.
+    m.ensure_resident(&[b]).unwrap();
+    let s = m.stats();
+    assert_eq!(s.write_behind_skipped, 1);
+    assert_eq!((s.write_backs, s.prefetch_failures), (0, 0));
+    assert!(m.is_resident(c));
+}
