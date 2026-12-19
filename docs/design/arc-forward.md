@@ -278,7 +278,9 @@ d. **Verify and write in the design doc** before step 17, from the
   compared, against which reference and versions, the errors per layer type,
   the date, the GPU), the new kernels in the `tilekernels` list, and
   Limitations (one tile per sequence; weights BF16, activations F32; the
-  heads and upper layers do not run yet; no timing).
+  heads and upper layers do not run yet; no timing). (As of 2026-12-07. The
+  signal heads and, with the upper layers, the question head run now: see
+  below.)
 - Site (`docs/site/index.html`, copy only, same markup): the Milestone 2
   rows, the kernel list, the crate list, Limitations. Same checks as last
   time (the detector before and after, the same findings).
@@ -614,7 +616,7 @@ Branch `arc-long-sequences`, issue #26.
 blocks of at most 64 tokens; how each does it is in
 [kernels.md](kernels.md), "Sequence lengths". `arcmodel::MAX_TOKENS` is
 `tiles::MAX_SEQUENCE`, 512 (was 64). `rope::cos_sin` returns a `Result`,
-since a longer table can overflow.
+since it is public and takes any length.
 
 Also from #26, neither meant to change a result: `trunk` builds the rotary
 tables once per pass instead of once per full attention layer, and
@@ -753,6 +755,34 @@ layers 12 to 23; `round.input` (F32) and `round.bf16`, 41 roundings from
 `torch`: ties both ways, subnormals, the largest finite values, infinities and
 NaN.
 
+### In Rust (2026-12-20)
+
+`arcmodel::question(mgr, arc, &Question { ids, options, kind })`
+(`arcmodel/src/question.rs`) declares its own access order (the embedding
+table, layers 0 to 23, the final norm, the pointer's three tensors), runs the
+trunk's part up to layer 11's output before the norm, layers 12 to 23 on it,
+the norm, and `gather`s the query row and the option rows for the pointer. The
+dot products, the scale and the softmax are on the host in F64. It takes token
+ids and offsets; it does not render. Each question runs all 24 layers again.
+
+`arcmodel/tests/question.rs` (ignored, real files; `ARC_DIR` and
+`ARC_QUESTION`) checks each upper layer on the reference's input and all 24
+chained from the ids (row 1, 69 tokens), the 12 rows end to end, and a 600 MiB
+budget against room for everything. The largest errors: upper layers 1.4e-6 and
+the chain 1.3e-6 relative; logits 4.5e-6 relative per logit, probabilities
+1.1e-6 absolute, the same top option in 12 of 12 (limits 1e-4); the same bits at
+600 MiB. The raw output is in
+[../benchmarks/reference/2026-12-20-question-tests.txt](../benchmarks/reference/2026-12-20-question-tests.txt).
+
+**Not checked.** Upper layers one by one at any length but 69 tokens, and no
+intermediate inside them. Real weights with more than 3 options (10 and 64 are
+only checked to be accepted). The manifest's `base_model.trunk_lower_digest`,
+which covers the embedding table, layers 0 to 11 and the final norm, could not
+be reproduced (the manifest names a `lower_digest` but does not say how it
+computes), so whether the release's trunk is the one the head was trained on is
+unchecked. Nothing was timed: `arcmodel/examples/questionbench.rs` exists and
+has not been run as a benchmark.
+
 ## Reference files
 
 Kept in `~/models/arc-ref/`, not in the repository. A reference is never
@@ -772,7 +802,7 @@ or another `torch` build may still differ in the last bits.
 | `trunk.safetensors` | `d50c4a1506ad27c24b4a71136aefbabe4b05d41f81a8271be427b3b6717114cf` | `8db66e8d5b3a928a32b259c7d7cf072aee9c7db8491e25966989eb116f9699f8` | 11,093,408 | `uv run tools/arc_reference.py ARC_DIR OUT` at `835fd6f` (2026-12-15); rotary: Rayline's table |
 | `signals.safetensors` | `1b5fba59c61b0c449ccbda066d7d8b0c7ba5a7cd860007604ac367c3a550b159` | `93c66246ba780182111ad8e5550f25b37bb23af1c8a7d5cbb1d3d48c14c62377` | 153,096 | `uv run tools/arc_reference.py --signals ~/models/arc-goldens ARC_DIR OUT` at `08f035b` (2026-12-15); 208 tensors: for each of the 26 rows `row{i}.ids`, `row{i}.norm`, and `row{i}.ours.<head>` and `row{i}.golden.<head>` for the three heads |
 | `long.safetensors` | `91db5c3fa82840154fa0b406b70c04fcd1c7de62ffbff6f89ddc1f457972f7e5` | `bfdca9422e3370d997218c8a26e297f09cda756f88ab17cb312a36aac92ea944` | 3,419,112 | `uv run tools/arc_reference.py --long ~/models/arc-goldens ARC_DIR OUT` at `7587427` (2026-12-19); 4 tensors: `ids` and the whole final `norm` for `turns` (the golden `synthetic-turns-3:6`, 321 tokens) and `repeated` (the 23 ids repeated to 512) |
-| `question.safetensors` | `afb09bda2da1e8c0367f1f7232ad14b131ee6b9dec2d083fd71148ecb77e72c7` | `58630fa44236f2bf6ce19da06d6aa0ca4a134bb5494e29b932cc56b5fdd31f09` | 6,809,062 | `uv run tools/arc_reference.py --question GOLDENS_DIR TOKENIZER ARC_DIR OUT` at `8d20dc3` on `reference-question` (2026-12-19); see "The question head" |
+| `question.safetensors` | `afb09bda2da1e8c0367f1f7232ad14b131ee6b9dec2d083fd71148ecb77e72c7` | `58630fa44236f2bf6ce19da06d6aa0ca4a134bb5494e29b932cc56b5fdd31f09` | 6,809,062 | `uv run tools/arc_reference.py --question GOLDENS_DIR TOKENIZER ARC_DIR OUT` at `603561b` (2026-12-19); see "The question head" |
 | `trunk-14-22.safetensors` | `501fd4e224040b34d294acd316d21d3f4a431880a3a3ca9fa875ba4ea7d0b22e` | not computed (made before the data hash existed) | 11,093,328 | the same script at `f3d970a` (2026-12-07); rotary: `transformers`' own (pairs 14 to 22). Wrong for ARC; kept to show what the tests see |
 
 Inputs (sha256): `model.safetensors`
@@ -797,12 +827,17 @@ and each part's report repeats the new ones. State as of 2026-12-20.
 | Rotary range | pairs 16 to 24 (positions factor 4) | pairs 14 to 22 until `fd0814b` | Fixed, issue #30 |
 | The Python reference | Rayline's vLLM fork, BF16 | `transformers` 5.26.0 in F32 on the CPU, its rotary table replaced by Rayline's | Intended |
 | Precision | BF16 engine | F32 activations, BF16 weights | Intended; BF16 is not reproduced bit for bit |
-| Input | a request, rendered and tokenized | token ids; no rendering, no tokenizer | Intended |
-| Length | `decisions_context_tokens` 32,768 (question head manifest) | 512 tokens | Open: nothing over 512 has been run. #26 raised the limit from 64, see "Long sequences" |
+| Input | a request, rendered and tokenized | token ids, and for a question each option's offset; no rendering, no tokenizer | Intended |
+| Length | `decisions_context_tokens` 32,768 (question head manifest) | 512 tokens | Open: nothing over 512 has been run ([#34](https://github.com/JuL-sezaR/rustile/issues/34)). #26 raised the limit from 64, see "Long sequences" |
 | Images | supported (vision tower) | not supported | Out of scope |
 | Signal activation | not stated (the release has the heads' tensors, not the function between their layers) | ReLU, **inferred** from the closest of 11 candidates to the 26 published results (`tools/signal_activation.py`) | Open: not confirmed by Rayline; the fit to the goldens is not independent of the choice |
 | Signal output | probabilities, thresholds, `present`, `unknown` | probabilities only (`arcmodel::signals`) | Intended for now |
-| Upper layers, routing | in the release | not run yet | Milestone 2, in progress |
+| Question suffix pieces | the manifest names `suffix_pieces`, which is not in the release | **assumed**: one piece for the opening, one per option line, one for the tail | Open: not confirmed. On the 12 reference rows, tokenizing in one piece gives the same ids |
+| `noul` option ids | not stated | **assumed**: `true` and `false` | Open: not confirmed |
+| Line breaks in the manifest | a backslash and an `n` in `user_open`, `option_line` and the prefix's role blocks; real newlines in `tail` | **assumed**: all are newlines | Open: not confirmed. Reading the opening literally moved probabilities by up to 0.048 |
+| Pointer arithmetic | logits in F32 (as the reference computes them) | dot products and scale on the host in F64 | Intended; with the hidden states' own differences, at most 4.5e-6 relative on the 12 rows |
+| Trunk under the question head | the manifest gives `trunk_lower_digest` of the trunk the head belongs to | the release's `model.safetensors` | Unchecked: the digest could not be reproduced |
+| Routing heads | in the release | loaded, not run | Out of scope so far |
 
 ## Open questions
 
