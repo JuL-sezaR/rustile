@@ -1,5 +1,5 @@
-//! Linear attention (layers 0 to 2, 4 to 6 and 8 to 10): a gated delta rule
-//! with 16 heads of 128, after a causal convolution of width 4.
+//! Linear attention (all but every fourth layer): a gated delta rule with 16
+//! heads of 128, after a causal convolution of width 4.
 
 use cutile::half::bf16;
 use cutile::prelude::*;
