@@ -23,7 +23,8 @@
 //! spread (issue #12). Three options of the latency mode help to find out why.
 //! `--order reverse` runs the cases, and the tiles of each linear case, last
 //! to first. `--rounds N` runs the whole list N times in one process, so a case
-//! can be compared with itself; only the first round's warmups compile.
+//! can be compared with itself. cutile caches kernels per process, so only the
+//! first round's warmups should compile; this has not been observed.
 //! `--clocks` prints the GPU's clocks, power, temperature and performance
 //! state from `nvidia-smi` before each case's warmup and after its result
 //! line. Those are samples between cases, not during them.
