@@ -1,4 +1,4 @@
-//! Full attention (layers 3, 7 and 11): 8 query heads over 2 key/value heads
+//! Full attention (every fourth layer): 8 query heads over 2 key/value heads
 //! of 256, norms on q and k, rotary positions and an output gate.
 
 use cutile::half::bf16;
