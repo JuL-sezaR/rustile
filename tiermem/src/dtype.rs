@@ -24,6 +24,8 @@ pub(crate) struct DTypeOps {
     pub elem_bytes: usize,
     /// The device address of the tensor's first element.
     pub device_ptr: fn(&Erased) -> sys::CUdeviceptr,
+    /// The tensor's shape.
+    pub shape: fn(&Erased) -> &[i32],
     /// A 1-D tensor of this many elements, **not initialized**.
     ///
     /// # Safety
@@ -45,6 +47,11 @@ pub(crate) fn ops<T: DType>() -> DTypeOps {
                 .expect("the entry holds a tensor of its own type")
                 .device_pointer()
                 .cu_deviceptr()
+        },
+        shape: |t| {
+            t.downcast_ref::<Tensor<T>>()
+                .expect("the entry holds a tensor of its own type")
+                .shape()
         },
         alloc: |ctx, elements| {
             // SAFETY: `execute` is given the context it will run on. The
