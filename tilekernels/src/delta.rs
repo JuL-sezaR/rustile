@@ -17,7 +17,7 @@ const CONV_COLUMNS: usize = 64;
 /// tokens before the first are zero. No bias.
 ///
 /// The whole sequence is in one tile: `tokens` is at most
-/// [`tiles::MAX_SEQUENCE`].
+/// [`tiles::SEQUENCE_TILE`].
 ///
 /// An `inf` or NaN in `x` reaches only its own channel, in the rows whose
 /// window holds it, and there the result is NaN (an `inf` does not stay
@@ -83,7 +83,7 @@ pub fn delta_decay(
 ///
 /// One block per head steps through the tokens. `head_dim` is a power of two
 /// up to [`tiles::MAX_DELTA_HEAD`] and `tokens` at most
-/// [`tiles::MAX_SEQUENCE`].
+/// [`tiles::SEQUENCE_TILE`].
 ///
 /// An `inf` or NaN in a token's `q` spoils that token's output for its head.
 /// One in `k` or `v` goes into the state and so into that token and every
