@@ -97,7 +97,7 @@ pub fn rotate_pairs(
 /// `softmax_j<=i(q_i · k_j / sqrt(head_dim)) @ v`.
 ///
 /// One block per query head holds the whole sequence in one tile, so
-/// `tokens` is at most [`tiles::MAX_SEQUENCE`]. `head_dim` is a power of two
+/// `tokens` is at most [`tiles::SEQUENCE_TILE`]. `head_dim` is a power of two
 /// up to [`tiles::MAX_HEAD`] and `heads` a multiple of `kv_heads`.
 ///
 /// An `inf` or NaN in a token's `q` spoils that token's row for its head. One
