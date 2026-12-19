@@ -867,10 +867,19 @@ BF16. None of them is timed.
 
 What this shows: each kernel agrees with a plain CPU loop in `f64` to within
 F32 rounding, on sizes below, at and above a tile. It says nothing about how
-fast they are. `grouped_causal_attention`, `causal_conv_silu` and
-`gated_delta` hold a whole sequence in one tile, so they stop at 64 tokens,
-the longest tile that has been compiled and tested. Heads stop at 256 wide in
-attention and 128 in `gated_delta`, for the same reason.
+fast they are.
+
+`grouped_causal_attention`, `causal_conv_silu` and `gated_delta` take 1 to 512
+tokens. Their tiles stay at most 64 tokens long, the longest that has been
+compiled and tested, so a longer sequence means more blocks or more loop
+rounds, not a larger tile (see "Sequence lengths" in
+[docs/design/kernels.md](docs/design/kernels.md)). Each of the three is tested
+against its reference at 1, 16, 17, 63, 64, 65, 66, 67, 100, 128, 129, 321 and
+512 tokens. **Attention's work grows with the square of the length**, since
+each query reads every key before it; the convolution's and the delta rule's
+grow in proportion to the length. That is how they are built, not a
+measurement. Heads stop at 256 wide in attention and 128 in `gated_delta`, the
+widest tiles tested.
 
 ## Running ARC 1.0's trunk
 
@@ -884,22 +893,27 @@ reaches it, and the order is given to the manager with `expect_accesses`.
 The reference is the same model in `transformers` 5.26.0 with `torch` 2.15.0,
 in F32 on the CPU, run on 23 fixed token ids by
 [`tools/arc_reference.py`](tools/arc_reference.py), which saves every layer's
-input, intermediates and output. It differs from stock `transformers` in one
+input, intermediates and output. For the longer checks it saves only the ids
+and the final norm, at 321 tokens (the longest golden request) and 512 (the 23
+ids repeated). It differs from stock `transformers` in one
 thing: the rotary frequencies are Rayline's published table for ARC (YaRN over
 pairs 16 to 24), not the 14 to 22 that `transformers` computes (see below).
 
 ```sh
 uv run tools/arc_reference.py ~/models/arc-1.0-20261111 ~/models/arc-ref/trunk.safetensors
+uv run tools/arc_reference.py --long ~/models/arc-goldens ~/models/arc-1.0-20261111 \
+  ~/models/arc-ref/long.safetensors
 ARC_DIR=$HOME/models/arc-1.0-20261111 ARC_REF=$HOME/models/arc-ref/trunk.safetensors \
+ARC_LONG=$HOME/models/arc-ref/long.safetensors \
   cargo test --release -p arcmodel --test trunk -- --ignored --nocapture --test-threads=1
 ```
 
-RTX 5080 Laptop, WSL2, 2026-12-15, commit `835fd6f` (the raw output is in
-[docs/benchmarks/reference/2026-12-15-trunk-tests-rotary-16-24.txt](docs/benchmarks/reference/2026-12-15-trunk-tests-rotary-16-24.txt)).
+RTX 5080 Laptop, WSL2, 2026-12-20, commit `7775e38` (the raw output is in
+[docs/benchmarks/reference/2026-12-20-trunk-tests-long-sequences.txt](docs/benchmarks/reference/2026-12-20-trunk-tests-long-sequences.txt)).
 Each error is the largest absolute difference over the largest magnitude in
 the reference tensor; each half and layer runs on the reference's own input.
-The table gives the worst layer of each kind, and
-[docs/design/arc-forward.md](docs/design/arc-forward.md) all twelve.
+The table gives the worst layer of each kind at 23 tokens; the raw output has all
+twelve.
 
 | Layers | Mixer half | MLP half | Whole layer |
 |---|---|---|---|
@@ -910,16 +924,21 @@ The table gives the worst layer of each kind, and
 |---|---|
 | Intermediates inside layers 0 and 3 | within 2.0e-6 |
 | Embedding rows | bit for bit |
-| 64 tokens (the 23, then repeats of them), first 23 rows | 6.6e-7 |
-| Token ids through the final norm, chained | 7.0e-7 (2.9e-5 absolute) |
-| 768 MiB budget against room for everything | bit for bit, on two requests in a row |
-| At 768 MiB, after both requests | 66 evictions (66 clean), 226 reloads, 1,717,979,264 bytes to the device, 0 to the host, peak resident 803,932,736 bytes |
+| 512 tokens (the 23, then repeats of them), first 23 rows against the 23-token reference | 9.3e-7 |
+| Final norm at 321 tokens, every row | 3.3e-6 (1.5e-4 absolute) |
+| Final norm at 512 tokens, every row | 3.2e-6 (1.4e-4 absolute) |
+| Token ids through the final norm, chained (23 tokens) | 8.8e-7 (3.6e-5 absolute) |
+| `trunk` against its layers run one by one, 65 tokens | bit for bit |
+| 768 MiB budget against room for everything, 23 and 512 tokens | bit for bit, on two requests in a row |
+| At 768 MiB, after both requests, the same at both lengths | 66 evictions (66 clean), 226 reloads, 1,717,979,264 bytes to the device, 0 to the host, peak resident 803,932,736 bytes |
 
 What this shows:
 
 - **The trunk computes what `transformers` computes with ARC's rotary
-  frequencies**, for this input, to within F32 rounding. The limit set before
-  the run was 1e-4; the worst layer is more than 70 times under it.
+  frequencies**, for these inputs, to within F32 rounding. The limit was set
+  at 1e-4 before the first run; the worst layer is more than 70 times under it,
+  and the two long sequences 30 times. At 321 and 512 tokens only the final
+  norm was compared, not each layer or intermediate.
 - **Evicting does not change the answer.** At 768 MiB the embedding table
   and the lower layers do not fit together, so tensors are dropped and copied
   in again between and during requests, and the output has the same bits.
@@ -946,7 +965,8 @@ show is that they notice the range: against the old 14-to-22 reference the new
 code fails the rotary-table test (1.3e-5 against a limit of 2e-6) and the
 full-attention step test (`q_rope`, 5.2e-4 against 1e-4), but not the chained
 check, which moves by 1.8e-5 and stays under its limit. At 23 tokens only
-those two tests see it.
+those two tests see it. The 321-token check, added on 2026-12-19, sees it
+too: with the old range it fails (4.6e-4 against 1e-4).
 
 ### The signal heads
 
@@ -975,23 +995,22 @@ ARC_DIR=$HOME/models/arc-1.0-20261111 ARC_SIGNALS=$HOME/models/arc-ref/signals.s
   cargo test --release -p arcmodel --test signals -- --ignored --nocapture --test-threads=1
 ```
 
-RTX 5080 Laptop, WSL2, 2026-12-15, commit `6b950f7` (raw output in
-[docs/benchmarks/reference/2026-12-15-signals-test.txt](docs/benchmarks/reference/2026-12-15-signals-test.txt)).
-The test runs the trunk and the heads on the 20 of the 26 published requests
-that have at most 64 tokens (the other six have 66 to 274), starting from their
-token ids, and compares 600 probabilities:
+RTX 5080 Laptop, WSL2, 2026-12-20, commit `7775e38` (raw output in
+[docs/benchmarks/reference/2026-12-20-signals-test-26-requests.txt](docs/benchmarks/reference/2026-12-20-signals-test-26-requests.txt)).
+The test runs the trunk and the heads on all 26 published requests (23 to 274
+tokens), starting from their token ids, and compares 780 probabilities:
 
 | Check | Result | Limit |
 |---|---|---|
-| Trunk's last row against `transformers` | within 2.1e-6, relative | 1e-4 |
-| Heads against the reference's own heads (F64, ReLU) | largest difference 2.9e-6 | 1e-4 |
+| Trunk's last row against `transformers` | within 2.9e-6, relative | 1e-4 |
+| Heads against the reference's own heads (F64, ReLU) | largest difference 3.5e-6 | 1e-4 |
 | Heads against Rayline's published probabilities | largest 0.0254, mean 0.0012 | 0.04, 0.003 |
-| Most likely class of each head against the published one | 60 of 60 | none |
+| Most likely class of each head against the published one | 78 of 78 | none |
 
 What this shows:
 
 - **The code computes the formula.** It agrees with the same formula in F64 on
-  `transformers`' trunk output to 2.9e-6.
+  `transformers`' trunk output to 3.5e-6.
 - **It stays close to Rayline's numbers.** The published probabilities come from
   a BF16 engine; in `tools/signal_activation.py`, the same heads in F32 and in
   BF16 differ from each other by 0.0256 at most (mean 0.0012), the same size as
@@ -1003,7 +1022,6 @@ What this does not show:
 - **That ReLU is what Rayline uses.** It was chosen with the same published
   numbers the test compares to, so a good fit here is the inference agreeing
   with itself.
-- **Anything about requests over 64 tokens**: six of the 26 are not run.
 - **Speed.** Nothing here is timed.
 
 ### ARC's trunk under a budget (trunk only)
@@ -1106,8 +1124,10 @@ What this does not show:
   across requests, or to avoid moving the table whole, is a product change to judge,
   not something this table decided.
 - **Anything about longer sequences.** 64 tokens is a short request; the compute that
-  a copy can overlap with probably grows with the length, but that is not measured. To be run again with `--tokens 512`
-  after sequences over 64 tokens work.
+  a copy can overlap with probably grows with the length, but that is not measured. Sequences of up to 512
+  tokens now run, so `--tokens 512` can be tried; it has not been.
+- **Anything about the kernels as they are now.** These runs are from before the attention, convolution and
+  delta-rule kernels were changed for longer sequences (2026-12-19); they were not repeated.
 - **A whole-model number.** Neither series runs the vision tower, the upper layers
   or the heads.
 - **A comparison with another implementation.** One machine, one GPU, a laptop.
@@ -1138,7 +1158,7 @@ What this does not show:
 - ARC's embedding table (485 MiB) moves as a whole, although a request reads
   a few of its rows.
 - The places where the trunk and the signal heads depart from what Rayline
-  publishes (F32 activations, token ids instead of requests, the 64-token
+  publishes (F32 activations, token ids instead of requests, the 512-token
   limit, the inferred activation, and the rotary range until 2026-12-15) are
   listed in [docs/design/arc-forward.md](docs/design/arc-forward.md),
   "Deviations from the published reference behavior".
@@ -1194,9 +1214,13 @@ What this does not show:
   convolution). `causal_conv_silu` and the `v` input of
   `grouped_causal_attention` turn an `inf` into NaN, not `inf`: they take a
   second matrix product on a flag of where the bad values are, because
-  `0 * inf` is NaN. Checked with one bad element, `inf` or NaN, in token 3 and
-  in the last of 8 tokens (`tilekernels/tests/delta.rs` and `attention.rs`),
-  and a finite 3e38 in the last token; not checked at other lengths.
+  `0 * inf` is NaN. Checked with one bad element at a time, `inf` or NaN, in
+  `tilekernels/tests/delta.rs` and `attention.rs`: all three kernels at 8
+  tokens; at 129 tokens, attention with it in token 3, 70 or 128, the
+  convolution in token 62 (read across a block boundary) and the delta rule in
+  a key at token 70. A very large finite value (3e38) in the convolution input
+  or in attention's `v` is not taken for a bad one. Other lengths were not
+  checked with bad values.
 - The F32 linear layer reaches 1.8 TFLOP/s against about 26 for BF16 input
   on the same shape.
 - The linear layer pads a short input to a 16-row tile, so `m = 1` uses a
@@ -1218,17 +1242,19 @@ What this does not show:
   (upper layers and pointer), the vision tower and the routing heads load but
   do not run. The signal heads' activation (ReLU) is inferred from the
   published results, not published.
-- The trunk takes one sequence of 1 to 64 token ids, with no batching and no
-  KV cache. There is no tokenizer. Attention, the convolution and the delta
-  rule hold the sequence in one tile; a run that included 100 and 512 tokens
-  used all of a 31 GiB machine's memory while compiling, and which kernel and
-  length did it is not established.
+- The trunk takes one sequence of 1 to 512 token ids, with no batching and no
+  KV cache. There is no tokenizer. Rayline's published limit is 32,768; nothing
+  over 512 has been run.
+- Full attention (layers 3, 7 and 11) reads every earlier token for every
+  token, so its work grows with the square of the sequence length.
 - The trunk keeps ARC's weights in BF16 (two small tensors per linear
   attention layer are F32) and computes activations in F32. It was compared
-  with an F32 reference on one 23-token input, not with a BF16 run.
+  with an F32 reference on inputs of 23, 321 and 512 tokens (layer by layer
+  only at 23), not with a BF16 run.
 - The trunk is timed only under a budget, at 64 tokens, and only the trunk (see
-  "ARC's trunk under a budget"). It launches one kernel per step and waits for
-  each, and has not been tuned.
+  "ARC's trunk under a budget"). Those runs are from before the kernels were
+  changed for longer sequences and have not been repeated. It launches one
+  kernel per step and waits for each, and has not been tuned.
 
 ## Building
 
