@@ -158,7 +158,7 @@ QUESTIONS = (
 )
 # The upper layers' tensors that stay F32 when the others are rounded to BF16:
 # the two kinds that model.safetensors itself holds in F32. `weights::arc::load`
-# does no rounding yet; when it does (step B2), it must keep the same ones.
+# keeps the same ones (UPPER_F32 in weights/src/arc.rs).
 KEPT_F32 = ("linear_attn.A_log", "linear_attn.norm.weight")
 # The gate for running the upper layers in BF16: the largest change of a
 # probability, with no change of a top option.
