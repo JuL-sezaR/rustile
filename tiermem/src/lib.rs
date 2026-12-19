@@ -25,6 +25,7 @@ mod copy;
 mod dtype;
 mod error;
 mod host;
+mod host_rows;
 mod trace;
 
 pub use error::{EntrySnapshot, Snapshot, TierError};
