@@ -22,6 +22,11 @@ pub const IDS: [i32; 23] = [
     248319, 0, 4096, 65535, 12345,
 ];
 
+/// [`IDS`] over and over, `len` of them.
+pub fn ids_repeated(len: usize) -> Vec<i32> {
+    IDS.iter().copied().cycle().take(len).collect()
+}
+
 /// Room for every tensor of the three files.
 pub const EVERYTHING: usize = 4 << 30;
 
@@ -84,6 +89,14 @@ impl Reference {
             .0
             .iter()
             .map(|&b| i64::from_le_bytes(b))
+            .collect()
+    }
+
+    /// An I64 tensor's values as token ids.
+    pub fn token_ids(&mut self, name: &str) -> Vec<i32> {
+        self.i64s(name)
+            .into_iter()
+            .map(|id| i32::try_from(id).expect("a token id"))
             .collect()
     }
 
