@@ -1,10 +1,11 @@
-//! ARC 1.0's shared trunk (the text path of decoder layers 0 to 11) on
-//! tensors a [`tiermem::Manager`] holds. The design, the formulas and their
+//! ARC 1.0's text path on tensors a [`tiermem::Manager`] holds: the shared
+//! trunk (decoder layers 0 to 11 and the final norm), and the single layers of
+//! the question head above it (12 to 23). The design, the formulas and their
 //! sources are in `docs/design/arc-forward.md`.
 //!
-//! Weights stay in their stored types (BF16, two F32 tensors) under the
-//! manager's budget. Activations are F32 and are ordinary cutile
-//! allocations, outside the budget.
+//! Weights stay in the types `weights::arc::load` gave them (BF16, and two F32
+//! tensors in each linear attention layer) under the manager's budget.
+//! Activations are F32 and are ordinary cutile allocations, outside the budget.
 
 mod attention;
 mod linear_attention;
@@ -24,10 +25,13 @@ use std::fmt;
 use cutile::prelude::Tensor;
 use tiermem::{TensorId, TierError};
 use tilekernels::{KernelError, tiles};
-use weights::arc::{ArcWeights, MODEL};
+use weights::arc::{ArcWeights, MODEL, UPPER};
 
 /// Decoder layers in the trunk.
 pub const LAYERS: usize = 12;
+/// Decoder layers of the whole model: the question head's run the upper ones,
+/// [`LAYERS`] to `DEPTH - 1`, on top of the trunk's.
+pub const DEPTH: usize = 24;
 /// The width of a hidden state.
 pub const HIDDEN: usize = 1024;
 /// The longest sequence the model takes, the one its kernels take: [`trunk`],
@@ -88,13 +92,27 @@ impl From<cutile::prelude::DeviceError> for ModelError {
     }
 }
 
+/// The id of the tensor `name` of `file`, one of the loaded files.
+fn find(arc: &ArcWeights, file: &str, name: String) -> Result<TensorId, ModelError> {
+    arc.find(file, &name)
+        .and_then(|t| t.id)
+        .ok_or(ModelError::Missing(name))
+}
+
 /// The id of a tensor of the model file, by its name below
 /// `model.language_model.`.
 pub(crate) fn weight(arc: &ArcWeights, name: &str) -> Result<TensorId, ModelError> {
-    let full = format!("{PREFIX}{name}");
-    arc.find(MODEL, &full)
-        .and_then(|t| t.id)
-        .ok_or(ModelError::Missing(full))
+    find(arc, MODEL, format!("{PREFIX}{name}"))
+}
+
+/// The file that holds decoder layer `layer`, and the name there of its tensor
+/// `name`: the upper layers' names have no prefix.
+fn layer_tensor(layer: usize, name: &str) -> (&'static str, String) {
+    if layer < LAYERS {
+        (MODEL, format!("{PREFIX}layers.{layer}.{name}"))
+    } else {
+        (UPPER, format!("layers.{layer}.{name}"))
+    }
 }
 
 /// The id of a tensor of decoder layer `layer`, by its name within it.
@@ -103,20 +121,21 @@ pub(crate) fn layer_weight(
     layer: usize,
     name: &str,
 ) -> Result<TensorId, ModelError> {
-    weight(arc, &format!("layers.{layer}.{name}"))
+    let (file, full) = layer_tensor(layer, name);
+    find(arc, file, full)
 }
 
-/// Checks that `layer` is one of the trunk's and `shape` is
+/// Checks that `layer` is one of ARC's and `shape` is
 /// `[tokens, HIDDEN]` with at most `max_tokens` tokens.
 pub(crate) fn check_hidden(
     layer: usize,
     shape: &[i32],
     max_tokens: usize,
 ) -> Result<(), ModelError> {
-    if layer >= LAYERS {
+    if layer >= DEPTH {
         return Err(ModelError::Input(format!(
-            "the trunk has layers 0 to {}, not {layer}",
-            LAYERS - 1
+            "ARC has layers 0 to {}, not {layer}",
+            DEPTH - 1
         )));
     }
     match shape {
@@ -170,9 +189,30 @@ mod tests {
     }
 
     #[test]
-    fn a_layer_past_the_trunk_is_refused() {
-        let why = refused(LAYERS, &[1, H], MAX_TOKENS).expect("layer 12");
-        assert!(why.contains("layers 0 to 11"), "{why}");
+    fn the_upper_layers_are_accepted() {
+        assert_eq!((LAYERS, DEPTH), (12, 24));
+        for layer in [LAYERS, DEPTH - 1] {
+            assert_eq!(refused(layer, &[1, H], MAX_TOKENS), None, "{layer}");
+        }
+    }
+
+    #[test]
+    fn a_layer_past_arc_is_refused_and_the_message_names_the_range() {
+        let why = refused(DEPTH, &[1, H], MAX_TOKENS).expect("layer 24");
+        assert!(why.contains("ARC has layers 0 to 23, not 24"), "{why}");
+    }
+
+    #[test]
+    fn a_layers_weights_are_looked_up_in_the_file_that_holds_it() {
+        let lower = |i: usize| format!("model.language_model.layers.{i}.mlp.up_proj.weight");
+        for i in [0, LAYERS - 1] {
+            assert_eq!(layer_tensor(i, "mlp.up_proj.weight"), (MODEL, lower(i)));
+        }
+        // The upper file's names have no prefix.
+        for i in [LAYERS, DEPTH - 1] {
+            let name = format!("layers.{i}.mlp.up_proj.weight");
+            assert_eq!(layer_tensor(i, "mlp.up_proj.weight"), (UPPER, name));
+        }
     }
 
     #[test]

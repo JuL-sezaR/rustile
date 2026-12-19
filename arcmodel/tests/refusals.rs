@@ -2,7 +2,7 @@
 //! a tensor to hand over) but no weight files: the weights are empty, so a
 //! call that got past its checks would fail with `ModelError::Missing`.
 
-use arcmodel::{HIDDEN, LAYERS, MAX_TOKENS, ModelError, layer, mixer, mlp, signals};
+use arcmodel::{DEPTH, HIDDEN, LAYERS, MAX_TOKENS, ModelError, layer, mixer, mlp, signals};
 use cutile::api;
 use cutile::prelude::DeviceOp;
 use tiermem::{Config, Manager, Policy};
@@ -44,11 +44,28 @@ fn the_mlp_half_has_no_sequence_limit_of_its_own() {
 }
 
 #[test]
-fn a_layer_past_the_trunk_is_refused_by_every_entry_point_before_using_a_weight() {
-    // Layer 12 is the question head's, which the trunk does not run.
+fn the_upper_layers_get_as_far_as_looking_for_their_weights() {
     let (mut m, arc) = empty();
     let x = api::zeros::<f32>(&[1, HIDDEN]).sync().expect("allocate");
-    for past in [LAYERS, LAYERS + 12, usize::MAX] {
+    let missing = |out: Result<_, ModelError>| match out {
+        Err(ModelError::Missing(name)) => name,
+        other => panic!("not Missing: {other:?}"),
+    };
+    // The first and the last; 15 is a full attention layer too.
+    for i in [LAYERS, DEPTH - 1] {
+        let first = format!("layers.{i}.input_layernorm.weight");
+        assert_eq!(missing(layer(&mut m, &arc, i, &x)), first);
+        assert_eq!(missing(mixer(&mut m, &arc, i, &x)), first);
+        let norm = format!("layers.{i}.post_attention_layernorm.weight");
+        assert_eq!(missing(mlp(&mut m, &arc, i, &x)), norm);
+    }
+}
+
+#[test]
+fn a_layer_past_arc_is_refused_by_every_entry_point_before_using_a_weight() {
+    let (mut m, arc) = empty();
+    let x = api::zeros::<f32>(&[1, HIDDEN]).sync().expect("allocate");
+    for past in [DEPTH, DEPTH + 12, usize::MAX] {
         let layer = layer(&mut m, &arc, past, &x);
         assert!(
             matches!(layer, Err(ModelError::Input(_))),
