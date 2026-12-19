@@ -192,6 +192,12 @@ fn the_delta_rule_over_65_tokens_in_two_small_heads() {
 }
 
 #[test]
+fn the_delta_rule_over_several_blocks_in_an_odd_number_of_heads_and_in_one() {
+    check_delta(129, 3, 16);
+    check_delta(130, 1, 16);
+}
+
+#[test]
 fn the_first_rows_of_a_longer_delta_run_are_those_of_the_shorter_run_bit_for_bit() {
     let (long, short, heads, dim) = (129, 64, 16, 128);
     let inputs = [1, 2, 3].map(|seed| values(long * heads * dim, seed, 1.0));
