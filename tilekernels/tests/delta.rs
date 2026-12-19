@@ -6,6 +6,7 @@ mod common;
 use common::{Reads, check_contained, dev, from_f32s, host, rnd, to_f64s, worst};
 use cutile::half::bf16;
 use cutile::prelude::*;
+use std::sync::{Mutex, PoisonError};
 use tilekernels::{KernelError, causal_conv_silu, delta_decay, gated_delta, reference, sigmoid};
 
 /// Fails unless every element is within `1e-5 + 1e-5 * |want|`.
@@ -116,6 +117,23 @@ fn the_decay_and_sigmoid_match_the_reference() {
     }
 }
 
+/// The gated delta rule, one launch at a time. The kernel is compiled again for
+/// each new mix of shapes and pointer alignment, and tests run in parallel, so
+/// without this several compiles of it run at once, each with its own `ptxas`.
+fn delta(
+    q: &Tensor<f32>,
+    k: &Tensor<f32>,
+    v: &Tensor<f32>,
+    decay: &Tensor<f32>,
+    beta: &Tensor<f32>,
+    dim: usize,
+) -> Tensor<f32> {
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    // A test that failed while holding the lock must not fail the others.
+    let _held = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    gated_delta(q, k, v, decay, beta, dim).expect("gated delta")
+}
+
 fn check_delta(tokens: usize, heads: usize, dim: usize) {
     let n = tokens * heads * dim;
     let (qs, ks, vs) = (values(n, 1, 1.0), values(n, 2, 1.0), values(n, 3, 1.0));
@@ -126,15 +144,14 @@ fn check_delta(tokens: usize, heads: usize, dim: usize) {
             .collect()
     };
     let (decay, beta) = (unit(4), unit(5));
-    let y = gated_delta(
+    let y = delta(
         &dev(qs.clone(), &[tokens, heads * dim]),
         &dev(ks.clone(), &[tokens, heads * dim]),
         &dev(vs.clone(), &[tokens, heads * dim]),
         &dev(decay.clone(), &[tokens, heads]),
         &dev(beta.clone(), &[tokens, heads]),
         dim,
-    )
-    .expect("gated delta");
+    );
     assert_eq!(y.shape(), [tokens as i32, (heads * dim) as i32]);
     let want = reference::gated_delta(
         &to_f64s(&qs),
@@ -215,8 +232,7 @@ fn the_first_rows_of_a_longer_delta_run_are_those_of_the_shorter_run_bit_for_bit
             )
         };
         let gate = |i: usize| dev(gates[i][..tokens * heads].to_vec(), &[tokens, heads]);
-        let y = gated_delta(&input(0), &input(1), &input(2), &gate(0), &gate(1), dim)
-            .expect("gated delta");
+        let y = delta(&input(0), &input(1), &input(2), &gate(0), &gate(1), dim);
         host(&y).into_iter().map(f32::to_bits).collect()
     };
     assert_eq!(run(long)[..short * heads * dim], run(short)[..]);
@@ -371,15 +387,14 @@ fn a_bad_value_in_the_delta_rule_reaches_only_the_tokens_that_read_it() {
                 let mut inputs = [values(n, 1, 1.0), values(n, 2, 1.0), values(n, 3, 1.0)];
                 inputs[which][bad_token * heads * dim + 3] = bad;
                 let tensor = |i: usize| dev(inputs[i].clone(), &[tokens, heads * dim]);
-                let y = gated_delta(
+                let y = delta(
                     &tensor(0),
                     &tensor(1),
                     &tensor(2),
                     &dev(decay.clone(), &[tokens, heads]),
                     &dev(beta.clone(), &[tokens, heads]),
                     dim,
-                )
-                .expect("gated delta");
+                );
                 let want = reference::gated_delta(
                     &to_f64s(&inputs[0]),
                     &to_f64s(&inputs[1]),
@@ -425,15 +440,14 @@ fn a_bad_key_in_the_second_block_of_the_delta_rule_spoils_the_rest_of_its_head()
     for bad in BAD {
         let mut ks = values(n, 2, 1.0);
         ks[bad_token * heads * dim + 3] = bad;
-        let y = gated_delta(
+        let y = delta(
             &dev(qs.clone(), &[tokens, heads * dim]),
             &dev(ks.clone(), &[tokens, heads * dim]),
             &dev(vs.clone(), &[tokens, heads * dim]),
             &dev(decay.clone(), &[tokens, heads]),
             &dev(beta.clone(), &[tokens, heads]),
             dim,
-        )
-        .expect("gated delta");
+        );
         let want = reference::gated_delta(
             &to_f64s(&qs),
             &to_f64s(&ks),
