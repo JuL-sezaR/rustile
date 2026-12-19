@@ -863,11 +863,11 @@ fn automatic_prefetch_starts_a_write_back_instead_of_waiting_for_one() {
 /// Sweeps six tensors through room for four, overwriting each one every time
 /// it is used, and checks that every tensor ends up with the last value
 /// written to it.
-fn dirty_sweep(copy_streams: usize) -> tiermem::Stats {
+fn dirty_sweep(policy: Policy, copy_streams: usize) -> tiermem::Stats {
     let mut m = Manager::new(Config {
         prefetch_depth: 1,
         copy_streams,
-        ..Config::new(4 * BIG, Policy::EvictLookahead)
+        ..Config::new(4 * BIG, policy)
     });
     let ids: Vec<_> = (0..6)
         .map(|v| {
@@ -907,14 +907,14 @@ fn dirty_sweep(copy_streams: usize) -> tiermem::Stats {
 
 #[test]
 fn written_tensors_survive_write_behind_and_prefetch_on_two_streams() {
-    let s = dirty_sweep(2);
+    let s = dirty_sweep(Policy::EvictLookahead, 2);
     assert!(s.write_backs > 0, "copies to the host were started ahead");
     assert!(s.prefetches > 0, "and reloads too");
 }
 
 #[test]
 fn written_tensors_survive_write_behind_and_prefetch_on_one_stream() {
-    let s = dirty_sweep(1);
+    let s = dirty_sweep(Policy::EvictLookahead, 1);
     assert!(s.write_backs > 0 && s.prefetches > 0);
 }
 
@@ -2109,4 +2109,97 @@ fn write_behind_without_host_memory_is_counted() {
     assert_eq!(s.write_behind_skipped, 1);
     assert_eq!((s.write_backs, s.prefetch_failures), (0, 0));
     assert!(m.is_resident(c));
+}
+
+/// Under LRU the plan says what to prefetch, not what to evict for it.
+#[test]
+fn automatic_prefetch_under_lru_evicts_the_least_recently_used() {
+    let mut m = Manager::new(Config {
+        prefetch_depth: 1,
+        ..Config::new(3 * BYTES, Policy::EvictLru)
+    });
+    let [a, b, c, d] = [0.0, 1.0, 2.0, 3.0].map(|v| from_host(&mut m, v));
+    for id in [a, b, c] {
+        m.ensure_resident(&[id]).unwrap();
+    }
+    // `b` is never used again, but `a` is the least recently used.
+    m.expect_accesses(&[c, d, a]).unwrap();
+    m.ensure_resident(&[c]).unwrap();
+    let s = m.stats();
+    assert_eq!(s.prefetches, 1);
+    assert!(!m.is_resident(a), "a made room for d");
+    assert!(m.is_resident(b));
+
+    // Then `b` is the least recently used and makes room for `a`.
+    m.ensure_resident(&[d]).unwrap();
+    assert!(read_back::<f32>(&m, d).iter().all(|&v| v == 3.0));
+    assert!(!m.is_resident(b));
+    m.ensure_resident(&[a]).unwrap();
+    assert!(read_back::<f32>(&m, a).iter().all(|&v| v == 0.0));
+    let s = m.stats();
+    assert_eq!(s.prefetches, 2);
+    assert_eq!(s.prefetches_cancelled, 0);
+    assert_eq!(s.bytes_to_host, 0, "everything had a host copy");
+    assert!(s.peak_resident_bytes <= 3 * BYTES);
+}
+
+#[test]
+fn written_tensors_survive_automatic_prefetch_under_lru() {
+    let s = dirty_sweep(Policy::EvictLru, 2);
+    assert!(s.write_backs > 0, "copies to the host were started ahead");
+}
+
+/// The tensors a copy to the host was started for, in order.
+fn written_back(m: &Manager) -> Vec<tiermem::TensorId> {
+    let events = m.trace().events().iter();
+    events
+        .filter(|e| e.kind == EventKind::WriteBack)
+        .filter_map(|e| e.id)
+        .collect()
+}
+
+#[test]
+fn write_behind_takes_evictable_before_hot_and_never_pinned() {
+    for policy in [Policy::EvictLru, Policy::EvictLookahead] {
+        let mut m = Manager::new(Config {
+            prefetch_depth: 1,
+            ..Config::new(4 * BYTES, policy)
+        });
+        let t = from_host(&mut m, 9.0);
+        // Oldest first, so that recency alone would take them in this order.
+        let pinned = m.register(tensor(1.0), Hint::Pinned).unwrap();
+        let hot = m.register(tensor(2.0), Hint::Hot).unwrap();
+        let cold = m.register(tensor(3.0), Hint::Evictable).unwrap();
+        let used = m.register(tensor(4.0), Hint::Evictable).unwrap();
+
+        // The budget is full: prefetching `t` needs one of the others gone.
+        m.expect_accesses(&[used, t]).unwrap();
+        m.ensure_resident(&[used]).unwrap();
+        assert_eq!(written_back(&m), [cold], "{policy:?}");
+
+        // Room for two, so the write-behind of the next one reaches `hot`.
+        m.ensure_resident(&[t]).unwrap(); // evicts `cold`
+        m.unregister::<f32>(used).unwrap();
+        m.register(tensor(5.0), Hint::Pinned).unwrap();
+        let next = from_host(&mut m, 6.0);
+        m.expect_accesses(&[t, next]).unwrap();
+        m.ensure_resident(&[t]).unwrap();
+        assert_eq!(written_back(&m), [cold, hot], "{policy:?}");
+        assert!(m.is_resident(pinned) && m.is_resident(hot));
+
+        m.ensure_resident(&[t, next]).unwrap(); // only `hot` can go
+        assert!(!m.is_resident(hot), "{policy:?}");
+        assert!(m.is_resident(pinned), "{policy:?}");
+
+        // Nothing but pinned tensors is left to take.
+        let last = from_host(&mut m, 7.0);
+        m.expect_accesses(&[last]).unwrap();
+        m.ensure_resident(&[t, next]).unwrap();
+        assert_eq!(written_back(&m), [cold, hot], "{policy:?}");
+        assert!(!m.is_resident(last), "{policy:?}");
+
+        assert!(contents(&mut m, next).iter().all(|&v| v == 6.0));
+        assert!(contents(&mut m, hot).iter().all(|&v| v == 2.0));
+        assert!(contents(&mut m, pinned).iter().all(|&v| v == 1.0));
+    }
 }
