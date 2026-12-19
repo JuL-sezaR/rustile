@@ -11,8 +11,10 @@
 
 mod common;
 
-use arcmodel::{DEPTH, LAYERS, embed, layer};
+use arcmodel::{Answer, DEPTH, LAYERS, Question, QuestionKind, embed, layer, question};
 use common::{EVERYTHING, Reference, load_arc};
+use tiermem::Manager;
+use weights::arc::ArcWeights;
 
 /// The row of the reference whose upper layers are saved.
 const ROW: &str = "row1";
@@ -70,4 +72,171 @@ fn all_24_layers_chained_from_the_ids_match_the_reference() {
         &x,
         &format!("{ROW}.layers.{}.output", DEPTH - 1),
     );
+}
+
+/// The reference's rows: four conversations, three questions each, 57 to 368
+/// tokens.
+const ROWS: usize = 12;
+/// The largest difference of a logit from the reference's, over that logit's
+/// magnitude.
+const LOGIT_LIMIT: f64 = 1e-4;
+/// The largest difference of a probability from the reference's.
+const PROBABILITY_LIMIT: f64 = 1e-4;
+/// A budget that holds the embedding table (485 MiB) and little else, so a
+/// pass has to evict.
+const TIGHT: usize = 600 << 20;
+
+/// One question of the reference and its answer there.
+struct Row {
+    ids: Vec<i32>,
+    options: Vec<usize>,
+    kind: QuestionKind,
+    logits: Vec<f64>,
+    probabilities: Vec<f64>,
+}
+
+fn rows(reference: &mut Reference) -> Vec<Row> {
+    assert!(
+        !reference.has(&format!("row{ROWS}.ids")),
+        "the question file has other rows"
+    );
+    (0..ROWS)
+        .map(|i| {
+            let name = |part: &str| format!("row{i}.{part}");
+            let kind = match reference.i64s(&name("kind"))[..] {
+                [0] => QuestionKind::Noul,
+                [1] => QuestionKind::Choice,
+                [2] => QuestionKind::Score,
+                ref other => panic!("row {i}: no kind {other:?}"),
+            };
+            Row {
+                ids: reference.token_ids(&name("ids")),
+                options: reference
+                    .i64s(&name("options"))
+                    .into_iter()
+                    .map(|o| usize::try_from(o).expect("an offset"))
+                    .collect(),
+                kind,
+                logits: reference.f64s(&name("logits")),
+                probabilities: reference.f64s(&name("probabilities")),
+            }
+        })
+        .collect()
+}
+
+fn ask(m: &mut Manager, arc: &ArcWeights, row: &Row) -> Answer {
+    let q = Question {
+        ids: &row.ids,
+        options: &row.options,
+        kind: row.kind,
+    };
+    let answer = question(m, arc, &q).expect("question");
+    assert_eq!(m.expected_accesses(), 0, "a pass left its plan");
+    answer
+}
+
+/// The index of the largest value.
+fn top(values: &[f64]) -> usize {
+    values
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .expect("a question has options")
+        .0
+}
+
+#[test]
+#[ignore = "needs ARC 1.0's files and the question reference; set ARC_DIR and ARC_QUESTION"]
+fn every_question_matches_the_reference() {
+    let rows = rows(&mut reference());
+    let (mut m, arc) = load_arc(EVERYTHING);
+    let (mut worst_logit, mut worst_probability) = (0.0f64, 0.0f64);
+    let mut other_top = vec![];
+    for (i, row) in rows.iter().enumerate() {
+        let got = ask(&mut m, &arc, row);
+        assert_eq!(got.logits.len(), row.logits.len(), "row {i}");
+        assert_eq!(got.probabilities.len(), row.probabilities.len(), "row {i}");
+        let (mut logit, mut probability) = (0.0f64, 0.0f64);
+        for (g, w) in got.logits.iter().zip(&row.logits) {
+            assert!(g.is_finite(), "row {i}: logit {g}");
+            logit = logit.max((g - w).abs() / w.abs());
+        }
+        for (g, w) in got.probabilities.iter().zip(&row.probabilities) {
+            assert!(g.is_finite(), "row {i}: probability {g}");
+            probability = probability.max((g - w).abs());
+        }
+        if top(&got.probabilities) != top(&row.probabilities) {
+            other_top.push(i);
+        }
+        let smallest = row.logits.iter().fold(f64::INFINITY, |a, l| a.min(l.abs()));
+        println!(
+            "row {i:2} {:6?} {} tokens: logits {logit:.2e} relative (smallest {smallest:.3}), \
+             probabilities {probability:.2e} absolute, top option {}",
+            row.kind,
+            row.ids.len(),
+            top(&got.probabilities)
+        );
+        worst_logit = worst_logit.max(logit);
+        worst_probability = worst_probability.max(probability);
+    }
+    println!(
+        "largest over {ROWS} rows: logits {worst_logit:.2e} relative (limit {LOGIT_LIMIT:e}), \
+         probabilities {worst_probability:.2e} absolute (limit {PROBABILITY_LIMIT:e})"
+    );
+    assert!(worst_logit <= LOGIT_LIMIT, "logits: {worst_logit:.3e}");
+    assert!(
+        worst_probability <= PROBABILITY_LIMIT,
+        "probabilities: {worst_probability:.3e}"
+    );
+    assert_eq!(other_top, [] as [usize; 0], "rows with another top option");
+}
+
+/// The bits of an answer.
+fn bits(a: &Answer) -> Vec<u64> {
+    a.logits
+        .iter()
+        .chain(&a.probabilities)
+        .map(|v| v.to_bits())
+        .collect()
+}
+
+#[test]
+#[ignore = "needs ARC 1.0's files and the question reference; set ARC_DIR and ARC_QUESTION"]
+fn a_tight_budget_gives_the_same_bits_as_room_for_everything() {
+    let rows = rows(&mut reference());
+    // A short question and the longest one.
+    let requests = [&rows[1], &rows[11]];
+
+    let (mut roomy, arc) = load_arc(EVERYTHING);
+    let want: Vec<_> = requests
+        .iter()
+        .map(|row| bits(&ask(&mut roomy, &arc, row)))
+        .collect();
+    assert_eq!(roomy.stats().evictions, 0);
+    drop(roomy);
+
+    let (mut m, arc) = load_arc(TIGHT);
+    // The second request finds the embedding table evicted and has to push
+    // resident layers out to bring it back.
+    for (n, (row, want)) in requests.iter().zip(&want).enumerate() {
+        let got = bits(&ask(&mut m, &arc, row));
+        assert!(got == *want, "request {} differs from the roomy run", n + 1);
+        let s = m.stats();
+        println!(
+            "after request {}: evictions {}, clean {}, reloads {}, bytes_to_device {}, \
+             bytes_to_host {}, peak_resident_bytes {}",
+            n + 1,
+            s.evictions,
+            s.clean_evictions,
+            s.reloads,
+            s.bytes_to_device,
+            s.bytes_to_host,
+            s.peak_resident_bytes
+        );
+    }
+    let s = m.stats();
+    assert!(s.evictions > 0, "the budget did not force an eviction");
+    assert_eq!(s.clean_evictions, s.evictions);
+    assert_eq!(s.bytes_to_host, 0, "every eviction reused the host copy");
+    assert!(s.peak_resident_bytes <= TIGHT, "{}", s.peak_resident_bytes);
 }
