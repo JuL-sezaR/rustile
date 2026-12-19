@@ -602,6 +602,10 @@ other element type is refused before anything is registered. A tensor with no
 elements is listed with no id, since the manager cannot hold it. If a tensor
 fails part way, the ones that call registered are unregistered again and, in
 lazy mode, the host memory they held is unlocked (`release_host_memory`).
+`weights::load_file_as` does the same and also takes the type to load each
+tensor as. The one change it makes is F32 to BF16, rounding to nearest with
+ties to even (subnormals kept, a NaN stays a NaN); any other is refused before
+anything is registered.
 
 `weights::arc::load` loads ARC 1.0's three files (`model.safetensors` and the
 question head's `upper.safetensors` and `pointer.safetensors`, release
@@ -609,6 +613,18 @@ question head's `upper.safetensors` and `pointer.safetensors`, release
 signal heads `Hot`, and everything else `Evictable`, including the 485 MiB
 embedding table, of which a request reads only a few rows. `layer(i)` gives
 the ids of decoder layer `i`, from either file.
+
+The upper layers, 12 to 23, are stored in F32 and loaded in BF16. Rayline's
+public plugin casts them too, each tensor to the base model's type
+(`rayline-ai/vllm-arc` at `a7128a1`, `vllm_arc/eq/addon.py`). Their
+`linear_attn.A_log` and `linear_attn.norm.weight` stay F32 (18 tensors, 5,184
+bytes), the two kinds `model.safetensors` holds in F32 in the lower layers; the
+pointer stays F32 too. This halves `upper` from 996,224,640 to 498,114,912
+bytes. In the reference, over 12 question rows, the rounding moved no
+probability by more than 0.001019 and changed no top option
+([docs/design/arc-forward.md](docs/design/arc-forward.md), "The question
+head"). That is a measurement of the Python reference, not of this code: the
+question head is not run in Rust yet.
 
 The check is an ignored test that reads the real files (downloaded and
 sha256-checked as in [docs/design/arc-weights.md](docs/design/arc-weights.md)):
@@ -621,42 +637,45 @@ ARC_DIR=$HOME/models/arc-1.0-20261111 \
 It loads the three files into a manager with a 768 MiB budget
 (`Policy::EvictLru`, lazy page-locking, no host limit), then makes each group
 resident in turn and compares every registered tensor with the file, byte for
-byte: the embedding, layers 0 to 11, the final norm, the 21 signal-head
+byte (a rounded one with the file's values, rounded in the test by integer
+arithmetic): the embedding, layers 0 to 11, the final norm, the 21 signal-head
 tensors, layers 12 to 23, the pointer, then the vision tower and the two
-routing heads. RTX 5080 Laptop, WSL2, 2026-12-03, commit `2a53353`. These are
+routing heads. RTX 5080 Laptop, WSL2, 2026-12-19, commit `f507401`. These are
 counts, not times: loading is not timed.
 
 | | `model` | `upper` | `pointer` | All |
 |---|---|---|---|---|
 | Tensors | 421 | 159 | 3 | 583 |
 | Registered | 419 | 159 | 3 | 581 |
-| Bytes held on the host | 1,292,575,776 | 996,224,640 | 2,097,156 | 2,290,897,572 |
+| Bytes in the files' tensors | 1,292,575,776 | 996,224,640 | 2,097,156 | 2,290,897,572 |
+| Bytes held on the host | 1,292,575,776 | 498,114,912 | 2,097,156 | 1,792,787,844 |
 | `Hot` tensors (bytes) | 181 (501,321,656) | 0 | 0 | 181 (501,321,656) |
 
 | Counter after the walk | Value |
 |---|---|
-| Budget | 805,306,368 bytes (768 MiB, 35% of the 2185 MiB registered) |
-| Peak resident | 805,269,564 bytes |
-| Page-locked | 2,290,897,572 bytes |
-| Evictions (clean) | 157 (157) |
+| Budget | 805,306,368 bytes (768 MiB, 45% of the 1710 MiB registered) |
+| Peak resident | 805,086,200 bytes |
+| Page-locked | 1,792,787,844 bytes |
+| Evictions (clean) | 153 (153) |
 | Reloads | 581 |
-| Bytes to device | 2,290,897,572 |
+| Bytes to device | 1,792,787,844 |
 | Bytes to host | 0 |
 | `Hot` tensors resident at the end | 181 of 181 |
 
 What this shows:
 
 - **Every byte comes back.** All 581 registered tensors, in all five element
-  types and including the rank-0 `log_scale`, are identical to the file after
-  a trip to the device. The two tensors not registered are
-  `stage_one.ens_draws` and `stage_one.ens_owner`, which have no elements.
+  types and including the rank-0 `log_scale`, are identical after a trip to
+  the device to the file, or to its values rounded to BF16. The two tensors
+  not registered are `stage_one.ens_draws` and `stage_one.ens_owner`, which
+  have no elements.
 - **Loading puts nothing on the device.** After loading, resident bytes are
-  0 and the bytes held on the host equal the data in the three files. In lazy
-  mode they are page-locked as they are registered, so page-locked bytes
-  equal them too.
+  0 and the bytes held on the host equal the data as loaded (the three files'
+  data, less what rounding saves in `upper`). In lazy mode they are
+  page-locked as they are registered, so page-locked bytes equal them too.
 - **The `Hot` set stays.** The lower layers, final norm and signal heads,
   478 MiB, were resident at the end of the walk, and the embedding table was
-  not: the 157 evictions made room among the `Evictable` tensors.
+  not: the 153 evictions made room among the `Evictable` tensors.
 - **Nothing is copied back.** Every tensor was registered from the host, so
   each eviction reused its host copy, and each tensor was copied to the device
   once (the walk visits each group once).
