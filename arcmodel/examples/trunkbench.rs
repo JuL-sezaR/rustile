@@ -26,7 +26,8 @@
 //! requests untimed, then `--runs` timed ones in the same manager: the steady
 //! state of a server. The output of every timed request is compared bit for bit
 //! with the run that fits, outside the timer; any difference is printed and the
-//! exit status is 1.
+//! exit status is 1. It is also 1, with no table, if the manager's trace fills:
+//! the stall is summed from it.
 //!
 //! Needs a GPU, the three weight files of release `20261111` in `ARC_DIR`, and
 //! about 2 GiB of page-locked host memory.
@@ -412,6 +413,21 @@ impl Workload {
     }
 }
 
+/// The stall of the events from position `events_before` of `mgr`'s trace on.
+/// A full trace stores no later event, so the sum would be too low: that is an
+/// error, not a number. It stays full once it is, so events dropped during the
+/// warmup mean that those of the timed requests were dropped too.
+fn timed_stall(mgr: &Manager, events_before: usize) -> Result<Duration, String> {
+    let dropped = mgr.trace().dropped();
+    if dropped > 0 {
+        return Err(format!(
+            "the manager's trace dropped {dropped} events, so the stall cannot be summed: \
+             use fewer --runs or --warmup, or raise Config::trace_capacity"
+        ));
+    }
+    Ok(stall(&mgr.trace().events()[events_before..]))
+}
+
 /// Runs one configuration: a new manager, the weights loaded, `args.warmup`
 /// untimed requests and `args.runs` timed ones. `reference` is the output the
 /// run that fits gave; without it (that run itself) the first timed output is
@@ -470,7 +486,7 @@ fn measure(
         }
     }
     let after = mgr.stats();
-    let stall_total = stall(&mgr.trace().events()[events_before..]);
+    let stall_total = timed_stall(&mgr, events_before)?;
     Ok(Measured {
         budget_mib,
         setup,
@@ -551,6 +567,7 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tiermem::Hint;
 
     fn args(list: &[&str]) -> Result<Args, String> {
         parse_args(list.iter().map(|s| s.to_string()))
@@ -786,6 +803,21 @@ mod tests {
             runs: 1,
             warmup: 1,
         }
+    }
+
+    #[test]
+    fn a_stall_read_from_a_trace_that_dropped_events_is_an_error() {
+        // Room for one event: the registration from host memory.
+        let mut mgr = Manager::new(Config {
+            trace_capacity: 1,
+            ..Config::new(MIB, Policy::EvictLru)
+        });
+        let a = mgr.register_host(&[1.0f32], &[1], Hint::Evictable).unwrap();
+        assert_eq!(timed_stall(&mgr, 0), Ok(Duration::ZERO));
+
+        mgr.ensure_resident(&[a]).unwrap(); // the reload is not stored
+        let why = timed_stall(&mgr, 1).unwrap_err();
+        assert!(why.contains("dropped"), "{why}");
     }
 
     /// Nothing here prints a time.
