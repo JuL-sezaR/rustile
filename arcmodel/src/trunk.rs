@@ -6,11 +6,10 @@ use cutile::api;
 use cutile::half::bf16;
 use cutile::prelude::*;
 use tiermem::{Manager, TensorId};
-use tilekernels::tiles::MAX_SEQUENCE;
 use tilekernels::{gather, rmsnorm_zero_centered};
 use weights::arc::{ArcWeights, EMBEDDING, MODEL};
 
-use crate::{EPS, HIDDEN, LAYERS, ModelError, check_mixer_input, mixer, mlp, weight};
+use crate::{EPS, HIDDEN, LAYERS, MAX_TOKENS, ModelError, check_mixer_input, mixer, mlp, weight};
 
 /// Rows of the embedding table.
 pub const VOCABULARY: usize = 248_320;
@@ -18,9 +17,9 @@ pub const VOCABULARY: usize = 248_320;
 /// Checks token ids before anything is launched. The gather kernel would
 /// give a row of zeros for an id outside the table, not an error.
 fn check_ids(ids: &[i32]) -> Result<(), ModelError> {
-    if ids.is_empty() || ids.len() > MAX_SEQUENCE {
+    if ids.is_empty() || ids.len() > MAX_TOKENS {
         return Err(ModelError::Input(format!(
-            "a sequence has 1 to {MAX_SEQUENCE} tokens, not {}",
+            "a sequence has 1 to {MAX_TOKENS} tokens, not {}",
             ids.len()
         )));
     }
@@ -126,7 +125,7 @@ mod tests {
     #[test]
     fn ids_inside_the_vocabulary_are_accepted_up_to_the_limit() {
         assert!(check_ids(&[0, VOCABULARY as i32 - 1]).is_ok());
-        assert!(check_ids(&vec![1; MAX_SEQUENCE]).is_ok());
+        assert!(check_ids(&vec![1; MAX_TOKENS]).is_ok());
     }
 
     #[test]
@@ -134,7 +133,7 @@ mod tests {
         assert!(refused(&[]));
         assert!(refused(&[-1]));
         assert!(refused(&[5, VOCABULARY as i32]));
-        assert!(refused(&vec![1; MAX_SEQUENCE + 1]));
+        assert!(refused(&vec![1; MAX_TOKENS + 1]));
     }
 
     /// A manager and weights with no tensors at all, which need no device.
