@@ -835,7 +835,7 @@ and each part's report repeats the new ones. State as of 2026-12-20.
 | Question suffix pieces | the manifest names `suffix_pieces`, which is not in the release | **assumed**: one piece for the opening, one per option line, one for the tail | Open: not confirmed. On the 12 reference rows, tokenizing in one piece gives the same ids |
 | `noul` option ids | not stated | **assumed**: `true` and `false` | Open: not confirmed |
 | Line breaks in the manifest | a backslash and an `n` in `user_open`, `option_line` and the prefix's role blocks; real newlines in `tail` | **assumed**: all are newlines | Open: not confirmed. Reading the opening literally moved probabilities by up to 0.048 |
-| Pointer arithmetic | logits in F32 (as the reference computes them) | dot products and scale on the host in F64 | Intended; with the hidden states' own differences, at most 4.5e-6 relative on the 12 rows |
+| Pointer arithmetic | logits in F32 (`manifest.json`; the Python reference does that) | dot products and scale on the host in F64 | Intended; with the hidden states' own differences, at most 4.5e-6 relative on the 12 rows |
 | Trunk under the question head | the manifest gives `trunk_lower_digest` of the trunk the head belongs to | the release's `model.safetensors` | Unchecked: the digest could not be reproduced |
 | Routing heads | in the release | loaded, not run | Out of scope so far |
 
