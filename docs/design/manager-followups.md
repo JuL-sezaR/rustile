@@ -351,9 +351,10 @@ Fixed:
   `Manager::clear_trace`), the Chrome export records how many events were
   dropped, and `trunkbench` stops with an error instead of summing the stall
   from a trace that dropped any.
-- `register` and `register_with` refuse a spill-backed tensor of more than
-  `i32::MAX` elements. The check is tested on its own; no tensor that large
-  was registered.
+- A tensor of more than `i32::MAX` elements is refused: spill-backed ones by
+  `register` and `register_with`, and by `register_host`, which already did.
+  The check and `register_host`'s use of it are tested; `register_with`'s is
+  not, because no device tensor that large was made.
 - A rebuilt tensor of another shape than registered is refused.
 
 Tests added for behaviour that had none: `EvictLru` with automatic prefetch,
