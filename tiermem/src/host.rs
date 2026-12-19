@@ -15,8 +15,9 @@
 //!
 //! The pool hands out bytes, not elements, so tensors of every element type
 //! share it. Blocks are packed without padding: they are only ever read or
-//! written as bytes, by a driver copy or by [`HostBlock::fill_from`], which
-//! need no alignment.
+//! written as bytes, by a driver copy, by [`HostBlock::fill_from`] or by
+//! [`Manager::host_rows`](crate::Manager::host_rows), none of which needs
+//! alignment.
 
 use cutile::cuda_core::{Device, DriverError, sys};
 use std::mem::MaybeUninit;
@@ -351,7 +352,8 @@ impl HostBlock {
     }
 
     /// The start of the block. It is not aligned for `T`: use it only as the
-    /// host side of a driver copy, never to read or write a `T` directly.
+    /// host side of a driver copy or to copy bytes out, never to read or
+    /// write a `T` directly.
     pub(crate) fn as_ptr<T>(&self) -> *mut T {
         self.ptr.as_ptr().cast()
     }
