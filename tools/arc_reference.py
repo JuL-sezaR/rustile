@@ -666,13 +666,17 @@ def question_main(goldens_dir, tokenizer_path, arc_dir, out_path):
     trunk_norms = check_lower_layers(model, io, lower, [IDS] + [ids for _, ids in conversations])[1:]
     del lower
 
-    cases = []
+    cases, same_in_one_piece = [], 0
     for c, (name, conversation) in enumerate(conversations):
         for kind, (type_name, question, options) in enumerate(QUESTIONS):
             pieces = suffix_pieces(manifest["rendering"], type_name, question, options)
             ids, offsets = question_ids(tokenizer, conversation, pieces)
+            same_in_one_piece += ids[len(conversation) :] == encode(tokenizer, "".join(pieces))
             temperature = manifest["calibration"]["temperatures"][type_name]
             cases.append((c, name, kind, type_name, ids, offsets, temperature))
+
+    # How much the assumption about the pieces matters for these rows.
+    print(f"the suffix tokenized as one piece gives the same ids in {same_in_one_piece} of {len(cases)} rows")
 
     answers, layers = {}, {}
     prefix_error = 0.0
