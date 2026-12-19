@@ -225,7 +225,9 @@ pub struct Stats {
     /// tensor that was free to evict over the policy's first choice.
     pub free_victims_chosen: u64,
     /// Calls of [`Manager::ensure_resident`] that succeeded although the
-    /// automatic prefetch after the access failed.
+    /// automatic prefetch after the access, or the write-behind that goes
+    /// with it, failed. Write-behind running short of host memory is counted
+    /// in [`Stats::write_behind_skipped`] instead.
     pub prefetch_failures: u64,
     /// Rounds of the write-behind that goes with automatic prefetch which
     /// were cut short for lack of host memory.
@@ -601,8 +603,10 @@ impl Manager {
     ///
     /// The automatic prefetch that follows (see [`Config::prefetch_depth`])
     /// is best effort: once every tensor in `ids` is resident the call
-    /// succeeds, and what went wrong afterwards is only recorded, in
-    /// [`Stats::prefetch_failures`] or [`Stats::write_behind_skipped`].
+    /// succeeds. A prefetch that finds no room stops there, and that is not
+    /// counted. A failure of the prefetch or of its write-behind is only
+    /// recorded, in [`Stats::prefetch_failures`] or
+    /// [`Stats::write_behind_skipped`].
     pub fn ensure_resident(&mut self, ids: &[TensorId]) -> Result<(), TierError> {
         for &id in ids {
             let entry = self.entries.get(&id).ok_or(TierError::UnknownTensor(id))?;
