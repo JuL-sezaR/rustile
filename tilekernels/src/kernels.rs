@@ -534,14 +534,19 @@ pub(crate) mod entries {
         y.store(exp(zero - rate * softplus));
     }
 
-    /// The gated delta rule for head `p1`, one token after another, with the
-    /// `[BD, BD]` state carried through the loop. Each token's output row is
-    /// put into the output tile with a `select` on the row index, not an
-    /// `mma` with a one-hot column: `0 * inf` is NaN, so that would spread a
-    /// bad value in one token to every row of the head.
+    /// The gated delta rule. One block per head walks the tile rows of `y`
+    /// in order, `BT` tokens each, carrying the `[BD, BD]` state from one to
+    /// the next, and stores each of them: the token axis is owned by the
+    /// block (`MAP` is 0, "owned", there), the head axis is streamed. So the
+    /// work grows with the number of tokens. The last tile may be partly past
+    /// the last token: its loop stops there and the store is clipped.
+    ///
+    /// Each token's output row is put into the output tile with a `select` on
+    /// the row index, not an `mma` with a one-hot column: `0 * inf` is NaN, so
+    /// that would spread a bad value in one token to every row of the head.
     #[cutile::entry()]
-    fn gated_delta<const BT: i32, const BD: i32>(
-        y: &mut Tensor<f32, { [BT, BD] }>,
+    fn gated_delta<const BT: i32, const BD: i32, const MAP: [i32; 2]>(
+        mut y: MappedPartitionMut<f32, { [BT, BD] }, MAP>,
         q: &Tensor<f32, { [-1, -1] }>,
         k: &Tensor<f32, { [-1, -1] }>,
         v: &Tensor<f32, { [-1, -1] }>,
@@ -550,9 +555,9 @@ pub(crate) mod entries {
         eps: f32,
         q_scale: f32,
     ) {
-        let pid: (i32, i32, i32) = get_tile_block_id();
-        let head: i32 = pid.1;
+        let chunks = num_tiles(&y, 0).into_dim();
         let tokens: i32 = q.shape()[0];
+        let bt: i32 = BT;
         let part_q = q.partition(shape![1, BD]);
         let part_k = k.partition(shape![1, BD]);
         let part_v = v.partition(shape![1, BD]);
@@ -562,38 +567,48 @@ pub(crate) mod entries {
         let rows: Tile<i32, { [BT, BD] }> = idx.reshape(shape![BT, 1]).broadcast(shape![BT, BD]);
         let eps_row: Tile<f32, { [1, BD] }> = eps.broadcast(shape![1, BD]);
         let scale_row: Tile<f32, { [1, BD] }> = q_scale.broadcast(shape![1, BD]);
-        let mut state: Tile<f32, { [BD, BD] }> = constant(0.0f32, shape![BD, BD]);
-        let mut out: Tile<f32, { [BT, BD] }> = constant(0.0f32, shape![BT, BD]);
-        for t in 0i32..tokens {
-            let key: Tile<f32, { [1, BD] }> = part_k.load([t, head]);
-            let sum: Tile<f32, { [1] }> = reduce_sum(key * key, 1i32);
-            let sum: Tile<f32, { [1, BD] }> = sum.reshape(shape![1, 1]).broadcast(shape![1, BD]);
-            let key: Tile<f32, { [1, BD] }> = key * rsqrt(sum + eps_row, ftz::Disabled);
-            let query: Tile<f32, { [1, BD] }> = part_q.load([t, head]);
-            let sum: Tile<f32, { [1] }> = reduce_sum(query * query, 1i32);
-            let sum: Tile<f32, { [1, BD] }> = sum.reshape(shape![1, 1]).broadcast(shape![1, BD]);
-            let query: Tile<f32, { [1, BD] }> =
-                query * rsqrt(sum + eps_row, ftz::Disabled) * scale_row;
-            let value: Tile<f32, { [1, BD] }> = part_v.load([t, head]);
+        for index in y.iter_indices() {
+            let (_owned, head) = index.components();
+            let mut state: Tile<f32, { [BD, BD] }> = constant(0.0f32, shape![BD, BD]);
+            for chunk in chunks {
+                let first: i32 = chunk * bt;
+                let here: i32 = min(bt, tokens - first);
+                let mut out: Tile<f32, { [BT, BD] }> = constant(0.0f32, shape![BT, BD]);
+                for r in 0i32..here {
+                    let t: i32 = first + r;
+                    let key: Tile<f32, { [1, BD] }> = part_k.load([t, head]);
+                    let sum: Tile<f32, { [1] }> = reduce_sum(key * key, 1i32);
+                    let sum: Tile<f32, { [1, BD] }> =
+                        sum.reshape(shape![1, 1]).broadcast(shape![1, BD]);
+                    let key: Tile<f32, { [1, BD] }> = key * rsqrt(sum + eps_row, ftz::Disabled);
+                    let query: Tile<f32, { [1, BD] }> = part_q.load([t, head]);
+                    let sum: Tile<f32, { [1] }> = reduce_sum(query * query, 1i32);
+                    let sum: Tile<f32, { [1, BD] }> =
+                        sum.reshape(shape![1, 1]).broadcast(shape![1, BD]);
+                    let query: Tile<f32, { [1, BD] }> =
+                        query * rsqrt(sum + eps_row, ftz::Disabled) * scale_row;
+                    let value: Tile<f32, { [1, BD] }> = part_v.load([t, head]);
 
-            let d: Tile<f32, { [1, 1] }> = part_decay.load([t, head]);
-            let d: Tile<f32, { [BD, BD] }> = d.broadcast(shape![BD, BD]);
-            state = state * d;
-            let none: Tile<f32, { [1, BD] }> = constant(0.0f32, shape![1, BD]);
-            let recalled: Tile<f32, { [1, BD] }> = mma(key, state, none);
-            let b: Tile<f32, { [1, 1] }> = part_beta.load([t, head]);
-            let b: Tile<f32, { [1, BD] }> = b.broadcast(shape![1, BD]);
-            let delta: Tile<f32, { [1, BD] }> = (value - recalled) * b;
-            let key_column: Tile<f32, { [BD, 1] }> = key.transpose();
-            state = mma(key_column, delta, state);
+                    let d: Tile<f32, { [1, 1] }> = part_decay.load([t, head]);
+                    let d: Tile<f32, { [BD, BD] }> = d.broadcast(shape![BD, BD]);
+                    state = state * d;
+                    let none: Tile<f32, { [1, BD] }> = constant(0.0f32, shape![1, BD]);
+                    let recalled: Tile<f32, { [1, BD] }> = mma(key, state, none);
+                    let b: Tile<f32, { [1, 1] }> = part_beta.load([t, head]);
+                    let b: Tile<f32, { [1, BD] }> = b.broadcast(shape![1, BD]);
+                    let delta: Tile<f32, { [1, BD] }> = (value - recalled) * b;
+                    let key_column: Tile<f32, { [BD, 1] }> = key.transpose();
+                    state = mma(key_column, delta, state);
 
-            let none: Tile<f32, { [1, BD] }> = constant(0.0f32, shape![1, BD]);
-            let row: Tile<f32, { [1, BD] }> = mma(query, state, none);
-            let now: Tile<i32, { [BT, BD] }> = t.broadcast(shape![BT, BD]);
-            let at: Tile<bool, { [BT, BD] }> = eq_tile(rows, now);
-            let row: Tile<f32, { [BT, BD] }> = row.broadcast(shape![BT, BD]);
-            out = select(at, row, out);
+                    let none: Tile<f32, { [1, BD] }> = constant(0.0f32, shape![1, BD]);
+                    let row: Tile<f32, { [1, BD] }> = mma(query, state, none);
+                    let now: Tile<i32, { [BT, BD] }> = r.broadcast(shape![BT, BD]);
+                    let at: Tile<bool, { [BT, BD] }> = eq_tile(rows, now);
+                    let row: Tile<f32, { [BT, BD] }> = row.broadcast(shape![BT, BD]);
+                    out = select(at, row, out);
+                }
+                y.store(out, coord((chunk, head)));
+            }
         }
-        y.store(out);
     }
 }

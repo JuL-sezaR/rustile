@@ -89,9 +89,10 @@ pub fn delta_decay(
 /// before the first token, and for each token in order:
 /// `S *= decay`, `S += k ((v - S^T k) * beta)^T`, `out = S^T q`.
 ///
-/// One block per head steps through the tokens. `head_dim` is a power of two
-/// up to [`tiles::MAX_DELTA_HEAD`] and `tokens` at most
-/// [`tiles::SEQUENCE_TILE`].
+/// One block per head steps through the tokens, in tiles of
+/// [`tiles::sequence_blocks`] of them, carrying the head's state from tile to
+/// tile. `head_dim` is a power of two up to [`tiles::MAX_DELTA_HEAD`] and
+/// `tokens` at most [`tiles::MAX_SEQUENCE`].
 ///
 /// An `inf` or NaN in a token's `q` spoils that token's output for its head.
 /// One in `k` or `v` goes into the state and so into that token and every
@@ -129,10 +130,13 @@ pub fn gated_delta(
             beta.shape()
         )));
     }
-    let bt = tiles::sequence_tile(tokens)?;
+    let bt = tiles::sequence_blocks(tokens)?;
     let mut y = api::zeros::<f32>(&[tokens, cols]).sync()?;
     entries::gated_delta(
-        (&mut y).partition([bt, head_dim]),
+        // The token axis is owned: one block per head, over all its tiles.
+        (&mut y)
+            .partition([bt, head_dim])
+            .map([OWNED, 1], heads as u32),
         q,
         k,
         v,
@@ -141,7 +145,12 @@ pub fn gated_delta(
         1e-6,
         1.0 / (head_dim as f32).sqrt(),
     )
-    .generics(vec![bt.to_string(), head_dim.to_string()])
+    .generics(vec![
+        bt.to_string(),
+        head_dim.to_string(),
+        OWNED.to_string(),
+        "1".to_string(),
+    ])
     .sync()?;
     Ok(y)
 }
