@@ -67,6 +67,11 @@ the bytes. A text request that only needs the specialized heads touches
 about 1040 MiB (embedding, lower layers, heads). The question head adds the
 upper layers, about 1990 MiB in all. The vision tower is not touched by text.
 
+*Update 2026-12-20:* the upper layers are now loaded in BF16 (475.0 MiB), so
+the question-head set is about 1520 MiB, not 1990 (1,591,602,052 bytes,
+counted from the headers, the routing heads included as above). The files
+still hold them in F32.
+
 Things in these files that the manager does not handle today:
 
 - **Five element types under one budget.** `Manager<T>` holds one type.
@@ -211,6 +216,9 @@ Read off the files, not measured:
   embedding table alone nearly fills the budget, so it would be evicted
   before layer 0 can load, on every request. At about 27 GB/s that is roughly
   19 ms each way for 485 MiB, to read a few hundred rows.
+  *Update 2026-12-20:* with the upper layers in BF16 a quarter is about
+  380 MiB, less than the embedding table's 485 MiB: at that budget the table
+  cannot be resident at all.
 - The lower twelve layers are shared by every request and the upper twelve
   only by question requests, so the access order branches (see "Branching
   access plans" in [NOVELTIES.md](../NOVELTIES.md)).
