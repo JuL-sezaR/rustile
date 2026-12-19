@@ -152,6 +152,9 @@ impl Trace {
         self.instant(EventKind::Resident, None, resident_bytes);
     }
 
+    /// The events as Chrome trace JSON. If the trace dropped any, their number
+    /// is at the top level as `otherData.dropped_events`, which the format
+    /// keeps for data about the trace.
     pub fn to_chrome_json(&self) -> String {
         let mut out = String::from("{\"traceEvents\":[\n");
         for (i, e) in self.events.iter().enumerate() {
@@ -182,7 +185,16 @@ impl Trace {
             }
             .unwrap();
         }
-        out.push_str("\n]}\n");
+        out.push_str("\n]");
+        if self.dropped > 0 {
+            write!(
+                out,
+                ",\n\"otherData\":{{\"dropped_events\":{}}}",
+                self.dropped
+            )
+            .unwrap();
+        }
+        out.push_str("}\n");
         out
     }
 

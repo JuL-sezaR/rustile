@@ -2032,6 +2032,7 @@ fn a_full_trace_counts_new_events_and_keeps_old_indexes() {
     assert_eq!(m.trace().dropped(), 0);
     let first = seen(&m);
     assert_eq!(first.len(), 2, "the new total and the admission");
+    assert!(m.trace().to_chrome_json().ends_with("\n]}\n"));
     for v in 1..3 {
         m.register(tensor(v as f32), Hint::Evictable).unwrap();
     }
@@ -2040,7 +2041,12 @@ fn a_full_trace_counts_new_events_and_keeps_old_indexes() {
     assert_eq!(full.len(), 3);
     assert_eq!(full[..2], first[..]);
     assert_eq!(m.trace().dropped(), 4);
-    assert_eq!(m.trace().to_chrome_json().matches("\"ph\"").count(), 3);
+    let json = m.trace().to_chrome_json();
+    assert_eq!(json.matches("\"ph\"").count(), 3);
+    assert!(
+        json.ends_with("\n],\n\"otherData\":{\"dropped_events\":4}}\n"),
+        "the export says what is missing: {json}"
+    );
 
     m.clear_trace();
     assert!(m.trace().events().is_empty());
