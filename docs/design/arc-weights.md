@@ -30,6 +30,12 @@ Changed on 2026-12-19: `load_file_as` was added and `weights::arc::load` now
 rounds the question head's upper layers to BF16. Section 14 below describes
 that; the byte counts there are the new ones.
 
+Since 2026-12-20 `arcmodel::question` runs what this step loads for the question
+head: the upper layers by `layer(12)` to `layer(23)`, and the pointer's three
+tensors, which it finds by name in `POINTER` and requires to be F32,
+`q.weight` and `k.weight` `[256, 1024]` and `log_scale` `[]`. See
+[arc-forward.md](arc-forward.md), "The question head".
+
 ## Decisions (made 2026-12-03 with a four-voice council; do not reopen)
 
 1. **No benchmark in this round.** All three outside voices said the full,
