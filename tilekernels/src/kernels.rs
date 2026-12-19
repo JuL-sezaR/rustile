@@ -319,9 +319,23 @@ pub(crate) mod entries {
     }
 
     /// Causal attention for query head `p1`, which reads key/value head
-    /// `p1 / group`. The tile holds the whole sequence. Tokens past the end
-    /// read as zero; the causal mask hides them from every real token, and
-    /// their own rows are clipped by the store.
+    /// `p1 / group`. Block `(p, p1)` takes the `BT` queries from `p * BT` and
+    /// walks the key blocks `0..=p`, none of them wholly past the end, with a
+    /// running softmax: `mx` is the largest score so far in each row, and
+    /// `out` and `den` are the sums of `exp(s - mx) * v` and of
+    /// `exp(s - mx)`. A block that raises the maximum scales what the earlier
+    /// ones gave by `exp(old - new)`. On block 0 `old` is `-inf` and every row
+    /// sees key 0, so that factor is 0. Tokens past the end read as zero; the
+    /// causal mask hides them from every real token, and their own rows are
+    /// clipped by the store.
+    ///
+    /// A masked score is `-inf` and weighs exactly 0, and `0 * inf` is NaN, so
+    /// a bad value in `v` would reach every earlier row. The product is taken
+    /// on `v` with the non-finite values set to 0, and a second one with the
+    /// causal mask on a 0/1 flag of where they were says which rows read one:
+    /// those are NaN. (An `inf` comes out as NaN.) A NaN or `+inf` score
+    /// makes its own `exp(s - mx)` NaN, whatever the maximum does with it,
+    /// and that stays in the row's sums.
     #[cutile::entry()]
     fn causal_attention<const BT: i32, const BD: i32>(
         y: &mut Tensor<f32, { [BT, BD] }>,
@@ -332,44 +346,63 @@ pub(crate) mod entries {
         scale: f32,
     ) {
         let pid: (i32, i32, i32) = get_tile_block_id();
+        let p: i32 = pid.0;
         let head: i32 = pid.1;
         let kv: i32 = head / group;
-        let tq: Tile<f32, { [BT, BD] }> = q.partition(shape![BT, BD]).load([0i32, head]);
-        let tk: Tile<f32, { [BT, BD] }> = k.partition(shape![BT, BD]).load([0i32, kv]);
-        let tv: Tile<f32, { [BT, BD] }> = v.partition(shape![BT, BD]).load([0i32, kv]);
-        let tkt: Tile<f32, { [BD, BT] }> = tk.transpose();
-        let zero: Tile<f32, { [BT, BT] }> = constant(0.0f32, shape![BT, BT]);
-        let scores: Tile<f32, { [BT, BT] }> = mma(tq, tkt, zero);
+        let bt: i32 = BT;
+        let tq: Tile<f32, { [BT, BD] }> = q.partition(shape![BT, BD]).load([p, head]);
+        let part_k = k.partition(shape![BT, BD]);
+        let part_v = v.partition(shape![BT, BD]);
         let st: Tile<f32, { [BT, BT] }> = scale.broadcast(shape![BT, BT]);
-        let scores: Tile<f32, { [BT, BT] }> = scores * st;
         let idx: Tile<i32, { [BT] }> = iota(shape![BT]);
         let row: Tile<i32, { [BT, BT] }> = idx.reshape(shape![BT, 1]).broadcast(shape![BT, BT]);
         let col: Tile<i32, { [BT, BT] }> = idx.reshape(shape![1, BT]).broadcast(shape![BT, BT]);
-        let seen: Tile<bool, { [BT, BT] }> = le_tile(col, row);
+        let zero: Tile<f32, { [BT, BT] }> = constant(0.0f32, shape![BT, BT]);
+        let one: Tile<f32, { [BT, BT] }> = constant(1.0f32, shape![BT, BT]);
         let ninf: Tile<f32, { [BT, BT] }> = constant(f32::NEG_INFINITY, shape![BT, BT]);
-        let scores: Tile<f32, { [BT, BT] }> = select(seen, scores, ninf);
-        let mx: Tile<f32, { [BT] }> = reduce_max(scores, 1i32);
-        let mx: Tile<f32, { [BT, BT] }> = mx.reshape(shape![BT, 1]).broadcast(shape![BT, BT]);
-        let num: Tile<f32, { [BT, BT] }> = exp(scores - mx);
-        let den: Tile<f32, { [BT] }> = reduce_sum(num, 1i32);
-        let den: Tile<f32, { [BT, BT] }> = den.reshape(shape![BT, 1]).broadcast(shape![BT, BT]);
-        let weights: Tile<f32, { [BT, BT] }> = num / den;
-        // A later token's weight is exactly 0, and `0 * inf` is NaN, so a bad
-        // value in `v` would reach every earlier row. The product is taken
-        // on `v` with the non-finite values set to 0, and a second one with
-        // the causal mask on a 0/1 flag of where they were says which rows
-        // read one: those are NaN. (An `inf` comes out as NaN.)
         let zeros: Tile<f32, { [BT, BD] }> = constant(0.0f32, shape![BT, BD]);
         let ones: Tile<f32, { [BT, BD] }> = constant(1.0f32, shape![BT, BD]);
         let inf: Tile<f32, { [BT, BD] }> = constant(f32::INFINITY, shape![BT, BD]);
-        let finite: Tile<bool, { [BT, BD] }> = eq_tile(tv - tv, zeros);
-        let flag: Tile<f32, { [BT, BD] }> = select(finite, zeros, ones);
-        let tv: Tile<f32, { [BT, BD] }> = select(finite, tv, zeros);
-        let one: Tile<f32, { [BT, BT] }> = constant(1.0f32, shape![BT, BT]);
-        let visible: Tile<f32, { [BT, BT] }> = select(seen, one, zero);
-        let out: Tile<f32, { [BT, BD] }> = mma(weights, tv, zeros);
-        let spoiled: Tile<f32, { [BT, BD] }> = mma(visible, flag, zeros);
-        y.store(select(gt_tile(spoiled, zeros), inf - inf, out));
+
+        // One value per query row, kept as a column so that it broadcasts.
+        let mut mx: Tile<f32, { [BT, 1] }> = constant(f32::NEG_INFINITY, shape![BT, 1]);
+        let mut den: Tile<f32, { [BT, 1] }> = constant(0.0f32, shape![BT, 1]);
+        let mut out: Tile<f32, { [BT, BD] }> = constant(0.0f32, shape![BT, BD]);
+        let mut spoiled: Tile<f32, { [BT, BD] }> = constant(0.0f32, shape![BT, BD]);
+        for j in 0i32..p + 1i32 {
+            let tk: Tile<f32, { [BT, BD] }> = part_k.load([j, kv]);
+            let tv: Tile<f32, { [BT, BD] }> = part_v.load([j, kv]);
+            let tkt: Tile<f32, { [BD, BT] }> = tk.transpose();
+            let scores: Tile<f32, { [BT, BT] }> = mma(tq, tkt, zero);
+            let scores: Tile<f32, { [BT, BT] }> = scores * st;
+            // Row `row` sees key `col` of this block when
+            // `j * BT + col <= p * BT + row`.
+            let ahead: i32 = (p - j) * bt;
+            let aheads: Tile<i32, { [BT, BT] }> = ahead.broadcast(shape![BT, BT]);
+            let seen: Tile<bool, { [BT, BT] }> = le_tile(col, row + aheads);
+            let scores: Tile<f32, { [BT, BT] }> = select(seen, scores, ninf);
+
+            let top: Tile<f32, { [BT] }> = reduce_max(scores, 1i32);
+            let top: Tile<f32, { [BT, 1] }> = top.reshape(shape![BT, 1]);
+            let raised: Tile<f32, { [BT, 1] }> = max_tile(mx, top);
+            let keep: Tile<f32, { [BT, 1] }> = exp(mx - raised);
+            mx = raised;
+            let at: Tile<f32, { [BT, BT] }> = raised.broadcast(shape![BT, BT]);
+            let num: Tile<f32, { [BT, BT] }> = exp(scores - at);
+            let sum: Tile<f32, { [BT] }> = reduce_sum(num, 1i32);
+            let sum: Tile<f32, { [BT, 1] }> = sum.reshape(shape![BT, 1]);
+            den = den * keep + sum;
+
+            let finite: Tile<bool, { [BT, BD] }> = eq_tile(tv - tv, zeros);
+            let flag: Tile<f32, { [BT, BD] }> = select(finite, zeros, ones);
+            let tv: Tile<f32, { [BT, BD] }> = select(finite, tv, zeros);
+            let keep: Tile<f32, { [BT, BD] }> = keep.broadcast(shape![BT, BD]);
+            out = mma(num, tv, out * keep);
+            let visible: Tile<f32, { [BT, BT] }> = select(seen, one, zero);
+            spoiled = mma(visible, flag, spoiled);
+        }
+        let den: Tile<f32, { [BT, BD] }> = den.broadcast(shape![BT, BD]);
+        y.store(select(gt_tile(spoiled, zeros), inf - inf, out / den));
     }
 
     /// `1 / (1 + exp(-x))`, elementwise.

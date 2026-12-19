@@ -6,6 +6,7 @@
 use crate::kernels::entries;
 use crate::{KernelError, dims_2d, tiles};
 use cutile::prelude::*;
+use cutile::tile_kernel::CompileOptions;
 
 /// Row by row, the `count` blocks of `width` columns of `x` that start at
 /// block `first` and are `step` blocks apart. `width` is a power of two up to
@@ -96,9 +97,11 @@ pub fn rotate_pairs(
 /// `h / (heads / kv_heads)`. Each token's output is
 /// `softmax_j<=i(q_i · k_j / sqrt(head_dim)) @ v`.
 ///
-/// One block per query head holds the whole sequence in one tile, so
-/// `tokens` is at most [`tiles::SEQUENCE_TILE`]. `head_dim` is a power of two
-/// up to [`tiles::MAX_HEAD`] and `heads` a multiple of `kv_heads`.
+/// One block takes [`tiles::sequence_blocks`] of `tokens` queries of one head
+/// and walks the keys that many tokens at a time with a running softmax, so
+/// the work grows with the square of `tokens`, which is at most
+/// [`tiles::MAX_SEQUENCE`]. `head_dim` is a power of two up to
+/// [`tiles::MAX_HEAD`] and `heads` a multiple of `kv_heads`.
 ///
 /// An `inf` or NaN in a token's `q` spoils that token's row for its head. One
 /// in `k` or `v` spoils the rows from that token on for the heads that read
@@ -130,8 +133,13 @@ pub fn grouped_causal_attention(
             "{heads} query heads do not divide over {kv_heads} key/value heads"
         )));
     }
-    let bt = tiles::sequence_tile(tokens)?;
+    let bt = tiles::sequence_blocks(tokens)?;
     let mut y = api::zeros::<f32>(&[tokens, q_cols]).sync()?;
+    // In a debug profile cutile compiles kernels with device debug
+    // information and no optimisation. For this one, with its loop over the
+    // key blocks, `ptxas` then takes over 12 GiB of host memory (about 3 GiB
+    // without), so it is always compiled without.
+    let options = CompileOptions::new().device_debug(false);
     entries::causal_attention(
         (&mut y).partition([bt, head_dim]),
         q,
@@ -141,6 +149,7 @@ pub fn grouped_causal_attention(
         1.0 / (head_dim as f32).sqrt(),
     )
     .generics(vec![bt.to_string(), head_dim.to_string()])
+    .compile_options(options)
     .sync()?;
     Ok(y)
 }
