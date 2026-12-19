@@ -20,7 +20,8 @@ manager are in
 [docs/design/manager-followups.md](docs/design/manager-followups.md).
 Loading ARC 1.0's weights is specified in
 [docs/design/arc-weights.md](docs/design/arc-weights.md), and running its
-trunk in [docs/design/arc-forward.md](docs/design/arc-forward.md).
+trunk and question head in
+[docs/design/arc-forward.md](docs/design/arc-forward.md).
 
 ## Crates
 
@@ -29,7 +30,7 @@ trunk in [docs/design/arc-forward.md](docs/design/arc-forward.md).
 | [`tiermem`](tiermem/) | VRAM budget manager for tensors of any element type, registered from the device or from host memory: residency hints, eviction (spill to pinned host RAM or rebuild), lookahead eviction, prefetch and asynchronous write-back on copy streams of its own, a pool of page-locked host memory (locked as needed or up front) with a limit, soft-limit pressure callbacks with hysteresis, recoverable budget errors with a diagnostic snapshot, Chrome-trace timeline. |
 | [`tilekernels`](tilekernels/) | Tile kernels on cuTile Rust, each tested against a CPU reference: softmax, RMSNorm, embedding gather, a linear layer, and what ARC's decoder layers need on top of those (rotary positions, causal attention, a causal convolution, the gated delta rule and elementwise gates). |
 | [`weights`](weights/) | Loads safetensors files into a `tiermem` manager from host memory, one tensor at a time, with a hint per tensor name. `weights::arc` knows ARC 1.0's three weight files and which of their tensors to keep on the device. |
-| [`arcmodel`](arcmodel/) | ARC 1.0's shared trunk (embedding, decoder layers 0 to 11, final norm) on weights a `tiermem` manager holds, checked layer by layer against `transformers`. |
+| [`arcmodel`](arcmodel/) | ARC 1.0's shared trunk (embedding, decoder layers 0 to 11, final norm), its three signal heads and its question head (decoder layers 12 to 23 and a pointer) on weights a `tiermem` manager holds, checked against `transformers`. |
 | [`vecadd`](vecadd/) | The original cuTile hello-world: a single tile kernel adding two vectors. |
 
 ## Milestone 1: run a working set larger than the budget
@@ -623,8 +624,8 @@ pointer stays F32 too. This halves `upper` from 996,224,640 to 498,114,912
 bytes. In the reference, over 12 question rows, the rounding moved no
 probability by more than 0.001019 and changed no top option
 ([docs/design/arc-forward.md](docs/design/arc-forward.md), "The question
-head"). That is a measurement of the Python reference, not of this code: the
-question head is not run in Rust yet.
+head"). That is a measurement of the Python reference, not of this code; how
+the Rust code compares with it is in "The question head" below.
 
 The check is an ignored test that reads the real files (downloaded and
 sha256-checked as in [docs/design/arc-weights.md](docs/design/arc-weights.md)):
@@ -1145,11 +1146,120 @@ What this does not show:
 - **Anything about longer sequences.** 64 tokens is a short request; the compute that
   a copy can overlap with probably grows with the length, but that is not measured. Sequences of up to 512
   tokens now run, so `--tokens 512` can be tried; it has not been.
-- **Anything about the kernels as they are now.** These runs are from before the attention, convolution and
-  delta-rule kernels were changed for longer sequences (2026-12-19); they were not repeated.
+- **Anything about the code as it is now.** These runs are from before the attention, convolution and
+  delta-rule kernels were changed for longer sequences, and before the linear layer got its own entry for
+  no bias and a pass began to build the rotary tables once (all 2026-12-19); they were not repeated.
 - **A whole-model number.** Neither series runs the vision tower, the upper layers
   or the heads.
 - **A comparison with another implementation.** One machine, one GPU, a laptop.
+
+## The question head
+
+`arcmodel::question(&mut manager, &arc, &question)` answers one question about a
+conversation with ARC's question head: the embedding, the trunk's layers 0 to
+11, the upper layers 12 to 23 (15, 19 and 23 use full attention), the trunk's
+final norm, and a pointer from the question to each option.
+
+```text
+hidden  = final norm of layer 23's output (the trunk's norm weight)
+query   = hidden at the last token
+options = hidden at each option line's last token
+logits  = (k(options) @ q(query)) / sqrt(256) * exp(log_scale)
+p       = softmax(logits / T)     T: noul 1.20193, choice 1.03859, score 1.8292
+```
+
+The formula, the temperatures and the number of options are what the head's
+`manifest.json` states. Layer 12 takes layer 11's output before the norm. A
+`Noul` (yes or no) question has exactly 2 options, a `Choice` 1 to 64 and a
+`Score` 1 to 10; the conversation and the question together are 1 to 512 tokens.
+The result is one logit and one probability per option. The matrix work runs on
+the device in F32; the dot products, the scale and the softmax on the host in
+F64.
+
+**Rendering is not implemented.** The caller passes token ids and, for each
+option, the offset in them of the last token of its line. The reference renders
+this after the conversation:
+
+```text
+<|im_start|>user\nQuestion about the text above: {question}\n{header}\n
+{id}: {text}\n            one per option; just {id}\n if text is empty or equals id
+<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n
+```
+
+The header is "Answer true or false." (noul), "Score on this scale (low to
+high):" (score) or "Choose one option:" (choice).
+
+**Each question runs the whole conversation again**, through all 24 layers.
+There is no KV cache, and nothing is kept from one question to the next.
+
+The reference is the same formula in `transformers` 5.26.0 with `torch` 2.15.0
+on the CPU, with the upper weights rounded to BF16 as the loader rounds them
+([`tools/arc_reference.py`](tools/arc_reference.py) `--question`; the tokenizer
+is downloaded as in
+[docs/design/arc-forward.md](docs/design/arc-forward.md), "The question head").
+
+```sh
+uv run tools/arc_reference.py --question ~/models/arc-goldens \
+  ~/models/arc-tokenizer/tokenizer.json ~/models/arc-1.0-20261111 \
+  ~/models/arc-ref/question.safetensors
+ARC_DIR=$HOME/models/arc-1.0-20261111 ARC_QUESTION=$HOME/models/arc-ref/question.safetensors \
+  cargo test --release -p arcmodel --test question -- --ignored --nocapture --test-threads=1
+```
+
+RTX 5080 Laptop, WSL2, 2026-12-20, commit `d26c676` (raw output in
+[docs/benchmarks/reference/2026-12-20-question-tests.txt](docs/benchmarks/reference/2026-12-20-question-tests.txt)).
+The 12 questions are four of the published conversations with one question of
+each kind, 57 to 368 tokens.
+
+| Check | Result | Limit |
+|---|---|---|
+| Each upper layer on the reference's own input, 69 tokens | largest 1.4e-6, relative | 1e-4 |
+| All 24 layers chained from the token ids, 69 tokens | 1.3e-6, relative | 1e-4 |
+| Logits of the 12 questions | largest 4.5e-6, relative, per logit | 1e-4 |
+| Probabilities of the 12 questions | largest difference 1.1e-6 | 1e-4 |
+| Most likely option | the reference's in 12 of 12 | the same |
+| 600 MiB budget against room for everything, two questions in a row (69 and 368 tokens) | bit for bit | the same bits |
+| At 600 MiB, after both | 404 evictions (404 clean), 607 reloads, 2,899,125,864 bytes to the device, 0 to the host, peak resident 628,501,120 bytes | |
+
+A layer's error is the largest absolute difference over the largest magnitude
+in the reference tensor.
+
+What this shows:
+
+- **The Rust code computes the manifest's formula**, on these 12 inputs, as
+  `transformers` does, to within F32 rounding.
+- **Evicting does not change the answer**, and nothing is copied back to the
+  host.
+
+What cannot be checked, and what was not:
+
+- **That these are the answers Rayline gives.** We found no public goldens for
+  this head. The reference is our own script, written from the manifest, so
+  agreement shows that Rust computes that formula, not that the formula gives
+  Rayline's answers.
+- **Three things the release does not say**, which the reference and this code's
+  callers assume:
+  1. the suffix is tokenized in pieces: one for the opening, one per option
+     line, one for the tail (on the 12 questions, tokenizing it in one piece
+     gives the same ids);
+  2. a noul question's option ids are `true` and `false`;
+  3. where the manifest writes a backslash and an `n`, it means a newline. This
+     one matters: in a run of the reference that read the opening literally,
+     probabilities differed by up to 0.048.
+- **That the release's trunk is the one the head was trained on.** The manifest
+  gives a digest of that trunk (`base_model.trunk_lower_digest`); it could not
+  be reproduced.
+- **More than 3 options on real weights.** 10 and 64 are only checked to be
+  accepted.
+- **Speed.** Nothing was timed. `arcmodel/examples/questionbench.rs` times a
+  question under budgets of 1536 MiB (everything fits; the working set is about
+  1437 MiB), 768 and 512; it has not been run as a benchmark. There is no
+  quarter budget: the embedding table alone is 485 MiB and moves whole.
+
+```sh
+ARC_DIR=$HOME/models/arc-1.0-20261111 \
+  cargo run --release -p arcmodel --example questionbench
+```
 
 ## Limitations
 
@@ -1176,11 +1286,13 @@ What this does not show:
   and lists tensors with no elements without managing them.
 - ARC's embedding table (485 MiB) moves as a whole, although a request reads
   a few of its rows.
-- The places where the trunk and the signal heads depart from what Rayline
-  publishes (F32 activations, token ids instead of requests, the 512-token
-  limit, the inferred activation, and the rotary range until 2026-12-15) are
-  listed in [docs/design/arc-forward.md](docs/design/arc-forward.md),
-  "Deviations from the published reference behavior".
+- The places where the trunk, the signal heads and the question head depart
+  from what Rayline publishes, or assume what it does not say (F32 activations,
+  token ids instead of requests, the 512-token limit, the inferred activation,
+  the question head's three assumptions and its F64 dot products, and the
+  rotary range until 2026-12-15) are listed in
+  [docs/design/arc-forward.md](docs/design/arc-forward.md), "Deviations from
+  the published reference behavior".
 - Under a host limit, `register_host` can succeed and leave tensors that
   cannot be loaded. It takes the clean copies of resident tensors to make
   room, so evicting one of those needs a new copy. If the limit is then full,
@@ -1257,23 +1369,29 @@ What this does not show:
 - No benchmark runs these kernels on managed tensors; only tests do. Softmax
   on its own has not been run on them (attention has its own inside the
   kernel).
-- `arcmodel` runs the trunk and the three signal heads. The question head
-  (upper layers and pointer), the vision tower and the routing heads load but
-  do not run. The signal heads' activation (ReLU) is inferred from the
-  published results, not published.
-- The trunk takes one sequence of 1 to 512 token ids, with no batching and no
-  KV cache. There is no tokenizer. Rayline's published limit is 32,768; nothing
-  over 512 has been run.
-- Full attention (layers 3, 7 and 11) reads every earlier token for every
-  token, so its work grows with the square of the sequence length.
+- `arcmodel` runs the trunk, the three signal heads and the question head. The
+  vision tower and the routing heads load but do not run. The signal heads'
+  activation (ReLU) is inferred from the published results, not published.
+- The question head has no published goldens: it is checked only against a
+  reference of the same formula (see "The question head"). It does not render
+  a question, and each question runs the whole conversation again.
+- The trunk and the question head take one sequence of 1 to 512 token ids,
+  with no batching and no KV cache. There is no tokenizer. Rayline's published
+  limit is 32,768; nothing over 512 has been run
+  ([issue #34](https://github.com/JuL-sezaR/rustile/issues/34)).
+- Full attention (layers 3, 7 and 11, and 15, 19 and 23 in the question head)
+  reads every earlier token for every token, so its work grows with the square
+  of the sequence length.
 - The trunk keeps ARC's weights in BF16 (two small tensors per linear
   attention layer are F32) and computes activations in F32. It was compared
   with an F32 reference on inputs of 23, 321 and 512 tokens (layer by layer
-  only at 23), not with a BF16 run.
-- The trunk is timed only under a budget, at 64 tokens, and only the trunk (see
-  "ARC's trunk under a budget"). Those runs are from before the kernels were
-  changed for longer sequences and have not been repeated. It launches one
-  kernel per step and waits for each, and has not been tuned.
+  only at 23), and through the signal heads on all 26 published requests (23
+  to 274 tokens); not with a BF16 run.
+- The only timings of ARC here are of the trunk alone, under a budget, at 64
+  tokens (see "ARC's trunk under a budget"), from before the kernel and pass
+  changes of 2026-12-19; they have not been repeated. The question head is not
+  timed. A pass launches one kernel per step and waits for each, and has not
+  been tuned.
 
 ## Building
 
@@ -1289,4 +1407,5 @@ ARC_DIR=$HOME/models/arc-1.0-20261111 \
   cargo test --release -p weights --test arc -- --ignored
 cargo test -p arcmodel      # the unit tests; they do not need a GPU
 # The trunk against the reference: see "Running ARC 1.0's trunk".
+# The question head against its reference: see "The question head".
 ```
