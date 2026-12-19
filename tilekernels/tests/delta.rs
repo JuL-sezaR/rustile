@@ -26,20 +26,68 @@ fn values(n: usize, seed: u64, scale: f32) -> Vec<f32> {
     rnd(n, seed).into_iter().map(|v| v * scale).collect()
 }
 
+/// The convolution of random inputs against the reference.
+fn check_conv(tokens: usize, channels: usize, width: usize) {
+    let xs = values(tokens * channels, 1, 2.0);
+    let ws: Vec<bf16> = from_f32s(&values(channels * width, 2, 1.0));
+    let x = dev(xs.clone(), &[tokens, channels]);
+    let w = dev(ws.clone(), &[channels, 1, width]);
+    let y = causal_conv_silu(&x, &w).expect("convolution");
+    assert_eq!(y.shape(), [tokens as i32, channels as i32]);
+    let want = reference::causal_conv_silu(&to_f64s(&xs), &to_f64s(&ws), tokens, channels, width);
+    close(&format!("conv {tokens}x{channels}x{width}"), &y, &want);
+}
+
 #[test]
 fn the_convolution_matches_the_reference() {
     // ARC's 6144 channels, and sizes around the tiles.
-    for (tokens, channels, width) in [(23, 6144, 4), (1, 64, 4), (33, 65, 4), (5, 3, 2), (4, 7, 1)]
-    {
-        let xs = values(tokens * channels, 1, 2.0);
-        let ws: Vec<bf16> = from_f32s(&values(channels * width, 2, 1.0));
-        let x = dev(xs.clone(), &[tokens, channels]);
-        let w = dev(ws.clone(), &[channels, 1, width]);
-        let y = causal_conv_silu(&x, &w).expect("convolution");
-        assert_eq!(y.shape(), [tokens as i32, channels as i32]);
-        let want =
-            reference::causal_conv_silu(&to_f64s(&xs), &to_f64s(&ws), tokens, channels, width);
-        close(&format!("conv {tokens}x{channels}x{width}"), &y, &want);
+    for (tokens, channels, width) in [
+        (23, 6144, 4),
+        (129, 6144, 4),
+        (1, 64, 4),
+        (33, 65, 4),
+        (5, 3, 2),
+        (4, 7, 1),
+    ] {
+        check_conv(tokens, channels, width);
+    }
+}
+
+/// One test per length, so that each can be run alone. Above 64 tokens the
+/// kernel works in blocks of 64. The 65 channels are one over a tile of
+/// columns.
+macro_rules! conv_lengths {
+    ($($name:ident: $tokens:literal,)*) => {$(
+        #[test]
+        fn $name() {
+            check_conv($tokens, 65, 4);
+        }
+    )*};
+}
+
+conv_lengths! {
+    the_convolution_over_65_tokens: 65,
+    the_convolution_over_1_token: 1,
+    the_convolution_over_16_tokens: 16,
+    the_convolution_over_17_tokens: 17,
+    the_convolution_over_63_tokens: 63,
+    the_convolution_over_64_tokens: 64,
+    the_convolution_over_66_tokens: 66,
+    the_convolution_over_67_tokens: 67,
+    the_convolution_over_100_tokens: 100,
+    the_convolution_over_128_tokens: 128,
+    the_convolution_over_129_tokens: 129,
+    the_convolution_over_321_tokens: 321,
+    the_convolution_over_512_tokens: 512,
+}
+
+#[test]
+fn the_convolution_window_may_be_one_token_longer_than_the_block_tile() {
+    // The last tap of a window of `BT + 1` reaches exactly `BT` rows back:
+    // the same place in the block before. `BT` is 16 for 5 tokens and 64
+    // from 33 tokens on.
+    for (tokens, width) in [(5, 17), (65, 65), (129, 65)] {
+        check_conv(tokens, 3, width);
     }
 }
 
@@ -122,6 +170,12 @@ fn wrong_arguments_are_reported_before_launching() {
     let w: Tensor<bf16> = dev(from_f32s(&rnd(8 * 4, 2)), &[8, 4]);
     expect_shape_error(causal_conv_silu(&x, &w), "a 2-D weight");
 
+    let w: Tensor<bf16> = dev(from_f32s(&rnd(8 * 18, 2)), &[8, 1, 18]);
+    expect_shape_error(causal_conv_silu(&x, &w), "a window over BT + 1 = 17");
+    let long = dev(vec![0.0f32; 513], &[513, 1]);
+    let w: Tensor<bf16> = dev(from_f32s(&rnd(4, 2)), &[1, 1, 4]);
+    expect_shape_error(causal_conv_silu(&long, &w), "513 tokens");
+
     let a_log = dev(rnd(8, 3), &[8]);
     let dt: Tensor<bf16> = dev(from_f32s(&rnd(7, 4)), &[7]);
     expect_shape_error(delta_decay(&x, &a_log, &dt), "dt_bias too short");
@@ -168,6 +222,33 @@ fn a_bad_value_in_the_convolution_input_reaches_only_its_channel_and_its_window(
                 channels,
                 Reads::AllNonFinite,
                 |row, col| col == 5 && (bad_token..bad_token + width).contains(&row),
+            );
+        }
+    }
+}
+
+#[test]
+fn a_bad_value_before_a_block_boundary_spoils_only_the_four_rows_that_read_it() {
+    // Row 62 is in the first block of 64; with width 4, rows 62 to 65 read
+    // it, two of them in the second block. Column 64 is in the second tile of
+    // columns, and a third block of rows follows.
+    let (tokens, channels, width, bad_token) = (129, 65, 4, 62);
+    let ws: Vec<bf16> = from_f32s(&values(channels * width, 2, 1.0));
+    let w = dev(ws.clone(), &[channels, 1, width]);
+    for bad_col in [5, 64] {
+        for bad in BAD {
+            let mut xs = values(tokens * channels, 1, 2.0);
+            xs[bad_token * channels + bad_col] = bad;
+            let y = causal_conv_silu(&dev(xs.clone(), &[tokens, channels]), &w).expect("conv");
+            let want =
+                reference::causal_conv_silu(&to_f64s(&xs), &to_f64s(&ws), tokens, channels, width);
+            check_contained(
+                &format!("conv {bad} in token {bad_token}, column {bad_col}"),
+                &host(&y),
+                &want,
+                channels,
+                Reads::AllNonFinite,
+                |row, col| col == bad_col && (62..=65).contains(&row),
             );
         }
     }
