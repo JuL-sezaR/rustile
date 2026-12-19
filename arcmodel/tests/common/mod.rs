@@ -55,11 +55,7 @@ impl Reference {
     pub fn open() -> Self {
         let mut reference =
             Self::open_unchecked("ARC_REF", "the file tools/arc_reference.py wrote");
-        let ids: Vec<i32> = reference
-            .i64s("ids")
-            .into_iter()
-            .map(|id| id as i32)
-            .collect();
+        let ids = reference.token_ids("ids");
         assert_eq!(ids, IDS, "the reference was made from other token ids");
         reference
     }
