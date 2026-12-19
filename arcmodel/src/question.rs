@@ -102,8 +102,11 @@ pub struct Answer {
 /// Works as [`crate::trunk`] does with the manager: it declares the order it
 /// will ask for the weights in ([`Manager::expect_accesses`]), then makes each
 /// stage's weights resident as it gets to it. The access plan is the pass's
-/// own: one declared before the call is discarded, and none is left behind,
-/// also when the pass fails.
+/// own. Once the question has passed its checks, and the embedding table, the
+/// norm and the pointer's tensors have been found, a plan declared before the
+/// call is discarded, and none is left behind, also when the pass fails. A call
+/// refused before that ([`ModelError::Input`] or [`ModelError::Missing`])
+/// leaves the caller's plan as it was, as `trunk` does.
 ///
 /// A question that does not fit its kind or the model is
 /// [`ModelError::Input`], and nothing is launched.
