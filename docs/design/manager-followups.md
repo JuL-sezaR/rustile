@@ -334,6 +334,37 @@ workload.
 - Row-granular residency for embedding tables, and trying two copy streams on
   a device with more than one async engine (there is no such device here).
 
+## Review follow-ups (issue #8)
+
+Written 2026-12-19, after the work, on the branch `tiermem-hardening` (not
+merged). It is a record, not a spec.
+
+Fixed:
+
+- A tensor still held by a failed copy makes `tensor_mut` and `unregister`
+  return `TierError::Device` instead of panicking.
+- The automatic prefetch no longer fails an access that succeeded. Its
+  failures and the write-behind's are counted (`Stats::prefetch_failures`,
+  `Stats::write_behind_skipped`), and `EventKind::PrefetchFailed` marks the
+  former in the trace.
+- The trace is bounded (`Config::trace_capacity`, `Trace::dropped`,
+  `Manager::clear_trace`), the Chrome export records how many events were
+  dropped, and `trunkbench` stops with an error instead of summing the stall
+  from a trace that dropped any.
+- `register` and `register_with` refuse a spill-backed tensor of more than
+  `i32::MAX` elements. The check is tested on its own; no tensor that large
+  was registered.
+- A rebuilt tensor of another shape than registered is refused.
+
+Tests added for behaviour that had none: `EvictLru` with automatic prefetch,
+write-behind with `Hot` and `Pinned` tensors, a kernel writing through
+`tensor_mut`, and `HostPool` on its own.
+
+Left, in issue #32: real copy failures are untested (they need a faulting
+device); `SaveToHost` does not see a kernel write still in flight; and
+`evict` does not check for a handle held by a failed copy (found by reading,
+possibly unreachable).
+
 ## Open questions
 
 None yet.
