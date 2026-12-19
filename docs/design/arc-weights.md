@@ -390,8 +390,10 @@ ARC_DIR=$HOME/models/arc-1.0-20261111 \
 (`--release`: converting 1.1 billion elements in a debug build is slow.)
 
 Setup: `Config::new(768 << 20, Policy::EvictLru)` (805,306,368 bytes; lazy
-page-locking, no host limit). `arc::load`. Then assert, with these exact
-numbers taken from the headers on 2026-12-03:
+page-locking, no host limit). `arc::load`. Then assert these exact numbers.
+They were taken from the headers on 2026-12-03, except those that follow from
+the rounding (1_792_787_844 bytes loaded, UPPER's 498_114_912 and its 141 BF16
+and 18 F32 tensors), which are from 2026-12-19:
 
 - `model.len() == 421`, `upper.len() == 159`, `pointer.len() == 3`.
 - 581 entries have an id; the two without are `stage_one.ens_draws` and
