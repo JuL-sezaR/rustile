@@ -55,7 +55,7 @@ pub fn linear_into<E: Float>(
 
 /// [`linear`] with F32 input and BF16 weights, which the kernel converts to
 /// F32 a tile at a time, so no F32 copy of the weight is ever made. F32
-/// output and bias.
+/// output and bias. With `bias: None` no bias is allocated or added.
 pub fn linear_bf16w(
     x: &Tensor<f32>,
     w: &Tensor<bf16>,
@@ -64,22 +64,25 @@ pub fn linear_bf16w(
     let (m, k, n) = check(x, w, bias)?;
     let t = LinearTiles::for_shape(m, k, n)?;
     let mut y = api::zeros::<f32>(&[m, n]).sync()?;
-    let zero;
-    let bias = match bias {
-        Some(b) => b,
-        None => {
-            zero = api::zeros::<f32>(&[n]).sync()?;
-            &zero
+    let generics = vec![
+        bf16::DTYPE.as_str().to_string(),
+        t.bm.to_string(),
+        t.bn.to_string(),
+        t.bk.to_string(),
+    ];
+    let out = (&mut y).partition([t.bm, t.bn]);
+    match bias {
+        Some(b) => {
+            entries::linear_mixed_f32(out, x, w, b)
+                .generics(generics)
+                .sync()?;
         }
-    };
-    entries::linear_mixed_f32((&mut y).partition([t.bm, t.bn]), x, w, bias)
-        .generics(vec![
-            bf16::DTYPE.as_str().to_string(),
-            t.bm.to_string(),
-            t.bn.to_string(),
-            t.bk.to_string(),
-        ])
-        .sync()?;
+        None => {
+            entries::linear_mixed_f32_no_bias(out, x, w)
+                .generics(generics)
+                .sync()?;
+        }
+    }
     Ok(y)
 }
 

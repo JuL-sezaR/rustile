@@ -214,6 +214,29 @@ pub(crate) mod entries {
         y.store(acc + tb);
     }
 
+    /// [`linear_mixed_f32`] without the bias term.
+    #[cutile::entry()]
+    fn linear_mixed_f32_no_bias<E: ElementType, const BM: i32, const BN: i32, const BK: i32>(
+        y: &mut Tensor<f32, { [BM, BN] }>,
+        x: &Tensor<f32, { [-1, -1] }>,
+        w: &Tensor<E, { [-1, -1] }>,
+    ) {
+        let part_x = x.partition(shape![BM, BK]);
+        let part_w = w.partition(shape![BN, BK]);
+        let pid: (i32, i32, i32) = get_tile_block_id();
+        let k: i32 = x.shape()[1];
+        let nk: i32 = ceil_div(k, BK);
+        let mut acc: Tile<f32, { [BM, BN] }> = constant(0.0f32, shape![BM, BN]);
+        for i in 0i32..nk {
+            let tx: Tile<f32, { [BM, BK] }> = part_x.load([pid.0, i]);
+            let tw: Tile<E, { [BN, BK] }> = part_w.load([pid.1, i]);
+            let tw: Tile<f32, { [BN, BK] }> = convert_tile(tw);
+            let twt: Tile<f32, { [BK, BN] }> = tw.transpose();
+            acc = mma(tx, twt, acc);
+        }
+        y.store(acc);
+    }
+
     /// [`rmsnorm_f32`] with `f32` input and the gain `1 + w`, `w` of type `E`.
     #[cutile::entry()]
     fn rmsnorm_zero_centered_f32<E: ElementType, const BM: i32, const BD: i32>(
