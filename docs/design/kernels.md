@@ -106,9 +106,12 @@ around:
   type-check** in a generic kernel (`df.broadcast(shape![BM])` gives
   `Tile<f32, {[2]}>` against `Tile<f32, {[BM]}>`). Broadcasting to
   `y.shape()` works, which is what the kernels below do.
-- **No reduction across tiles in one launch.** A block can only store its own
-  tile, so a row that is reduced (softmax, RMSNorm) has to fit in one tile.
-  See "Tile-shape rules" for the consequence.
+- **No reduction across tiles in one launch with a direct partition.** With
+  one, a block can only store its own tile, so the row kernels here (softmax,
+  RMSNorm) keep a whole row in one tile. See "Tile-shape rules" for the
+  consequence. This is not so for a mapped partition: with an `OWNED` map axis
+  a block owns that axis, walks its tiles in a loop and may store each one.
+  `gated_delta` does that along the tokens.
 - BF16 output is not designed: kernels that compute write F32 (or F64 for F64
   input). Converting F32 to BF16 on store was not probed.
 
