@@ -26,6 +26,10 @@ Work is on the branch `arc-weights`.
 | 14 | Done: `weights::arc` and the ignored real-file test, which passed on 2026-12-03 (commit `2a53353`). Two additions to the spec: tests of `arc::load` on small files (the layer prefix and rollback across files), and the walk also checks the vision tower and the routing heads, so all 581 registered tensors (and F64, I64, U8, which only the routing heads hold) are compared with the file. |
 | 15 | Done: README section "Loading safetensors files", crate row, Limitations, and a comment on issue #4. |
 
+Changed on 2026-12-19: `load_file_as` was added and `weights::arc::load` now
+rounds the question head's upper layers to BF16. Section 14 below describes
+that; the byte counts there are the new ones.
+
 ## Decisions (made 2026-12-03 with a four-voice council; do not reopen)
 
 1. **No benchmark in this round.** All three outside voices said the full,
@@ -340,6 +344,9 @@ pub struct ArcWeights {
 }
 
 /// Loads MODEL, UPPER and POINTER from `dir`, in that order, with `hint`.
+/// The F32 tensors of UPPER are rounded to BF16, except the names ending in
+/// "linear_attn.A_log" and "linear_attn.norm.weight" (18 tensors, 5,184
+/// bytes), through `load_file_as`, which allows no other change of type.
 /// If a later file fails, the tensors of the earlier files are unregistered
 /// too, so the manager is as it was.
 pub fn load(mgr: &mut tiermem::Manager, dir: &std::path::Path) -> Result<ArcWeights, LoadError>;
@@ -393,12 +400,15 @@ numbers taken from the headers on 2026-12-03:
 - `layer(i).len()` is 11 for i in {3, 7, 11, 15, 19, 23} and 14 for the
   other 18.
 - After loading: `resident_bytes == 0`,
-  `spilled_bytes == host_bytes == 2_290_897_572`.
+  `spilled_bytes == host_bytes == 1_792_787_844` (2_290_897_572 in the files;
+  UPPER goes from 996_224_640 to 498_114_912).
+- UPPER holds 141 BF16 and 18 F32 tensors; POINTER stays F32.
 - Snapshot: 181 entries are `Hint::Hot`, and their `bytes` sum to
   501,321,656.
 
 Walk, in this order, `ensure_resident` on each group and, right after, check
-every tensor of the group byte for byte against the file:
+every tensor of the group byte for byte against the file (a rounded one
+against the file's values rounded by integer arithmetic in the test):
 `[embedding]`, `layer(0)` to `layer(11)`, `[model.language_model.norm.weight]`,
 all `signals.*` ids (21), `layer(12)` to `layer(23)`, the 3 pointer ids. To
 check a tensor, read it back from the device (`tensor::<T>(id)`, then
@@ -412,10 +422,10 @@ At the end assert: all 181 Hot entries are resident; the embedding is not;
 `peak_resident_bytes <= 805_306_368`. Print one line each for
 `pinned_bytes`, `pin_time`, `evictions`, `clean_evictions`, `reloads`,
 `bytes_to_device` and `peak_resident_bytes`. Why the Hot set survives: it is
-478 MiB, so 290 MiB is left, room for 3 upper layers at a time (82.23 MiB
-each); Evictable tensors are always evicted before Hot ones.
+478 MiB, so 290 MiB is left, room for 7 upper layers at a time (at most
+41.11 MiB each in BF16); Evictable tensors are always evicted before Hot ones.
 
-This test reads 2.2 GB, page-locks about 2.13 GiB and needs about 1 GB of
+This test reads 2.2 GB, page-locks about 1.67 GiB and needs about 1 GB of
 extra host memory at its peak (the embedding's bytes and its converted copy).
 
 ### 15. README and issue
