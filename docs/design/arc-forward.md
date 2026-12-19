@@ -719,7 +719,7 @@ their norm give the 12-layer trunk reference's values bit for bit (the fixed
 conversation's last token is within 1e-4 relative of the trunk's (1.2e-6
 measured); `torch`'s BF16 rounding of every rounded upper weight is round half
 to even, and a NaN stays NaN. `torch` writes every NaN as `0xFFFF` (see the
-saved table); the Rust rounding has to match that.
+saved table); the Rust test only asks that a NaN stays NaN.
 
 **The BF16 gate.** Every row runs twice: the upper weights in F32, as the file
 holds them, and rounded to BF16 (all but `linear_attn.A_log` and
