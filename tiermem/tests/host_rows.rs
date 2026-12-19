@@ -129,6 +129,20 @@ fn writing_to_a_tensor_ends_the_copy_until_the_next_spill() {
 }
 
 #[test]
+fn a_clean_copy_freed_for_the_host_limit_is_gone() {
+    let mut m = Manager::new(Config {
+        host_limit_bytes: BYTES,
+        ..Config::new(BYTES, Policy::EvictLru)
+    });
+    let a = from_host(&mut m);
+    m.ensure_resident(&[a]).unwrap();
+    let b = from_host(&mut m);
+    assert_eq!(m.stats().clean_copies_dropped, 1);
+    assert_eq!(read(&m, a, &[0]), None, "b's host block was a's copy");
+    assert_eq!(read(&m, b, &[2]), Some(expected(&[2])));
+}
+
+#[test]
 fn a_tensor_being_written_back_gives_none_until_the_copy_is_noticed() {
     let mut m = Manager::new(Config::new(BIG, Policy::EvictLru));
     let a = m.register(filled(7.0, &[BIG_N]), Hint::Evictable).unwrap();
