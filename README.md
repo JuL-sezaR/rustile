@@ -1181,8 +1181,19 @@ What this does not show:
   not measured: the benchmark's layers are all the same size.
 - Eager allocation moves page-locking into setup but does not make it
   cheaper (about 0.3 ms per MiB either way).
-- A failed prefetch on the copy stream is reported by the next
-  `ensure_resident` of that tensor, which leaves it spilled.
+- Automatic prefetch and its write-behind are best effort: `ensure_resident`
+  succeeds once the tensors it was asked for are resident. A failure after
+  that is only counted, in `Stats::prefetch_failures`, or in
+  `Stats::write_behind_skipped` for lack of host memory; a prefetch that
+  finds no room is not counted. A copy that was started and then fails is
+  reported by the next `ensure_resident` of that tensor, which leaves it
+  spilled.
+- No test makes a real copy fail; that needs a faulting device. The copy to
+  the host does not take cutile's access leases, so it does not see a kernel
+  write still in flight on the tensor (issue #32).
+- The trace holds `Config::trace_capacity` events (a million by default).
+  Later ones are only counted (`Trace::dropped`, and in the Chrome export)
+  until `clear_trace`.
 - Softmax and RMSNorm need a row to fit in one tile (at most 16,777,216 columns): in
   cutile 0.4 a block can only store its own tile, so a row cannot be reduced
   across blocks. The first call's compile time grows with the row width
