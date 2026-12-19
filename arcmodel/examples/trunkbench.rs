@@ -34,25 +34,17 @@
 mod common;
 
 use std::error::Error;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use arcmodel::{HIDDEN, LAYERS, ModelError, embed, layer, trunk};
-use common::{Counters, MIB, Summary, count, hidden, hidden_text, stall, table};
+use common::{MIB, Measured, Setup, arc_dir, check_counts, exit_code, ids, manager, number, value};
 use cutile::api;
 use cutile::half::bf16;
 use cutile::prelude::{DeviceOp, Reshape, Tensor, ToHostVecOp};
 use tiermem::{Config, Manager, Policy, TensorId};
 use weights::arc::{self, ArcWeights};
-
-/// The 23 token ids of `arcmodel/tests/common/mod.rs`, repeated up to the
-/// length asked for.
-const IDS: [i32; 23] = [
-    760, 6511, 314, 9338, 369, 11, 248044, 1024, 77, 130000, 42, 9, 200001, 5, 3333, 18, 99999, 2,
-    248319, 0, 4096, 65535, 12345,
-];
 
 const USAGE: &str =
     "usage: trunkbench [--series trunk|layers] [--tokens N] [--runs N] [--warmup N]";
@@ -96,16 +88,6 @@ struct Args {
     warmup: usize,
 }
 
-fn value(it: &mut impl Iterator<Item = String>, name: &str) -> Result<String, String> {
-    it.next().ok_or_else(|| format!("{name} needs a value"))
-}
-
-fn number(it: &mut impl Iterator<Item = String>, name: &str) -> Result<usize, String> {
-    let v = value(it, name)?;
-    v.parse()
-        .map_err(|_| format!("{name} needs a number, not {v:?}"))
-}
-
 fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     let mut out = Args {
         series: Series::Trunk,
@@ -132,157 +114,14 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     if out.tokens < 1 {
         return Err("--tokens needs at least 1".to_string());
     }
-    if out.runs < 5 {
-        return Err("--runs needs at least 5".to_string());
-    }
-    if out.warmup < 1 {
-        return Err("--warmup needs at least 1".to_string());
-    }
+    check_counts(out.runs, out.warmup)?;
     Ok(out)
 }
 
-/// One way to run a request: the policy, and how many tensors ahead to prefetch.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct Setup {
-    label: &'static str,
-    policy: Policy,
-    prefetch_depth: usize,
-}
-
-const FITS: Setup = Setup {
-    label: "fits",
-    policy: Policy::EvictLookahead,
-    prefetch_depth: 0,
-};
-const LRU: Setup = Setup {
-    label: "LRU",
-    policy: Policy::EvictLru,
-    prefetch_depth: 0,
-};
-const LOOKAHEAD: Setup = Setup {
-    label: "lookahead",
-    policy: Policy::EvictLookahead,
-    prefetch_depth: 0,
-};
-const PREFETCH_14: Setup = Setup {
-    label: "lookahead, prefetch 14",
-    policy: Policy::EvictLookahead,
-    prefetch_depth: 14,
-};
-const PREFETCH_28: Setup = Setup {
-    label: "lookahead, prefetch 28",
-    policy: Policy::EvictLookahead,
-    prefetch_depth: 28,
-};
-/// The configurations of a budget that does not fit.
-const SQUEEZED: [Setup; 4] = [LRU, LOOKAHEAD, PREFETCH_14, PREFETCH_28];
-
-/// What runs, in order: the budget that fits first (its output is the
-/// reference for the others), then each smaller one with every configuration.
+/// What runs, in order: the series' budgets with the configurations of
+/// [`common::plan`].
 fn plan(series: Series) -> Vec<(usize, Setup)> {
-    let [fits, smaller @ ..] = series.budgets_mib();
-    let mut plan = vec![(fits, FITS)];
-    for budget_mib in smaller {
-        plan.extend(SQUEEZED.map(|setup| (budget_mib, setup)));
-    }
-    plan
-}
-
-fn ids(tokens: usize) -> Vec<i32> {
-    IDS.iter().copied().cycle().take(tokens).collect()
-}
-
-/// Where `got` and `want` first differ in their bits, with both values. A NaN
-/// equals the same NaN, and 0.0 differs from -0.0. The two have the same length.
-fn first_difference(got: &[f32], want: &[f32]) -> Option<(usize, f32, f32)> {
-    got.iter()
-        .zip(want)
-        .position(|(g, w)| g.to_bits() != w.to_bits())
-        .map(|i| (i, got[i], want[i]))
-}
-
-/// A timed request whose output was not the reference's.
-#[derive(Debug, PartialEq)]
-struct Difference {
-    request: usize,
-    index: usize,
-    got: f32,
-    want: f32,
-}
-
-/// One configuration's results.
-struct Measured {
-    budget_mib: usize,
-    setup: Setup,
-    /// One time per timed request.
-    times: Vec<Duration>,
-    /// Per timed request.
-    counters: Counters,
-    /// Per timed request: the sum of the durations of the `Reload` events.
-    stall: Duration,
-    /// Over the whole run, warmup included.
-    peak_resident_bytes: usize,
-    /// All the warmup requests together. Only the real-file test reads it: the
-    /// first request after loading reloads every tensor it uses.
-    #[cfg_attr(not(test), allow(dead_code))]
-    warmup_reloads: u64,
-    /// The output of the first timed request.
-    first_output: Vec<f32>,
-    differences: Vec<Difference>,
-}
-
-const HEADER: [&str; 10] = [
-    "Budget (MiB)",
-    "Configuration",
-    "Per request, ms: median (min to max)",
-    "Reloads",
-    "To device (MiB)",
-    "To host (MiB)",
-    "Prefetches (cancelled)",
-    "Stall (ms)",
-    "Hidden",
-    "Peak resident (MiB)",
-];
-
-/// The table's rows, in the order of `results`. "Hidden" is for the
-/// configurations that prefetch: against the lookahead run of the same budget
-/// and the run that fits.
-fn rows(results: &[Measured]) -> Vec<Vec<String>> {
-    let median = |m: &Measured| Summary::of(&m.times).median;
-    results
-        .iter()
-        .map(|m| {
-            let c = &m.counters;
-            let hidden_cell = if m.setup.prefetch_depth == 0 {
-                "—".to_string()
-            } else {
-                let lookahead = results
-                    .iter()
-                    .find(|r| r.setup == LOOKAHEAD && r.budget_mib == m.budget_mib);
-                let fits = results.iter().find(|r| r.setup == FITS);
-                match (lookahead, fits) {
-                    (Some(l), Some(f)) => hidden_text(hidden(median(l), median(m), median(f))),
-                    _ => "—".to_string(),
-                }
-            };
-            vec![
-                m.budget_mib.to_string(),
-                m.setup.label.to_string(),
-                Summary::of(&m.times).to_string(),
-                count(c.reloads),
-                format!("{:.1}", c.to_device_mib),
-                format!("{:.1}", c.to_host_mib),
-                format!(
-                    "{} ({})",
-                    count(c.prefetches),
-                    count(c.prefetches_cancelled)
-                ),
-                format!("{:.1}", m.stall.as_secs_f64() * 1000.0),
-                hidden_cell,
-                (m.peak_resident_bytes / MIB).to_string(),
-            ]
-        })
-        .collect()
+    common::plan(series.budgets_mib())
 }
 
 /// What the output says about what was timed and what was left out.
@@ -305,21 +144,13 @@ fn notes(args: &Args) -> String {
             "This is layers 0 to 11 alone, less than the trunk and not a whole-model number.",
         ),
     };
-    format!(
-        "- Timed: {timed} Every kernel is waited for, so the timer stops when the call returns.\n\
-         - Not timed: loading and page-locking the weights, compiling the kernels, the {w} warmup \
-         requests, and reading the output back.\n\
-         - Each configuration is a new manager: {w} warmup requests, then {r} timed ones in the \
-         same manager.\n\
-         - {order}\n\
-         - Reloads, MiB moved and prefetches are per timed request. Stall is the sum of the \
-         durations of the `Reload` events per request: for a prefetched tensor, only what was \
-         left of the wait. Peak resident is over the whole run.\n\
-         - Hidden = (lookahead - prefetch) / (lookahead - fits) from the medians, the measure of \
-         \"Overhead hidden\" in the README; \"none\" below 10%.\n\
-         - {scope}",
-        w = args.warmup,
-        r = args.runs
+    common::notes(
+        timed,
+        "reading the output back",
+        order,
+        scope,
+        args.warmup,
+        args.runs,
     )
 }
 
@@ -415,10 +246,8 @@ impl Workload {
     }
 }
 
-/// Runs one configuration: a new manager, the weights loaded, `args.warmup`
-/// untimed requests and `args.runs` timed ones. `reference` is the output the
-/// run that fits gave; without it (that run itself) the first timed output is
-/// the reference for the rest.
+/// Runs one configuration: a new manager, the weights loaded, and then
+/// [`common::measure`] on the series' request.
 fn measure(
     args: &Args,
     dir: &Path,
@@ -427,70 +256,18 @@ fn measure(
     setup: Setup,
     reference: Option<&[f32]>,
 ) -> Result<Measured, Box<dyn Error>> {
-    let mut mgr = Manager::new(Config {
-        prefetch_depth: setup.prefetch_depth,
-        ..Config::new(budget_mib * MIB, setup.policy)
-    });
+    let mut mgr = manager(budget_mib, setup);
     let arc = arc::load(&mut mgr, dir)?;
     let mut workload = Workload::new(&mut mgr, &arc, input)?;
-    let loaded = mgr.stats();
-    for _ in 0..args.warmup {
-        workload.request(&mut mgr, &arc)?;
-    }
-    let before = mgr.stats();
-    let events_before = mgr.trace().events().len();
-
-    let mut times = Vec::with_capacity(args.runs);
-    let mut first_output: Option<Vec<f32>> = None;
-    let mut differences = Vec::new();
-    for request in 0..args.runs {
-        let start = Instant::now();
-        let out = workload.request(&mut mgr, &arc)?;
-        times.push(start.elapsed());
-        // From here on nothing is timed.
-        let values = read_back(&out)?;
-        if first_output.is_none() {
-            first_output = Some(values.clone());
-        }
-        let want = reference
-            .or(first_output.as_deref())
-            .expect("the first output was just set");
-        if want.len() != values.len() {
-            return Err(format!(
-                "the output has {} values, the reference {}",
-                values.len(),
-                want.len()
-            )
-            .into());
-        }
-        if let Some((index, got, want)) = first_difference(&values, want) {
-            differences.push(Difference {
-                request,
-                index,
-                got,
-                want,
-            });
-        }
-    }
-    let after = mgr.stats();
-    let stall_total = stall(&mgr.trace().events()[events_before..]);
-    Ok(Measured {
-        budget_mib,
-        setup,
-        times,
-        counters: Counters::per_request(&before, &after, args.runs),
-        stall: stall_total / args.runs as u32,
-        peak_resident_bytes: after.peak_resident_bytes,
-        warmup_reloads: before.reloads - loaded.reloads,
-        first_output: first_output.expect("at least one timed request"),
-        differences,
-    })
-}
-
-fn arc_dir() -> Result<PathBuf, String> {
-    std::env::var("ARC_DIR")
-        .map(PathBuf::from)
-        .map_err(|_| "set ARC_DIR to the directory holding ARC 1.0's files".to_string())
+    common::measure(
+        &mut mgr,
+        (budget_mib, setup),
+        args.warmup,
+        args.runs,
+        reference,
+        |mgr| Ok(workload.request(mgr, &arc)?),
+        read_back,
+    )
 }
 
 /// Returns whether every timed request had the bits of the run that fits.
@@ -506,54 +283,32 @@ fn run(args: &Args) -> Result<bool, Box<dyn Error>> {
         results.push(measure(args, &dir, &input, budget_mib, setup, reference)?);
     }
 
-    let mut all_equal = true;
-    for m in &results {
-        for d in &m.differences {
-            all_equal = false;
-            println!(
-                "WRONG: {} MiB, {}: timed request {} differs from the run that fits at element {}: {:e} against {:e}",
-                m.budget_mib, m.setup.label, d.request, d.index, d.got, d.want
-            );
-        }
-    }
-    println!(
-        "\nGPU: (fill in)   Date: (fill in)   Commit: (fill in)   Flags: --series {} --tokens {} --runs {} --warmup {}\n",
+    let flags = format!(
+        "--series {} --tokens {} --runs {} --warmup {}",
         args.series.name(),
         args.tokens,
         args.runs,
         args.warmup
     );
-    print!("{}", table(&HEADER, &rows(&results)));
-    if all_equal {
-        println!(
-            "\nEvery timed request had the bits of the run that fits ({} requests per configuration).",
-            args.runs
-        );
-    }
+    let (report, all_equal) = common::report(&flags, args.runs, &results);
+    print!("{report}");
     Ok(all_equal)
 }
 
 fn main() -> ExitCode {
-    let args = match parse_args(std::env::args().skip(1)) {
-        Ok(args) => args,
-        Err(why) => {
-            eprintln!("{why}\n{USAGE}");
-            return ExitCode::from(2);
-        }
-    };
-    match run(&args) {
-        Ok(true) => ExitCode::SUCCESS,
-        Ok(false) => ExitCode::from(1),
-        Err(e) => {
-            eprintln!("error: {e}");
-            ExitCode::from(1)
-        }
-    }
+    exit_code(parse_args(std::env::args().skip(1)), USAGE, run)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+    use std::time::Duration;
+
     use super::*;
+    use common::{
+        Counters, FITS, HEADER, IDS, LOOKAHEAD, LRU, PREFETCH_14, PREFETCH_28, first_difference,
+        rows,
+    };
 
     fn args(list: &[&str]) -> Result<Args, String> {
         parse_args(list.iter().map(|s| s.to_string()))

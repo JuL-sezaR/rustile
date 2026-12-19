@@ -1,0 +1,59 @@
+SCOPE: whole question path (embedding, layers 0-23, norm, pointer), correctness, not timed
+What:   arcmodel/tests/question.rs, the four ignored real-file tests.
+Date:   2026-12-20
+Commit: d26c676
+GPU:    NVIDIA GeForce RTX 5080 Laptop GPU, driver 621.40, WSL2
+Command:
+        ARC_DIR=$HOME/models/arc-1.0-20261111 \
+        ARC_QUESTION=$HOME/models/arc-ref/question.safetensors \
+          cargo test --release -p arcmodel --test question -- --ignored --nocapture --test-threads=1
+Inputs (sha256): model.safetensors 87938497338ec46f0d8ff68b8d3203d4d3846fd0bd4b4037bfce020a737d7bda
+        upper.safetensors 28cb057bb55559e99704ddc58d499c3f2aed0f5af5eb7b39381c354d81f91b8a
+        pointer.safetensors 54782f5e1b5d8fc2050a2fc301b025e4cfb96748e6a038835cddadd5c8403eda
+        question.safetensors afb09bda2da1e8c0367f1f7232ad14b131ee6b9dec2d083fd71148ecb77e72c7
+Reading it: the reference is the manifest's formula in transformers 5.26.0 on
+        the CPU, upper weights in BF16. There are no published goldens for this
+        head (docs/design/arc-forward.md, "The question head").
+Below: the output as printed, without cargo's "Compiling", "Finished" and
+"Blocking" lines. The time on the "test result" line is whole tests, kernel
+compiles included, and says nothing about speed.
+------------------------------------------------------------------------
+     Running tests/question.rs (target/release/build/arcmodel/025d7fe3f8f702e4/out/question-025d7fe3f8f702e4)
+
+running 4 tests
+test a_tight_budget_gives_the_same_bits_as_room_for_everything ... after request 1: evictions 120, clean 120, reloads 323, bytes_to_device 1506888388, bytes_to_host 0, peak_resident_bytes 628501120
+after request 2: evictions 404, clean 404, reloads 607, bytes_to_device 2899125864, bytes_to_host 0, peak_resident_bytes 628501120
+ok
+test all_24_layers_chained_from_the_ids_match_the_reference ... layers 0 to 11 chained: max error 1.192e-6, relative 1.007e-6 (largest value 1.183e0)
+all 24 layers chained: max error 7.935e-4, relative 1.263e-6 (largest value 6.283e2)
+ok
+test every_question_matches_the_reference ... row  0 Noul 57 tokens: logits 4.18e-7 relative (smallest 3.931), probabilities 7.61e-8 absolute, top option 0
+row  1 Choice 69 tokens: logits 9.90e-7 relative (smallest 3.950), probabilities 5.16e-8 absolute, top option 0
+row  2 Score 70 tokens: logits 4.48e-6 relative (smallest 4.417), probabilities 1.12e-6 absolute, top option 1
+row  3 Noul 104 tokens: logits 7.71e-7 relative (smallest 4.261), probabilities 1.92e-7 absolute, top option 0
+row  4 Choice 116 tokens: logits 2.07e-6 relative (smallest 4.822), probabilities 3.68e-7 absolute, top option 0
+row  5 Score 117 tokens: logits 2.39e-6 relative (smallest 4.941), probabilities 3.15e-7 absolute, top option 0
+row  6 Noul 198 tokens: logits 6.52e-7 relative (smallest 3.882), probabilities 9.56e-7 absolute, top option 0
+row  7 Choice 210 tokens: logits 5.68e-7 relative (smallest 4.017), probabilities 3.27e-7 absolute, top option 0
+row  8 Score 211 tokens: logits 1.03e-6 relative (smallest 4.275), probabilities 6.00e-7 absolute, top option 0
+row  9 Noul 355 tokens: logits 2.44e-6 relative (smallest 2.654), probabilities 9.73e-8 absolute, top option 1
+row 10 Choice 367 tokens: logits 3.84e-6 relative (smallest 3.698), probabilities 1.04e-7 absolute, top option 0
+row 11 Score 368 tokens: logits 2.76e-6 relative (smallest 1.843), probabilities 8.28e-8 absolute, top option 0
+largest over 12 rows: logits 4.48e-6 relative (limit 1e-4), probabilities 1.12e-6 absolute (limit 1e-4)
+ok
+test every_upper_layer_matches_the_reference ... layer 12: max error 9.537e-7, relative 3.524e-7 (largest value 2.706e0)
+layer 13: max error 4.768e-7, relative 1.325e-7 (largest value 3.600e0)
+layer 14: max error 2.146e-6, relative 4.278e-7 (largest value 5.016e0)
+layer 15: max error 7.153e-7, relative 1.057e-7 (largest value 6.769e0)
+layer 16: max error 1.907e-6, relative 1.544e-7 (largest value 1.235e1)
+layer 17: max error 9.537e-7, relative 6.272e-8 (largest value 1.521e1)
+layer 18: max error 2.861e-6, relative 1.491e-7 (largest value 1.919e1)
+layer 19: max error 1.907e-6, relative 8.751e-8 (largest value 2.179e1)
+layer 20: max error 3.815e-6, relative 1.452e-7 (largest value 2.627e1)
+layer 21: max error 3.815e-6, relative 1.251e-7 (largest value 3.050e1)
+layer 22: max error 1.526e-5, relative 8.512e-7 (largest value 1.793e1)
+layer 23: max error 8.545e-4, relative 1.360e-6 (largest value 6.283e2)
+ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 246.81s
+

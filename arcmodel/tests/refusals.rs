@@ -138,15 +138,39 @@ fn stand_ins(budget: usize) -> (Manager, ArcWeights) {
 }
 
 #[test]
+fn a_question_refused_by_its_checks_leaves_the_callers_plan_alone() {
+    let (mut m, mut arc) = stand_ins(1);
+    m.expect_accesses(&[arc.pointer[0].id.unwrap()]).unwrap();
+    let ask = |m: &mut Manager, arc: &ArcWeights, options: &[usize]| {
+        let q = Question {
+            ids: &[1, 2, 3],
+            options,
+            kind: QuestionKind::Noul,
+        };
+        question(m, arc, &q)
+    };
+    let out = ask(&mut m, &arc, &[1, 0]);
+    assert!(matches!(out, Err(ModelError::Input(_))), "{out:?}");
+    assert_eq!(m.expected_accesses(), 1);
+    // The norm is one of the tensors looked up before the pass declares.
+    arc.model.pop();
+    let out = ask(&mut m, &arc, &[0, 1]);
+    assert!(matches!(out, Err(ModelError::Missing(_))), "{out:?}");
+    assert_eq!(m.expected_accesses(), 1);
+}
+
+#[test]
 fn a_question_that_fails_after_declaring_its_plan_leaves_none_behind() {
-    // One byte: making the first stage resident fails, before any launch.
+    // One byte: making the first stage's weights resident fails. The rotary
+    // tables are on the device by then; no kernel has run.
     let (mut m, arc) = stand_ins(1);
     let q = Question {
         ids: &[1, 2, 3],
         options: &[0, 1],
         kind: QuestionKind::Noul,
     };
-    // A plan the caller declared does not survive either.
+    // A plan the caller declared is gone after such a pass too. This does not
+    // show whether it was dropped before the pass or after it.
     m.expect_accesses(&[arc.pointer[0].id.unwrap()]).unwrap();
     for _ in 0..2 {
         let out = question(&mut m, &arc, &q);
