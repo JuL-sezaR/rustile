@@ -158,6 +158,64 @@ fn the_delta_rule_matches_the_reference() {
     check_delta(40, 2, 16);
 }
 
+/// One test per length, so that each can be run alone, with ARC's 16 heads of
+/// 128. Above 64 tokens a head's state is carried from one block of rows to
+/// the next.
+macro_rules! delta_lengths {
+    ($($name:ident: $tokens:literal,)*) => {$(
+        #[test]
+        fn $name() {
+            check_delta($tokens, 16, 128);
+        }
+    )*};
+}
+
+delta_lengths! {
+    the_delta_rule_over_65_tokens: 65,
+    the_delta_rule_over_1_token: 1,
+    the_delta_rule_over_16_tokens: 16,
+    the_delta_rule_over_17_tokens: 17,
+    the_delta_rule_over_63_tokens: 63,
+    the_delta_rule_over_64_tokens: 64,
+    the_delta_rule_over_66_tokens: 66,
+    the_delta_rule_over_67_tokens: 67,
+    the_delta_rule_over_100_tokens: 100,
+    the_delta_rule_over_128_tokens: 128,
+    the_delta_rule_over_129_tokens: 129,
+    the_delta_rule_over_321_tokens: 321,
+    the_delta_rule_over_512_tokens: 512,
+}
+
+#[test]
+fn the_delta_rule_over_65_tokens_in_two_small_heads() {
+    check_delta(65, 2, 16);
+}
+
+#[test]
+fn the_first_rows_of_a_longer_delta_run_are_those_of_the_shorter_run_bit_for_bit() {
+    let (long, short, heads, dim) = (129, 64, 16, 128);
+    let inputs = [1, 2, 3].map(|seed| values(long * heads * dim, seed, 1.0));
+    let gates = [4, 5].map(|seed| {
+        values(long * heads, seed, 0.5)
+            .into_iter()
+            .map(|v| v + 0.5)
+            .collect::<Vec<f32>>()
+    });
+    let run = |tokens: usize| -> Vec<u32> {
+        let input = |i: usize| {
+            dev(
+                inputs[i][..tokens * heads * dim].to_vec(),
+                &[tokens, heads * dim],
+            )
+        };
+        let gate = |i: usize| dev(gates[i][..tokens * heads].to_vec(), &[tokens, heads]);
+        let y = gated_delta(&input(0), &input(1), &input(2), &gate(0), &gate(1), dim)
+            .expect("gated delta");
+        host(&y).into_iter().map(f32::to_bits).collect()
+    };
+    assert_eq!(run(long)[..short * heads * dim], run(short)[..]);
+}
+
 fn expect_shape_error<T>(result: Result<T, KernelError>, what: &str) {
     assert!(matches!(result, Err(KernelError::Shape(_))), "{what}");
 }
@@ -175,6 +233,10 @@ fn wrong_arguments_are_reported_before_launching() {
     let long = dev(vec![0.0f32; 513], &[513, 1]);
     let w: Tensor<bf16> = dev(from_f32s(&rnd(4, 2)), &[1, 1, 4]);
     expect_shape_error(causal_conv_silu(&long, &w), "513 tokens");
+    // From 33 tokens on the block tile is 64 rows, so 65 is the widest window.
+    let x65 = dev(vec![0.0f32; 65], &[65, 1]);
+    let w: Tensor<bf16> = dev(from_f32s(&rnd(66, 2)), &[1, 1, 66]);
+    expect_shape_error(causal_conv_silu(&x65, &w), "a window over BT + 1 = 65");
 
     let a_log = dev(rnd(8, 3), &[8]);
     let dt: Tensor<bf16> = dev(from_f32s(&rnd(7, 4)), &[7]);
@@ -195,6 +257,12 @@ fn wrong_arguments_are_reported_before_launching() {
     expect_shape_error(
         gated_delta(&x, &x, &x, &wrong, &wrong, 4),
         "3 gates for 2 heads",
+    );
+    let long = dev(vec![0.0f32; 513 * 16], &[513, 16]);
+    let gates = dev(vec![0.5f32; 513], &[513, 1]);
+    expect_shape_error(
+        gated_delta(&long, &long, &long, &gates, &gates, 16),
+        "513 tokens",
     );
 }
 
@@ -331,5 +399,52 @@ fn a_bad_value_in_the_delta_rule_reaches_only_the_tokens_that_read_it() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn a_bad_key_in_the_second_block_of_the_delta_rule_spoils_the_rest_of_its_head() {
+    // Token 70 is in the second block of 64 rows. The state it spoils has to
+    // reach the third block, and the rows before 70 must not change.
+    let (tokens, heads, dim, bad_token) = (129, 2, 16, 70);
+    let n = tokens * heads * dim;
+    let unit = |seed| -> Vec<f32> {
+        values(tokens * heads, seed, 0.5)
+            .into_iter()
+            .map(|v| v + 0.5)
+            .collect()
+    };
+    let (decay, beta) = (unit(4), unit(5));
+    let (qs, vs) = (values(n, 1, 1.0), values(n, 3, 1.0));
+    for bad in BAD {
+        let mut ks = values(n, 2, 1.0);
+        ks[bad_token * heads * dim + 3] = bad;
+        let y = gated_delta(
+            &dev(qs.clone(), &[tokens, heads * dim]),
+            &dev(ks.clone(), &[tokens, heads * dim]),
+            &dev(vs.clone(), &[tokens, heads * dim]),
+            &dev(decay.clone(), &[tokens, heads]),
+            &dev(beta.clone(), &[tokens, heads]),
+            dim,
+        )
+        .expect("gated delta");
+        let want = reference::gated_delta(
+            &to_f64s(&qs),
+            &to_f64s(&ks),
+            &to_f64s(&vs),
+            &to_f64s(&decay),
+            &to_f64s(&beta),
+            tokens,
+            heads,
+            dim,
+        );
+        check_contained(
+            &format!("delta {bad} in k of token {bad_token} of {tokens}"),
+            &host(&y),
+            &want,
+            heads * dim,
+            Reads::AllNonFinite,
+            |row, col| row >= bad_token && col < dim,
+        );
     }
 }
