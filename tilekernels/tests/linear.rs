@@ -247,6 +247,28 @@ fn bf16_weights_with_f32_input_match_the_reference() {
     check_bf16w(23, 100, 70, true);
 }
 
+/// `None` runs a kernel without the bias term, a zero bias the one with it.
+/// Equal under `==`: only the sign of a zero may differ.
+#[test]
+fn bf16_weights_without_a_bias_equal_a_zero_bias() {
+    for (m, k, n) in [
+        (64, 32, 64),
+        (65, 33, 65),
+        (1, 1, 1),
+        (23, 1024, 3584),
+        (23, 3584, 1024),
+    ] {
+        let x = dev(rnd(m * k, 1), &[m, k]);
+        let w: Tensor<bf16> = dev(from_f32s(&rnd(n * k, 2)), &[n, k]);
+        let zeros = dev(vec![0.0f32; n], &[n]);
+        let none = host(&linear_bf16w(&x, &w, None).expect("no bias"));
+        let zero = host(&linear_bf16w(&x, &w, Some(&zeros)).expect("zero bias"));
+        assert_eq!(none.len(), m * n);
+        let off = none.iter().zip(&zero).filter(|(a, b)| a != b).count();
+        assert_eq!(off, 0, "bf16w {m}x{k}x{n}: {off} elements differ");
+    }
+}
+
 #[test]
 fn bf16_weights_report_wrong_shapes_before_launching() {
     let x = dev(rnd(2 * 3, 1), &[2, 3]);
