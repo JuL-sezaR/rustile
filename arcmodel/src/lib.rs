@@ -24,13 +24,16 @@ use std::fmt;
 use cutile::prelude::Tensor;
 use tiermem::{TensorId, TierError};
 use tilekernels::KernelError;
-use tilekernels::tiles::MAX_SEQUENCE;
 use weights::arc::{ArcWeights, MODEL};
 
 /// Decoder layers in the trunk.
 pub const LAYERS: usize = 12;
 /// The width of a hidden state.
 pub const HIDDEN: usize = 1024;
+/// The longest sequence the model takes: [`trunk`], [`embed`] and each
+/// layer's mixer half refuse a longer one. Some kernels can take more, but the
+/// model as a whole has been checked at no more than this.
+pub const MAX_TOKENS: usize = 64;
 /// The epsilon of every norm.
 pub const EPS: f32 = 1e-6;
 
@@ -138,10 +141,10 @@ pub(crate) fn check_mlp_input(layer: usize, x: &Tensor<f32>) -> Result<(), Model
     check_hidden(layer, x.shape(), usize::MAX)
 }
 
-/// [`check_hidden`] for a layer's mixer half, whose kernels hold the whole
-/// sequence in one tile: at most [`MAX_SEQUENCE`] tokens.
+/// [`check_hidden`] for a layer's mixer half, which holds the whole sequence:
+/// at most [`MAX_TOKENS`] tokens.
 pub(crate) fn check_mixer_input(layer: usize, x: &Tensor<f32>) -> Result<(), ModelError> {
-    check_hidden(layer, x.shape(), MAX_SEQUENCE)
+    check_hidden(layer, x.shape(), MAX_TOKENS)
 }
 
 #[cfg(test)]
@@ -161,36 +164,36 @@ mod tests {
     #[test]
     fn a_hidden_state_of_the_right_shape_is_accepted() {
         for tokens in [1, 23, 64] {
-            assert_eq!(refused(0, &[tokens, H], MAX_SEQUENCE), None, "{tokens}");
+            assert_eq!(refused(0, &[tokens, H], MAX_TOKENS), None, "{tokens}");
         }
-        assert_eq!(refused(LAYERS - 1, &[1, H], MAX_SEQUENCE), None);
+        assert_eq!(refused(LAYERS - 1, &[1, H], MAX_TOKENS), None);
     }
 
     #[test]
     fn a_layer_past_the_trunk_is_refused() {
-        let why = refused(LAYERS, &[1, H], MAX_SEQUENCE).expect("layer 12");
+        let why = refused(LAYERS, &[1, H], MAX_TOKENS).expect("layer 12");
         assert!(why.contains("layers 0 to 11"), "{why}");
     }
 
     #[test]
     fn no_tokens_the_wrong_width_and_the_wrong_rank_are_refused() {
-        assert!(refused(0, &[0, H], MAX_SEQUENCE).is_some());
-        assert!(refused(0, &[1, H - 1], MAX_SEQUENCE).is_some());
-        assert!(refused(0, &[H], MAX_SEQUENCE).is_some());
-        assert!(refused(0, &[1, 1, H], MAX_SEQUENCE).is_some());
+        assert!(refused(0, &[0, H], MAX_TOKENS).is_some());
+        assert!(refused(0, &[1, H - 1], MAX_TOKENS).is_some());
+        assert!(refused(0, &[H], MAX_TOKENS).is_some());
+        assert!(refused(0, &[1, 1, H], MAX_TOKENS).is_some());
     }
 
     #[test]
     fn a_sequence_over_the_limit_is_refused_and_the_message_names_it() {
-        let over = MAX_SEQUENCE as i32 + 1;
-        let why = refused(0, &[over, H], MAX_SEQUENCE).expect("65 tokens");
-        assert!(why.contains(&MAX_SEQUENCE.to_string()), "{why}");
+        // The model's own limit, not the longer one of the kernels.
+        let why = refused(0, &[65, H], MAX_TOKENS).expect("65 tokens");
+        assert!(why.contains("1 to 64 tokens"), "{why}");
     }
 
     #[test]
     fn without_a_limit_the_same_sequence_is_accepted() {
         // The MLP half has no limit of its own.
-        let over = MAX_SEQUENCE as i32 + 1;
+        let over = MAX_TOKENS as i32 + 1;
         assert_eq!(refused(0, &[over, H], usize::MAX), None);
     }
 }
