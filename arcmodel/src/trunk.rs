@@ -42,8 +42,8 @@ fn embedding(arc: &ArcWeights) -> Result<TensorId, ModelError> {
         .ok_or_else(|| ModelError::Missing(EMBEDDING.to_string()))
 }
 
-/// Decoder layer `i` on `x`, `[tokens, 1024]`: both halves, with the layer's
-/// weights made resident once.
+/// Decoder layer `i` (0 to 23) on `x`, `[tokens, 1024]`: both halves, with the
+/// layer's weights made resident once.
 pub fn layer(
     mgr: &mut Manager,
     arc: &ArcWeights,
