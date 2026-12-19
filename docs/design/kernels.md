@@ -211,6 +211,7 @@ entry, generic over any `DType`.
 | `row_tiles(rows, cols) -> (bm, bn)` | `bn = pow2(cols)`; `bm = min(pow2(rows), clamp(4096 / bn, 1, 16))` | softmax, RMSNorm |
 | `gather_tiles(n_ids, d) -> (bm, bd)` | `bd = min(pow2(d), 256)`; `bm = min(pow2(n_ids), 16)` | gather |
 | `LinearTiles::for_shape(m, k, n)` | `bm = clamp(pow2(m), 16, 64)`, `bn = clamp(pow2(n), 16, 64)`, `bk = clamp(pow2(k), 16, 32)` | linear |
+| `sequence_blocks(tokens) -> bt` | `bt = clamp(pow2(tokens), 16, 64)`; refuses over 512 (`MAX_SEQUENCE`) | the sequence kernels, see "Sequence lengths" |
 
 Each returns `Err(KernelError::Shape)` if a tile would exceed 16,777,216
 elements or a dimension does not fit in `i32`.
@@ -235,6 +236,35 @@ Why these shapes:
   32 × 64 × 32. **These defaults are a starting point. Step 5's benchmark
   sweeps the tile shape, and the default changes only if another shape is
   faster by more than the ±10% variance.**
+
+### Sequence lengths (added 2026-12-20, issue #26)
+
+The sequence kernels of ARC's layers are not among this document's four; they
+are described in [arc-forward.md](arc-forward.md). Their tile rule is here.
+
+They take 1 to 512 tokens (`MAX_SEQUENCE`). The token side of a tile stays at
+`sequence_blocks(tokens)`, at most 64 (`SEQUENCE_TILE`), so a longer sequence
+means more blocks or more loop rounds, not a larger tile. Each does that in
+its own way:
+
+- `grouped_causal_attention`: block `(p, head)` takes the queries from
+  `p * bt` and walks the key blocks `0..=p`, carrying a running softmax (the
+  largest score so far, the denominator and the unnormalised output). Its work
+  therefore grows with the square of the length.
+- `causal_conv_silu`: block `p` reads its own tile of rows and the one before
+  (zeros for `p = 0`), through `[bt, bt]` band matrices. So a window is at most
+  `bt + 1` tokens. ARC's is 4.
+- `gated_delta`: a mapped partition with an owned token axis, one block per
+  head, which carries the `[head, head]` state from tile to tile and stores
+  each tile.
+
+Host memory when compiling. In a debug profile cutile compiles with device
+debug information and no optimisation. For the 64 x 256 attention kernel
+`ptxas` then took over 12 GiB (it was stopped, still growing) against about
+3 GiB without, and for `gated_delta` about 4 GiB per compile. Both launches
+therefore set `CompileOptions::new().device_debug(false)`
+(`attention.rs`, `delta.rs`). Measured on the development machine
+(2026-12-19), largest single process.
 
 ### CPU references (`reference.rs`)
 
@@ -494,7 +524,9 @@ The loop over `k` runs `ceil(k / BK)` times. The last `x` tile and the last
 `w` tile are both zero-padded along `k`, so the padding adds 0. Padded rows
 and columns of the output are clipped. With `bias: None` the wrapper passes a
 zero tensor of `[n]` that it allocates for the call (documented; a caller who
-minds allocates one zero bias and reuses it).
+minds allocates one zero bias and reuses it). `linear_bf16w`, added for ARC,
+does not: with no bias it launches `linear_mixed_f32_no_bias`, which has no
+bias term.
 
 ```rust
 #[cutile::entry()]
