@@ -16,23 +16,31 @@ const CONV_COLUMNS: usize = 64;
 /// depthwise `Conv1d`. `w[c][0][width - 1]` weighs the current token, and the
 /// tokens before the first are zero. No bias.
 ///
-/// The whole sequence is in one tile: `tokens` is at most
-/// [`tiles::SEQUENCE_TILE`].
+/// The kernel works through the tokens in blocks of `BT` rows, `BT` being
+/// [`tiles::sequence_blocks`] of `tokens`: `tokens` is at most
+/// [`tiles::MAX_SEQUENCE`]. A block reads only the one before it, so `width`
+/// is at most `BT + 1`.
 ///
 /// An `inf` or NaN in `x` reaches only its own channel, in the rows whose
 /// window holds it, and there the result is NaN (an `inf` does not stay
 /// `inf`). Earlier rows and other channels are unaffected.
 pub fn causal_conv_silu(x: &Tensor<f32>, w: &Tensor<bf16>) -> Result<Tensor<f32>, KernelError> {
     let (tokens, channels) = dims_2d("x", x.shape())?;
-    match w.shape() {
-        [c, 1, width] if *c as usize == channels && *width > 0 => {}
+    let width = match w.shape() {
+        [c, 1, width] if *c as usize == channels && *width > 0 => *width as usize,
         other => {
             return Err(KernelError::shape(format!(
                 "the weight must be [{channels}, 1, width], got {other:?}"
             )));
         }
+    };
+    let bt = tiles::sequence_blocks(tokens)?;
+    if width > bt + 1 {
+        return Err(KernelError::shape(format!(
+            "a window of {width} tokens is over the limit of {} for {tokens} tokens",
+            bt + 1
+        )));
     }
-    let bt = tiles::sequence_tile(tokens)?;
     let (_, bc) = tiles::elementwise_tiles(tokens, channels.min(CONV_COLUMNS))?;
     let mut y = api::zeros::<f32>(&[tokens, channels]).sync()?;
     entries::causal_conv_silu((&mut y).partition([bt, bc]), x, w)
