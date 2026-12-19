@@ -310,7 +310,7 @@ fn check_bad_attention(tokens: usize, which: &str, bad_token: usize, bad: f32) {
         // A very large finite value may overflow where it is read, or not.
         (_, true, _) => Reads::Anything,
         // An `inf` key gives a score of +inf or -inf, and -inf is weight 0.
-        ("k", _, false) => Reads::SomeNonFinite,
+        ("k", _, false) => Reads::AsReference,
         _ => Reads::AllNonFinite,
     };
     check_contained(
