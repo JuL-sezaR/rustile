@@ -17,7 +17,7 @@ pub const VOCABULARY: usize = 248_320;
 
 /// Checks token ids before anything is launched. The gather kernel would
 /// give a row of zeros for an id outside the table, not an error.
-fn check_ids(ids: &[i32]) -> Result<(), ModelError> {
+pub(crate) fn check_ids(ids: &[i32]) -> Result<(), ModelError> {
     if ids.is_empty() || ids.len() > MAX_TOKENS {
         return Err(ModelError::Input(format!(
             "a sequence has 1 to {MAX_TOKENS} tokens, not {}",
@@ -37,7 +37,7 @@ fn check_ids(ids: &[i32]) -> Result<(), ModelError> {
 
 /// The embedding table's id, or [`ModelError::Missing`] if the weights have
 /// none.
-fn embedding(arc: &ArcWeights) -> Result<TensorId, ModelError> {
+pub(crate) fn embedding(arc: &ArcWeights) -> Result<TensorId, ModelError> {
     arc.embedding()
         .ok_or_else(|| ModelError::Missing(EMBEDDING.to_string()))
 }
@@ -54,7 +54,7 @@ pub fn layer(
 }
 
 /// [`layer`] with the rotary tables of a pass that already has them.
-fn layer_with(
+pub(crate) fn layer_with(
     mgr: &mut Manager,
     arc: &ArcWeights,
     i: usize,
@@ -116,14 +116,37 @@ fn forward(
     ids: &[i32],
     norm: TensorId,
 ) -> Result<Tensor<f32>, ModelError> {
-    let mut x = embed(mgr, arc, ids)?;
     // One set of tables for every full attention layer of the pass.
     let rope = Rope::new(ids.len())?;
+    let x = lower(mgr, arc, ids, &rope)?;
+    final_norm(mgr, norm, &x)
+}
+
+/// The embedding and decoder layers 0 to 11: layer 11's output before the
+/// norm, which the trunk normalizes and the question head's layers take as it
+/// is. `rope` is the pass's rotary tables, for `ids.len()` tokens.
+pub(crate) fn lower(
+    mgr: &mut Manager,
+    arc: &ArcWeights,
+    ids: &[i32],
+    rope: &Rope,
+) -> Result<Tensor<f32>, ModelError> {
+    let mut x = embed(mgr, arc, ids)?;
     for i in 0..LAYERS {
-        x = layer_with(mgr, arc, i, &x, Some(&rope))?;
+        x = layer_with(mgr, arc, i, &x, Some(rope))?;
     }
+    Ok(x)
+}
+
+/// The model's final norm, whose weight is `norm`, on `x`, once the weight is
+/// resident.
+pub(crate) fn final_norm(
+    mgr: &mut Manager,
+    norm: TensorId,
+    x: &Tensor<f32>,
+) -> Result<Tensor<f32>, ModelError> {
     mgr.ensure_resident(&[norm])?;
-    Ok(rmsnorm_zero_centered(&x, mgr.tensor::<bf16>(norm)?, EPS)?)
+    Ok(rmsnorm_zero_centered(x, mgr.tensor::<bf16>(norm)?, EPS)?)
 }
 
 #[cfg(test)]
