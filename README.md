@@ -640,7 +640,7 @@ resident in turn and compares every registered tensor with the file, byte for
 byte (a rounded one with the file's values, rounded in the test by integer
 arithmetic): the embedding, layers 0 to 11, the final norm, the 21 signal-head
 tensors, layers 12 to 23, the pointer, then the vision tower and the two
-routing heads. RTX 5080 Laptop, WSL2, 2026-12-19, commit `f507401`. These are
+routing heads. RTX 5080 Laptop, WSL2, 2026-12-20, commit `90718ab`. These are
 counts, not times: loading is not timed.
 
 | | `model` | `upper` | `pointer` | All |
