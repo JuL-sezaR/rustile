@@ -7,7 +7,7 @@ use cutile::half::bf16;
 use cutile::prelude::*;
 use tiermem::{Manager, TensorId};
 use tilekernels::{gather, rmsnorm_zero_centered};
-use weights::arc::{ArcWeights, EMBEDDING, MODEL};
+use weights::arc::{ArcWeights, EMBEDDING};
 
 use crate::{EPS, HIDDEN, LAYERS, MAX_TOKENS, ModelError, check_mixer_input, mixer, mlp, weight};
 
@@ -35,10 +35,9 @@ fn check_ids(ids: &[i32]) -> Result<(), ModelError> {
 }
 
 /// The embedding table's id, or [`ModelError::Missing`] if the weights have
-/// none (`ArcWeights::embedding` panics instead).
+/// none.
 fn embedding(arc: &ArcWeights) -> Result<TensorId, ModelError> {
-    arc.find(MODEL, EMBEDDING)
-        .and_then(|t| t.id)
+    arc.embedding()
         .ok_or_else(|| ModelError::Missing(EMBEDDING.to_string()))
 }
 

@@ -84,11 +84,10 @@ impl ArcWeights {
             .collect()
     }
 
-    /// The embedding table, [`EMBEDDING`].
-    pub fn embedding(&self) -> TensorId {
-        self.find(MODEL, EMBEDDING)
-            .and_then(|t| t.id)
-            .expect("the model file holds the embedding table")
+    /// The embedding table, [`EMBEDDING`], or `None` if the model file's
+    /// tensors have no table.
+    pub fn embedding(&self) -> Option<TensorId> {
+        self.find(MODEL, EMBEDDING).and_then(|t| t.id)
     }
 
     /// A tensor by file (one of [`MODEL`], [`UPPER`] and [`POINTER`]) and
@@ -132,6 +131,16 @@ mod tests {
         ] {
             assert_eq!(hint(file, name), Hint::Evictable, "{file}: {name}");
         }
+    }
+
+    #[test]
+    fn weights_without_the_embedding_table_give_none() {
+        let arc = ArcWeights {
+            model: vec![],
+            upper: vec![],
+            pointer: vec![],
+        };
+        assert_eq!(arc.embedding(), None);
     }
 
     #[test]
