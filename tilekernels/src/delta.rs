@@ -7,6 +7,7 @@ use crate::kernels::entries;
 use crate::{KernelError, dims_2d, tiles};
 use cutile::half::bf16;
 use cutile::prelude::*;
+use cutile::tile_kernel::CompileOptions;
 
 /// Columns a block of the convolution holds.
 const CONV_COLUMNS: usize = 64;
@@ -132,6 +133,10 @@ pub fn gated_delta(
     }
     let bt = tiles::sequence_blocks(tokens)?;
     let mut y = api::zeros::<f32>(&[tokens, cols]).sync()?;
+    // Without device debug information, which cutile adds in a debug profile:
+    // `ptxas` then takes about 4 GiB of host memory for this kernel, once per
+    // new mix of shapes.
+    let options = CompileOptions::new().device_debug(false);
     entries::gated_delta(
         // The token axis is owned: one block per head, over all its tiles.
         (&mut y)
@@ -151,6 +156,7 @@ pub fn gated_delta(
         OWNED.to_string(),
         "1".to_string(),
     ])
+    .compile_options(options)
     .sync()?;
     Ok(y)
 }
