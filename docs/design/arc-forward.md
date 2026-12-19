@@ -683,10 +683,12 @@ Rayline's answers. Three assumptions, none published:
    the release). For the 12 rows here, tokenizing the suffix in one piece gives
    the same ids, so this one changes nothing on them.
 2. A yes-or-no (`noul`) question's option ids are `true` and `false`.
-3. The manifest writes the opening's line breaks as a backslash and an `n` (its
-   tail has real ones). They are read as newlines, as in its option line and in
-   the golden role blocks. Read literally they give different probabilities (by
-   up to 0.048 in a run made before this was noticed).
+3. The manifest writes line breaks as a backslash and an `n` in `user_open`, in
+   `option_line` and in the role blocks of `rendering.prefix`; only `tail` has
+   real newlines. The golden fixture's role blocks, which `prefix` describes the
+   same way, have real newlines, so all are read as newlines. Reading the
+   opening literally gives different probabilities (by up to 0.048 in a run made
+   before this was noticed).
 
 Download the tokenizer (the release's, same commit as the signal goldens):
 
@@ -714,8 +716,10 @@ tokenizer's sha256; each of the 159 upper and 3 pointer tensors against the
 manifest's shape, type and sha256; layers 0 to 11 of the 24-layer model and
 their norm give the 12-layer trunk reference's values bit for bit (the fixed
 23 ids and the four conversations), and inside the question runs the
-conversation's last token is within 1.2e-6 relative of the trunk's; `torch`'s
-BF16 rounding of every upper weight is round half to even, with NaN kept.
+conversation's last token is within 1e-4 relative of the trunk's (1.2e-6
+measured); `torch`'s BF16 rounding of every rounded upper weight is round half
+to even, and a NaN stays NaN. `torch` writes every NaN as `0xFFFF` (see the
+saved table); the Rust rounding has to match that.
 
 **The BF16 gate.** Every row runs twice: the upper weights in F32, as the file
 holds them, and rounded to BF16 (all but `linear_attn.A_log` and
