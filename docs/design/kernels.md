@@ -601,7 +601,8 @@ why. They are refused with `--first-call`.
   the opposite order.
 - `--rounds N` (default 1): the whole list runs `N` times in the same process,
   each round under a `# round i of N` line, so a case can be compared with
-  itself. Only the first round's warmups compile.
+  itself. cutile caches kernels per process, so only the first round's warmups
+  should compile; this has not been observed.
 - `--clocks`: before each case's warmup and after its result line, outside
   every timer, one `nvidia-smi` sample of the SM clock, memory clock, power
   draw, temperature and performance state:
