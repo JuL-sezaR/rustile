@@ -5,12 +5,16 @@
 //! `Hot`; everything else (the embedding table, the vision tower, the routing
 //! heads, the question head's upper layers and pointer) is `Evictable`. See
 //! `docs/design/arc-weights.md`, decision 2.
+//!
+//! The question head's upper layers are stored in F32 and loaded in BF16,
+//! except their linear attention rates and mixer norms, which stay F32 as in
+//! the lower layers. See `docs/design/arc-forward.md`, "The question head".
 
 use std::path::Path;
 
 use tiermem::{Hint, Manager, TensorId};
 
-use crate::{LoadError, LoadedTensor, load_file, unregister_all};
+use crate::{Element, LoadError, LoadedTensor, load_file_as, unregister_all};
 
 pub const MODEL: &str = "model.safetensors";
 pub const UPPER: &str = "question_head/qh4in-full-e3/upper.safetensors";
@@ -31,6 +35,19 @@ pub fn hint(file: &str, name: &str) -> Hint {
     if hot { Hint::Hot } else { Hint::Evictable }
 }
 
+/// The ends of the names in [`UPPER`] that stay F32: the two kinds that
+/// [`MODEL`] itself holds in F32.
+const UPPER_F32: [&str; 2] = ["linear_attn.A_log", "linear_attn.norm.weight"];
+
+/// The type to load tensor `name` of `file` as, given the type it is stored
+/// in: BF16 for the F32 tensors of [`UPPER`] but those in [`UPPER_F32`], as
+/// Rayline's engine rounds them; the stored type for everything else.
+fn element(file: &str, name: &str, stored: Element) -> Element {
+    let round =
+        file == UPPER && stored == Element::F32 && !UPPER_F32.iter().any(|end| name.ends_with(end));
+    if round { Element::BF16 } else { stored }
+}
+
 /// The tensors of the three files, in file order.
 #[derive(Debug, Clone)]
 pub struct ArcWeights {
@@ -40,13 +57,20 @@ pub struct ArcWeights {
 }
 
 /// Loads [`MODEL`], [`UPPER`] and [`POINTER`] from `dir`, in that order, with
-/// [`hint`]. If a later file fails, the tensors of the earlier files are
+/// [`hint`]; the upper layers are rounded to BF16 (see the module's
+/// documentation). If a later file fails, the tensors of the earlier files are
 /// unregistered too and the host memory they held is unlocked, as in
-/// [`load_file`].
+/// [`load_file_as`].
 pub fn load(mgr: &mut Manager, dir: &Path) -> Result<ArcWeights, LoadError> {
     let mut done: Vec<Vec<LoadedTensor>> = Vec::with_capacity(3);
     for file in [MODEL, UPPER, POINTER] {
-        match load_file(mgr, &dir.join(file), &|name| hint(file, name)) {
+        let loaded = load_file_as(
+            mgr,
+            &dir.join(file),
+            &|name| hint(file, name),
+            &|name, stored| element(file, name, stored),
+        );
+        match loaded {
             Ok(loaded) => done.push(loaded),
             Err(e) => {
                 for loaded in &done {
