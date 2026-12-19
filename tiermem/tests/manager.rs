@@ -2177,7 +2177,9 @@ fn write_behind_takes_evictable_before_hot_and_never_pinned() {
         m.ensure_resident(&[used]).unwrap();
         assert_eq!(written_back(&m), [cold], "{policy:?}");
 
-        // Room for two, so the write-behind of the next one reaches `hot`.
+        // The budget stays full: a new pinned tensor takes the place of `used`.
+        // With `t` and `next` requested, `hot` is the only tensor left that the
+        // write-behind for `next` can take.
         m.ensure_resident(&[t]).unwrap(); // evicts `cold`
         m.unregister::<f32>(used).unwrap();
         m.register(tensor(5.0), Hint::Pinned).unwrap();
