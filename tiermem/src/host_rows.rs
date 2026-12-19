@@ -24,8 +24,9 @@ impl Manager {
     ///
     /// Returns [`TierError::UnknownTensor`] or [`TierError::WrongDType`] as
     /// [`Manager::tensor`] does, and [`TierError::InvalidArgument`] for a
-    /// tensor of rank 0 or a row past the end of the first dimension. None of
-    /// these depends on where the tensor is.
+    /// tensor of rank 0, a row past the end of the first dimension, or rows
+    /// that hold more elements than `usize` can count. None of these depends
+    /// on where the tensor is.
     pub fn host_rows<T: DType>(
         &self,
         id: TensorId,
@@ -42,6 +43,17 @@ impl Manager {
                 "row {row} of tensor {id:?} is out of range: it has {count} rows"
             )));
         }
+        // Rows may repeat, so this can be more than the tensor holds.
+        let size = inner
+            .iter()
+            .try_fold(1usize, |n, &d| n.checked_mul(d))
+            .and_then(|row_len| Some((row_len, rows.len().checked_mul(row_len)?)));
+        let Some((row_len, len)) = size else {
+            return Err(TierError::InvalidArgument(format!(
+                "{} rows of tensor {id:?} are too many elements to hold",
+                rows.len()
+            )));
+        };
         let host = match &entry.location {
             Location::Host(host) => Some(host),
             _ => entry.clean_copy.as_ref(),
@@ -50,14 +62,6 @@ impl Manager {
             return Ok(None);
         };
 
-        let row_len: usize = inner.iter().product();
-        // Rows may repeat, so this can be more than the tensor holds.
-        let len = rows.len().checked_mul(row_len).ok_or_else(|| {
-            TierError::InvalidArgument(format!(
-                "{} rows of {row_len} elements are too many to hold",
-                rows.len()
-            ))
-        })?;
         let row_bytes = row_len * size_of::<T>();
         // The bound that the copies below rely on.
         assert_eq!(host.bytes(), count * row_bytes, "the host copy's size");
