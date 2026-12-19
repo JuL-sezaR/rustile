@@ -621,13 +621,14 @@ or another `torch` build may still differ in the last bits.
 |---|---|---|---|---|
 | `trunk.safetensors` | `d50c4a1506ad27c24b4a71136aefbabe4b05d41f81a8271be427b3b6717114cf` | `8db66e8d5b3a928a32b259c7d7cf072aee9c7db8491e25966989eb116f9699f8` | 11,093,408 | `uv run tools/arc_reference.py ARC_DIR OUT` at `835fd6f` (2026-12-15); rotary: Rayline's table |
 | `signals.safetensors` | `1b5fba59c61b0c449ccbda066d7d8b0c7ba5a7cd860007604ac367c3a550b159` | `93c66246ba780182111ad8e5550f25b37bb23af1c8a7d5cbb1d3d48c14c62377` | 153,096 | `uv run tools/arc_reference.py --signals ~/models/arc-goldens ARC_DIR OUT` at `08f035b` (2026-12-15); 208 tensors: for each of the 26 rows `row{i}.ids`, `row{i}.norm`, and `row{i}.ours.<head>` and `row{i}.golden.<head>` for the three heads |
+| `long.safetensors` | `91db5c3fa82840154fa0b406b70c04fcd1c7de62ffbff6f89ddc1f457972f7e5` | `bfdca9422e3370d997218c8a26e297f09cda756f88ab17cb312a36aac92ea944` | 3,419,112 | `uv run tools/arc_reference.py --long ~/models/arc-goldens ARC_DIR OUT` (2026-12-19); 4 tensors: `ids` and the whole final `norm` for `turns` (the golden `synthetic-turns-3:6`, 321 tokens) and `repeated` (the 23 ids repeated to 512) |
 | `trunk-14-22.safetensors` | `501fd4e224040b34d294acd316d21d3f4a431880a3a3ca9fa875ba4ea7d0b22e` | not computed (made before the data hash existed) | 11,093,328 | the same script at `f3d970a` (2026-12-07); rotary: `transformers`' own (pairs 14 to 22). Wrong for ARC; kept to show what the tests see |
 
 Inputs (sha256): `model.safetensors`
 `87938497338ec46f0d8ff68b8d3203d4d3846fd0bd4b4037bfce020a737d7bda` and
 `config.json` `7c7b7e9ebf9ae653091d85d3df3b6fe0c3c20b633a3d789b0431d01c372c17cd`
-for all three; the signals file also reads the four golden files listed under
-"Golden files". `signals.safetensors` holds the ReLU fit to the goldens that
+for all four; the signals file also reads the four golden files listed under
+"Golden files", and the long one `tokens.jsonl`. `signals.safetensors` holds the ReLU fit to the goldens that
 the activation section reports (0.0254 largest, 0.0012 mean); the script stops
 if it does not get it.
 
@@ -643,7 +644,7 @@ and each part's report repeats the new ones. State as of 2026-12-15.
 | The Python reference | Rayline's vLLM fork, BF16 | `transformers` 5.26.0 in F32 on the CPU, its rotary table replaced by Rayline's | Intended |
 | Precision | BF16 engine | F32 activations, BF16 weights | Intended; BF16 is not reproduced bit for bit |
 | Input | a request, rendered and tokenized | token ids; no rendering, no tokenizer | Intended |
-| Length | `decisions_context_tokens` 32,768 (question head manifest) | 64 tokens | Open, issue #26 |
+| Length | `decisions_context_tokens` 32,768 (question head manifest) | 512 tokens | Open, issue #26 |
 | Images | supported (vision tower) | not supported | Out of scope |
 | Signal activation | not stated (the release has the heads' tensors, not the function between their layers) | ReLU, **inferred** from the closest of 11 candidates to the 26 published results (`tools/signal_activation.py`) | Open: not confirmed by Rayline; the fit to the goldens is not independent of the choice |
 | Signal output | probabilities, thresholds, `present`, `unknown` | probabilities only (`arcmodel::signals`) | Intended for now |
