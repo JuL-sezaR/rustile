@@ -21,9 +21,8 @@
 
 mod common;
 
-use arcmodel::{HIDDEN, Signals, signals, trunk};
+use arcmodel::{HIDDEN, MAX_TOKENS, Signals, signals, trunk};
 use common::{EVERYTHING, Reference, compare, host, load_arc};
-use tilekernels::tiles::MAX_SEQUENCE;
 
 /// The heads, in the order of the file's tensor names.
 const HEADS: [&str; 3] = ["pii.payload", "topic.domain", "topic.operation"];
@@ -35,7 +34,7 @@ const OURS_LIMIT: f64 = 1e-4;
 const GOLDEN_LARGEST_LIMIT: f64 = 0.04;
 const GOLDEN_MEAN_LIMIT: f64 = 0.003;
 
-/// Of the 26 golden requests, the ones of at most [`MAX_SEQUENCE`] tokens.
+/// Of the 26 golden requests, the ones of at most [`MAX_TOKENS`] tokens.
 const SHORT_ROWS: usize = 20;
 
 fn head<'a>(s: &'a Signals, name: &str) -> &'a [f64] {
@@ -76,7 +75,7 @@ fn the_signal_heads_match_the_reference_and_the_published_results_on_short_reque
             .into_iter()
             .map(|id| i32::try_from(id).expect("a token id"))
             .collect();
-        if ids.len() > MAX_SEQUENCE {
+        if ids.len() > MAX_TOKENS {
             continue;
         }
         used += 1;
