@@ -417,16 +417,22 @@ pub(crate) mod entries {
         y.store((tx - tm) / ts);
     }
 
-    /// A causal depthwise convolution along the rows, then SiLU. The tile
-    /// holds the whole sequence. The rows `s` back are `P @ x`, where `P` is
-    /// the identity moved `s` below the diagonal, so the rows before the
-    /// first are zero. `w` is `[channels, 1, width]`.
+    /// A causal depthwise convolution along the rows, then SiLU. `w` is
+    /// `[channels, 1, width]` with `width <= BT + 1`.
+    ///
+    /// Block `(p, c)` writes the rows from `p * BT` of column tile `c`. It
+    /// loads tile `p` of `x` and the tile before it, which is as far back as
+    /// a window reaches; block 0 has no tile before and takes zeros, so the
+    /// rows before the first are zero. The rows `s` back are `P @ x` on the
+    /// block's own tile plus `Q @ x` on the one before, where `P` has ones at
+    /// `col + s == row` and `Q` at `col + s == row + BT`.
     ///
     /// An `inf` or NaN in `x` must stay in its channel and its window, but
     /// `0 * inf` is NaN, so the matrix product would carry it to every row.
-    /// The product is taken on `x` with the non-finite values set to 0, and
-    /// again on a 0/1 flag of where they were; a row that receives a flag is
-    /// NaN. An `inf` in the input therefore comes out as NaN, not `inf`.
+    /// The product is taken on `x` with the non-finite values set to 0. A 0/1
+    /// flag of where they were, times the band of the window (one matrix per
+    /// tile), says which rows read one: those are NaN. (An `inf` in the input
+    /// therefore comes out as NaN, not `inf`.)
     #[cutile::entry()]
     fn causal_conv_silu<E: ElementType, const BT: i32, const BC: i32>(
         y: &mut Tensor<f32, { [BT, BC] }>,
@@ -434,15 +440,16 @@ pub(crate) mod entries {
         w: &Tensor<E, { [-1, -1, -1] }>,
     ) {
         let pid: (i32, i32, i32) = get_tile_block_id();
-        let tx: Tile<f32, { [BT, BC] }> = x.partition(shape![BT, BC]).load([0i32, pid.1]);
-        let part_w = w.partition(shape![BC, 1, 1]);
-        let width: i32 = w.shape()[2];
-        let idx: Tile<i32, { [BT] }> = iota(shape![BT]);
-        let row: Tile<i32, { [BT, BT] }> = idx.reshape(shape![BT, 1]).broadcast(shape![BT, BT]);
-        let col: Tile<i32, { [BT, BT] }> = idx.reshape(shape![1, BT]).broadcast(shape![BT, BT]);
-        let one: Tile<f32, { [BT, BT] }> = constant(1.0f32, shape![BT, BT]);
-        let none: Tile<f32, { [BT, BT] }> = constant(0.0f32, shape![BT, BT]);
+        let p: i32 = pid.0;
+        let part_x = x.partition(shape![BT, BC]);
+        let tx: Tile<f32, { [BT, BC] }> = part_x.load([p, pid.1]);
+        let before: i32 = max(p, 1i32) - 1i32;
+        let tb: Tile<f32, { [BT, BC] }> = part_x.load([before, pid.1]);
         let zeros: Tile<f32, { [BT, BC] }> = constant(0.0f32, shape![BT, BC]);
+        let blocks: Tile<i32, { [BT, BC] }> = p.broadcast(shape![BT, BC]);
+        let block_0: Tile<i32, { [BT, BC] }> = constant(0i32, shape![BT, BC]);
+        let first: Tile<bool, { [BT, BC] }> = eq_tile(blocks, block_0);
+        let tb: Tile<f32, { [BT, BC] }> = select(first, zeros, tb);
         let ones_c: Tile<f32, { [BT, BC] }> = constant(1.0f32, shape![BT, BC]);
         // cutile 0.4 has no NaN constant ("Constant not supported").
         let inf: Tile<f32, { [BT, BC] }> = constant(f32::INFINITY, shape![BT, BC]);
@@ -452,21 +459,53 @@ pub(crate) mod entries {
         let finite: Tile<bool, { [BT, BC] }> = eq_tile(tx - tx, zeros);
         let flag: Tile<f32, { [BT, BC] }> = select(finite, zeros, ones_c);
         let tx: Tile<f32, { [BT, BC] }> = select(finite, tx, zeros);
+        let finite: Tile<bool, { [BT, BC] }> = eq_tile(tb - tb, zeros);
+        let flag_before: Tile<f32, { [BT, BC] }> = select(finite, zeros, ones_c);
+        let tb: Tile<f32, { [BT, BC] }> = select(finite, tb, zeros);
+
+        let part_w = w.partition(shape![BC, 1, 1]);
+        let width: i32 = w.shape()[2];
+        let bt: i32 = BT;
+        let idx: Tile<i32, { [BT] }> = iota(shape![BT]);
+        let row: Tile<i32, { [BT, BT] }> = idx.reshape(shape![BT, 1]).broadcast(shape![BT, BT]);
+        let col: Tile<i32, { [BT, BT] }> = idx.reshape(shape![1, BT]).broadcast(shape![BT, BT]);
+        let step: Tile<i32, { [BT, BT] }> = bt.broadcast(shape![BT, BT]);
+        // The row as counted from the start of the tile before.
+        let later: Tile<i32, { [BT, BT] }> = row + step;
+        let one: Tile<f32, { [BT, BT] }> = constant(1.0f32, shape![BT, BT]);
+        let none: Tile<f32, { [BT, BT] }> = constant(0.0f32, shape![BT, BT]);
+
+        // A row reads the tokens of its window: `col <= row < col + width`,
+        // and in the tile before, `row + BT < col + width`.
+        let widths: Tile<i32, { [BT, BT] }> = width.broadcast(shape![BT, BT]);
+        let end: Tile<i32, { [BT, BT] }> = col + widths;
+        let near: Tile<bool, { [BT, BT] }> = lt_tile(row, end);
+        let band: Tile<f32, { [BT, BT] }> = select(near, one, none);
+        let causal: Tile<bool, { [BT, BT] }> = le_tile(col, row);
+        let band: Tile<f32, { [BT, BT] }> = select(causal, band, none);
+        let near: Tile<bool, { [BT, BT] }> = lt_tile(later, end);
+        let band_before: Tile<f32, { [BT, BT] }> = select(near, one, none);
+        let spoiled: Tile<f32, { [BT, BC] }> = mma(band, flag, zeros);
+        let spoiled: Tile<f32, { [BT, BC] }> = mma(band_before, flag_before, spoiled);
+
         let mut acc: Tile<f32, { [BT, BC] }> = constant(0.0f32, shape![BT, BC]);
         for back in 0i32..width {
             let backs: Tile<i32, { [BT, BT] }> = back.broadcast(shape![BT, BT]);
-            let at: Tile<bool, { [BT, BT] }> = eq_tile(col + backs, row);
+            let from: Tile<i32, { [BT, BT] }> = col + backs;
+            let at: Tile<bool, { [BT, BT] }> = eq_tile(from, row);
             let shift: Tile<f32, { [BT, BT] }> = select(at, one, none);
+            let at: Tile<bool, { [BT, BT] }> = eq_tile(from, later);
+            let shift_before: Tile<f32, { [BT, BT] }> = select(at, one, none);
             let moved: Tile<f32, { [BT, BC] }> = mma(shift, tx, zeros);
-            let spoiled: Tile<f32, { [BT, BC] }> = mma(shift, flag, zeros);
-            let moved: Tile<f32, { [BT, BC] }> = select(gt_tile(spoiled, zeros), nan, moved);
+            let moved: Tile<f32, { [BT, BC] }> = mma(shift_before, tb, moved);
             let tw: Tile<E, { [BC, 1, 1] }> = part_w.load([pid.1, 0i32, width - 1 - back]);
             let tw: Tile<f32, { [BC, 1, 1] }> = convert_tile(tw);
             let tw: Tile<f32, { [1, BC] }> = tw.reshape(shape![1, BC]);
             let tw: Tile<f32, { [BT, BC] }> = tw.broadcast(shape![BT, BC]);
             acc = acc + moved * tw;
         }
-        y.store(acc / (ones_c + exp(zeros - acc)));
+        let out: Tile<f32, { [BT, BC] }> = acc / (ones_c + exp(zeros - acc));
+        y.store(select(gt_tile(spoiled, zeros), nan, out));
     }
 
     /// `exp(-exp(a_log) * softplus(a + dt))` per token and head, with
