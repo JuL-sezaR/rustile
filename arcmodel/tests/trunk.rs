@@ -14,9 +14,12 @@ mod common;
 
 use arcmodel::rope::cos_sin;
 use arcmodel::{
-    HIDDEN, LAYERS, MAX_TOKENS, ModelError, embed, layer, mixer, mixer_tapped, mlp, trunk,
+    EPS, HIDDEN, LAYERS, MAX_TOKENS, ModelError, embed, layer, mixer, mixer_tapped, mlp, trunk,
 };
 use common::{EVERYTHING, IDS, Reference, compare, host, ids_repeated, load_arc};
+use cutile::half::bf16;
+use tilekernels::rmsnorm_zero_centered;
+use weights::arc::{MODEL, NORM};
 
 /// The names `mixer_tapped` gives a full attention layer's intermediates,
 /// with the reference's names for them (saved for layer 3).
@@ -170,6 +173,26 @@ fn every_layer_and_the_whole_trunk_match_the_reference() {
     // Then all of it chained, from the ids.
     let y = trunk(&mut m, &arc, &IDS).expect("trunk");
     reference.check("trunk from ids", &y, "norm");
+}
+
+/// [`trunk`] builds the rotary tables once for the pass, [`layer`] builds its
+/// own; the two have to give the same bits. 65 tokens are two blocks of the
+/// kernels.
+#[test]
+#[ignore = "needs ARC 1.0's files; set ARC_DIR"]
+fn the_trunk_gives_the_bits_of_its_layers_run_one_by_one() {
+    let (mut m, arc) = load_arc(EVERYTHING);
+    let ids = ids_repeated(65);
+    let mut x = embed(&mut m, &arc, &ids).expect("embed");
+    for i in 0..LAYERS {
+        x = layer(&mut m, &arc, i, &x).expect("layer");
+    }
+    let norm = arc.find(MODEL, NORM).and_then(|t| t.id).expect("the norm");
+    m.ensure_resident(&[norm]).expect("resident");
+    let w = m.tensor::<bf16>(norm).expect("the norm's tensor");
+    let want = bits(&host(&rmsnorm_zero_centered(&x, w, EPS).expect("norm")));
+    let got = bits(&host(&trunk(&mut m, &arc, &ids).expect("trunk")));
+    assert!(got == want, "trunk differs from its layers run one by one");
 }
 
 /// Runs the trunk on `ids` with room for everything, then twice at [`TIGHT`],
