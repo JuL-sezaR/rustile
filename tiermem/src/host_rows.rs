@@ -11,11 +11,13 @@ impl Manager {
     /// The rows of a rank-1 tensor are its elements.
     ///
     /// Returns `None` if the tensor has no valid host copy right now: it is on
-    /// the device and has never been copied to the host or was written to
-    /// since ([`Manager::tensor_mut`]), it is being written back, or it is
-    /// rebuilt rather than spilled. A copy made by [`Manager::write_back`]
-    /// counts once the manager has noticed that it finished, which evicting
-    /// the tensor does. A tensor whose reload is in flight still has its copy.
+    /// the device and has never been copied to the host, was written to since
+    /// ([`Manager::tensor_mut`]) or lost its clean copy to stay under
+    /// [`Config::host_limit_bytes`](crate::Config::host_limit_bytes); it is
+    /// being written back; or it is rebuilt rather than spilled. A copy made
+    /// by [`Manager::write_back`] counts once the manager has noticed that it
+    /// finished, which evicting the tensor does. A tensor whose reload is in
+    /// flight still has its copy.
     ///
     /// Nothing is moved and no copy is waited for, and the call changes no
     /// state: not the stats, the trace or the eviction order.
