@@ -23,17 +23,16 @@ use std::fmt;
 
 use cutile::prelude::Tensor;
 use tiermem::{TensorId, TierError};
-use tilekernels::KernelError;
+use tilekernels::{KernelError, tiles};
 use weights::arc::{ArcWeights, MODEL};
 
 /// Decoder layers in the trunk.
 pub const LAYERS: usize = 12;
 /// The width of a hidden state.
 pub const HIDDEN: usize = 1024;
-/// The longest sequence the model takes: [`trunk`], [`embed`] and each
-/// layer's mixer half refuse a longer one. Some kernels can take more, but the
-/// model as a whole has been checked at no more than this.
-pub const MAX_TOKENS: usize = 64;
+/// The longest sequence the model takes, the one its kernels take: [`trunk`],
+/// [`embed`] and each layer's mixer half refuse a longer one.
+pub const MAX_TOKENS: usize = tiles::MAX_SEQUENCE;
 /// The epsilon of every norm.
 pub const EPS: f32 = 1e-6;
 
@@ -163,7 +162,8 @@ mod tests {
 
     #[test]
     fn a_hidden_state_of_the_right_shape_is_accepted() {
-        for tokens in [1, 23, 64] {
+        // 65 and 512: past one block of the kernels, up to their limit.
+        for tokens in [1, 23, 64, 65, 512] {
             assert_eq!(refused(0, &[tokens, H], MAX_TOKENS), None, "{tokens}");
         }
         assert_eq!(refused(LAYERS - 1, &[1, H], MAX_TOKENS), None);
@@ -185,9 +185,8 @@ mod tests {
 
     #[test]
     fn a_sequence_over_the_limit_is_refused_and_the_message_names_it() {
-        // The model's own limit, not the longer one of the kernels.
-        let why = refused(0, &[65, H], MAX_TOKENS).expect("65 tokens");
-        assert!(why.contains("1 to 64 tokens"), "{why}");
+        let why = refused(0, &[513, H], MAX_TOKENS).expect("513 tokens");
+        assert!(why.contains("1 to 512 tokens"), "{why}");
     }
 
     #[test]
