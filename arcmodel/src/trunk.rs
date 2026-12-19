@@ -9,6 +9,7 @@ use tiermem::{Manager, TensorId};
 use tilekernels::{gather, rmsnorm_zero_centered};
 use weights::arc::{ArcWeights, EMBEDDING};
 
+use crate::rope::Rope;
 use crate::{EPS, HIDDEN, LAYERS, MAX_TOKENS, ModelError, check_mixer_input, mixer, mlp, weight};
 
 /// Rows of the embedding table.
@@ -49,9 +50,20 @@ pub fn layer(
     i: usize,
     x: &Tensor<f32>,
 ) -> Result<Tensor<f32>, ModelError> {
+    layer_with(mgr, arc, i, x, None)
+}
+
+/// [`layer`] with the rotary tables of a pass that already has them.
+fn layer_with(
+    mgr: &mut Manager,
+    arc: &ArcWeights,
+    i: usize,
+    x: &Tensor<f32>,
+    rope: Option<&Rope>,
+) -> Result<Tensor<f32>, ModelError> {
     check_mixer_input(i, x)?;
     mgr.ensure_resident(&arc.layer(i))?;
-    let mid = mixer::resident(mgr, arc, i, x, &mut |_, _| {})?;
+    let mid = mixer::resident(mgr, arc, i, x, rope, &mut |_, _| {})?;
     mlp::resident(mgr, arc, i, &mid)
 }
 
@@ -105,8 +117,10 @@ fn forward(
     norm: TensorId,
 ) -> Result<Tensor<f32>, ModelError> {
     let mut x = embed(mgr, arc, ids)?;
+    // One set of tables for every full attention layer of the pass.
+    let rope = Rope::new(ids.len())?;
     for i in 0..LAYERS {
-        x = layer(mgr, arc, i, &x)?;
+        x = layer_with(mgr, arc, i, &x, Some(&rope))?;
     }
     mgr.ensure_resident(&[norm])?;
     Ok(rmsnorm_zero_centered(&x, mgr.tensor::<bf16>(norm)?, EPS)?)

@@ -23,12 +23,14 @@ fn norm_heads(x: Tensor<f32>, w: &Tensor<bf16>) -> Result<Tensor<f32>, ModelErro
 }
 
 /// The attention of a resident layer on its normed input `h`,
-/// `[tokens, 1024]`.
+/// `[tokens, 1024]`. `rope` holds the rotary tables for `tokens`; with `None`
+/// they are built here.
 pub(crate) fn resident(
     mgr: &Manager,
     arc: &ArcWeights,
     layer: usize,
     h: &Tensor<f32>,
+    rope: Option<&Rope>,
     tap: Tap<'_>,
 ) -> Result<Tensor<f32>, ModelError> {
     let w = |name: &str| -> Result<&Tensor<bf16>, ModelError> {
@@ -49,7 +51,14 @@ pub(crate) fn resident(
     let v = linear_bf16w(h, w("self_attn.v_proj.weight")?, None)?;
     tap("v", &v);
 
-    let rope = Rope::new(tokens)?;
+    let built;
+    let rope = match rope {
+        Some(rope) => rope,
+        None => {
+            built = Rope::new(tokens)?;
+            &built
+        }
+    };
     let q = rope.apply(&q)?;
     tap("q_rope", &q);
     let k = rope.apply(&k)?;
