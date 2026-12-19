@@ -597,11 +597,110 @@ e2d2368e6a23e7eaed0d28af4d04fd63b13296d19cdd346351a42ac40b458307  tokens.jsonl
 EOF
 ```
 
-`manifest.json` is the question head's, not used yet. The goldens and the token
+`manifest.json` is the question head's ("The question head" below reads it; it
+also needs the release's tokenizer). The goldens and the token
 fixture name a request differently (`...@4a773c` suffix, and 3 of the
 fixture's 54 rows repeat another's request), so rows are matched by request
 body; `python3 -I tools/arc_goldens.py ~/models/arc-goldens` prints what it
 finds (26 rows, 780 probabilities, 23 to 274 tokens, 20 rows at most 64).
+
+## The question head: reference and the BF16 gate (2026-12-19)
+
+`tools/arc_reference.py --question` computes what the head's `manifest.json`
+states, in `transformers` 5.26.0 on the CPU:
+
+```text
+24 layers: the trunk's 12, then 12 to 23 from upper.safetensors (15, 19, 23 full)
+hidden  = final norm of layer 23's output (the trunk's norm weight)
+query   = hidden at the last token
+options = hidden at each option line's last token
+logits  = (k(options) @ q(query)) / sqrt(256) * exp(log_scale)        # F32
+p       = softmax(logits / T)     T: noul 1.20193, choice 1.03859, score 1.8292
+```
+
+The input is a golden conversation's token ids followed by the question:
+
+```text
+<|im_start|>user\nQuestion about the text above: {question}\n{header}\n
+{id}: {text}\n            one per option; just {id}\n if text is empty or equals id
+<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n
+```
+
+**What this can and cannot show.** We found no public goldens for this head.
+The file shows what the formula gives in `transformers`; a match in `arcmodel`
+would show that Rust computes the same formula, not that the formula gives
+Rayline's answers. Three assumptions, none published:
+
+1. The suffix is tokenized as one piece for the opening, one per option line
+   and one for the tail (the manifest names `suffix_pieces`, which is not in
+   the release). For the 12 rows here, tokenizing the suffix in one piece gives
+   the same ids, so this one changes nothing on them.
+2. A yes-or-no (`noul`) question's option ids are `true` and `false`.
+3. The manifest writes the opening's line breaks as a backslash and an `n` (its
+   tail has real ones). They are read as newlines, as in its option line and in
+   the golden role blocks. Read literally they give different probabilities (by
+   up to 0.048 in a run made before this was noticed).
+
+Download the tokenizer (the release's, same commit as the signal goldens):
+
+```sh
+mkdir -p ~/models/arc-tokenizer && cd ~/models/arc-tokenizer
+curl -fsSL -o tokenizer.json https://huggingface.co/rayline-ai/ARC-1.0/resolve/3b581eac6613d0bc680d28059bd643dbbd3d8304/tokenizer.json
+echo '5f9e4d4901a92b997e463c1f46055088b6cca5ca61a6522d1b9f64c4bb81cb42  tokenizer.json' | sha256sum -c
+```
+
+```sh
+uv run tools/arc_reference.py --question ~/models/arc-goldens \
+    ~/models/arc-tokenizer/tokenizer.json ~/models/arc-1.0-20261111 \
+    ~/models/arc-ref/question.safetensors
+```
+
+**Rows.** Four golden conversations (`synthetic-turns-0:0`, `0:1`, `0:3`,
+`3:6`: 23, 70, 164 and 321 tokens), each with three questions, so row
+`i = 3 * conversation + question`: `noul` "Is this about mathematics?"
+(`true`, `false`); `choice` "What is the user asking for?" (`a` "a
+calculation", `b` "a translation", `c` "legal advice"); `score` "How complex is
+the request?" (`1` "trivial", `2` "moderate", `3` "hard").
+
+**Checks the script makes** (it stops if one fails): the manifest's and the
+tokenizer's sha256; each of the 159 upper and 3 pointer tensors against the
+manifest's shape, type and sha256; layers 0 to 11 of the 24-layer model and
+their norm give the 12-layer trunk reference's values bit for bit (the fixed
+23 ids and the four conversations), and inside the question runs the
+conversation's last token is within 1.2e-6 relative of the trunk's; `torch`'s
+BF16 rounding of every upper weight is round half to even, with NaN kept.
+
+**The BF16 gate.** Every row runs twice: the upper weights in F32, as the file
+holds them, and rounded to BF16 (all but `linear_attn.A_log` and
+`linear_attn.norm.weight`: 18 tensors, 5,184 bytes, stay F32). The pointer
+stays F32. Limit: probabilities move by at most 0.01 and no top option changes.
+
+| Row | Tokens | Question | Probabilities (upper in BF16) | Largest change from F32 |
+|---|---|---|---|---|
+| 0 | 57 | noul | 0.8497 0.1503 | 0.000234 |
+| 1 | 69 | choice | 0.9112 0.0442 0.0445 | 0.000131 |
+| 2 | 70 | score | 0.1574 0.6853 0.1573 | 0.000608 |
+| 3 | 104 | noul | 0.7465 0.2535 | 0.000931 |
+| 4 | 116 | choice | 0.9153 0.0413 0.0434 | 0.000142 |
+| 5 | 117 | score | 0.7323 0.1702 0.0975 | 0.000973 |
+| 6 | 198 | noul | 0.6958 0.3042 | 0.000186 |
+| 7 | 210 | choice | 0.9106 0.0415 0.0478 | 0.000097 |
+| 8 | 211 | score | 0.5700 0.3257 0.1043 | 0.001019 |
+| 9 | 355 | noul | 0.1634 0.8366 | 0.000154 |
+| 10 | 367 | choice | 0.9365 0.0321 0.0315 | 0.000017 |
+| 11 | 368 | score | 0.7754 0.1594 0.0652 | 0.000867 |
+
+**The gate passes:** the largest difference is **0.001019** (row 8) and no top
+option changes. The upper layers are rounded to BF16 (path B2), and the saved
+file comes from the BF16 run.
+
+**The file** (86 tensors): for each row `i`, `row{i}.ids` and `row{i}.options`
+(I64; the offset of each option line's last token), `row{i}.kind` (I64 `[1]`:
+0 noul, 1 choice, 2 score), `row{i}.logits` and `row{i}.probabilities` (F64);
+for row 1 also `row1.layers.{n}.input` and `.output` (F32 `[69, 1024]`) for
+layers 12 to 23; `round.input` (F32) and `round.bf16`, 41 roundings from
+`torch`: ties both ways, subnormals, the largest finite values, infinities and
+NaN.
 
 ## Reference files
 
@@ -621,13 +720,16 @@ or another `torch` build may still differ in the last bits.
 |---|---|---|---|---|
 | `trunk.safetensors` | `d50c4a1506ad27c24b4a71136aefbabe4b05d41f81a8271be427b3b6717114cf` | `8db66e8d5b3a928a32b259c7d7cf072aee9c7db8491e25966989eb116f9699f8` | 11,093,408 | `uv run tools/arc_reference.py ARC_DIR OUT` at `835fd6f` (2026-12-15); rotary: Rayline's table |
 | `signals.safetensors` | `1b5fba59c61b0c449ccbda066d7d8b0c7ba5a7cd860007604ac367c3a550b159` | `93c66246ba780182111ad8e5550f25b37bb23af1c8a7d5cbb1d3d48c14c62377` | 153,096 | `uv run tools/arc_reference.py --signals ~/models/arc-goldens ARC_DIR OUT` at `08f035b` (2026-12-15); 208 tensors: for each of the 26 rows `row{i}.ids`, `row{i}.norm`, and `row{i}.ours.<head>` and `row{i}.golden.<head>` for the three heads |
+| `question.safetensors` | `afb09bda2da1e8c0367f1f7232ad14b131ee6b9dec2d083fd71148ecb77e72c7` | `58630fa44236f2bf6ce19da06d6aa0ca4a134bb5494e29b932cc56b5fdd31f09` | 6,809,062 | `uv run tools/arc_reference.py --question GOLDENS_DIR TOKENIZER ARC_DIR OUT` at `8d20dc3` on `reference-question` (2026-12-19); see "The question head" |
 | `trunk-14-22.safetensors` | `501fd4e224040b34d294acd316d21d3f4a431880a3a3ca9fa875ba4ea7d0b22e` | not computed (made before the data hash existed) | 11,093,328 | the same script at `f3d970a` (2026-12-07); rotary: `transformers`' own (pairs 14 to 22). Wrong for ARC; kept to show what the tests see |
 
 Inputs (sha256): `model.safetensors`
 `87938497338ec46f0d8ff68b8d3203d4d3846fd0bd4b4037bfce020a737d7bda` and
 `config.json` `7c7b7e9ebf9ae653091d85d3df3b6fe0c3c20b633a3d789b0431d01c372c17cd`
-for all three; the signals file also reads the four golden files listed under
-"Golden files". `signals.safetensors` holds the ReLU fit to the goldens that
+for all four; the signals file also reads the four golden files listed under
+"Golden files". The question file reads `manifest.json` and `tokens.jsonl` of
+those, the tokenizer, and the question head's `upper.safetensors` and
+`pointer.safetensors`. `signals.safetensors` holds the ReLU fit to the goldens that
 the activation section reports (0.0254 largest, 0.0012 mean); the script stops
 if it does not get it.
 
