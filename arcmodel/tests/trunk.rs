@@ -11,9 +11,10 @@
 mod common;
 
 use arcmodel::rope::cos_sin;
-use arcmodel::{HIDDEN, LAYERS, ModelError, embed, layer, mixer, mixer_tapped, mlp, trunk};
+use arcmodel::{
+    HIDDEN, LAYERS, MAX_TOKENS, ModelError, embed, layer, mixer, mixer_tapped, mlp, trunk,
+};
 use common::{EVERYTHING, IDS, Reference, compare, host, load_arc};
-use tilekernels::tiles::MAX_SEQUENCE;
 
 /// The names `mixer_tapped` gives a full attention layer's intermediates,
 /// with the reference's names for them (saved for layer 3).
@@ -227,9 +228,9 @@ fn the_longest_sequence_runs_and_its_first_tokens_still_match() {
     // their rows.
     let (mut m, arc) = load_arc(EVERYTHING);
     let mut reference = Reference::open();
-    let mut ids: Vec<i32> = IDS.iter().copied().cycle().take(MAX_SEQUENCE).collect();
+    let mut ids: Vec<i32> = IDS.iter().copied().cycle().take(MAX_TOKENS).collect();
     let y = trunk(&mut m, &arc, &ids).expect("trunk");
-    assert_eq!(y.shape(), [MAX_SEQUENCE as i32, HIDDEN as i32]);
+    assert_eq!(y.shape(), [MAX_TOKENS as i32, HIDDEN as i32]);
     let got = host(&y);
     assert!(got.iter().all(|v| v.is_finite()));
     let (want, _) = reference.values("norm");
