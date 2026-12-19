@@ -156,8 +156,9 @@ QUESTIONS = (
         (("1", "trivial"), ("2", "moderate"), ("3", "hard")),
     ),
 )
-# The upper layers' tensors that stay F32 when the others are rounded to BF16
-# (`weights::arc::load` keeps the same ones).
+# The upper layers' tensors that stay F32 when the others are rounded to BF16:
+# the two kinds that model.safetensors itself holds in F32. `weights::arc::load`
+# does no rounding yet; when it does (step B2), it must keep the same ones.
 KEPT_F32 = ("linear_attn.A_log", "linear_attn.norm.weight")
 # The gate for running the upper layers in BF16: the largest change of a
 # probability, with no change of a top option.
@@ -563,9 +564,10 @@ def suffix_pieces(rendering, kind, question, options):
     """The text after a conversation, in the pieces that are tokenized one by
     one: the opening, one line per option, the tail."""
     suffix = rendering["suffix"]
-    # The manifest writes the opening's line breaks as a backslash and an `n`
-    # (its tail has real ones): they stand for newlines, as in its option line
-    # and in the golden role blocks.
+    # The manifest writes line breaks as a backslash and an `n` in `user_open`,
+    # `option_line` and the role blocks of `prefix`; only `tail` has real ones.
+    # The golden fixture's role blocks, which `prefix` describes the same way,
+    # have real newlines, so all are read as newlines.
     opening = suffix["user_open"].replace("\\n", "\n")
     pieces = [opening.format(question=question, header=suffix["headers"][kind])]
     for option_id, text in options:
