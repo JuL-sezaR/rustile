@@ -7,6 +7,7 @@ use crate::kernels::entries;
 use crate::{KernelError, dims_2d, tiles};
 use cutile::half::bf16;
 use cutile::prelude::*;
+use cutile::tile_kernel::CompileOptions;
 
 /// Columns a block of the convolution holds.
 const CONV_COLUMNS: usize = 64;
@@ -16,23 +17,31 @@ const CONV_COLUMNS: usize = 64;
 /// depthwise `Conv1d`. `w[c][0][width - 1]` weighs the current token, and the
 /// tokens before the first are zero. No bias.
 ///
-/// The whole sequence is in one tile: `tokens` is at most
-/// [`tiles::MAX_SEQUENCE`].
+/// The kernel works through the tokens in blocks of `BT` rows, `BT` being
+/// [`tiles::sequence_blocks`] of `tokens`: `tokens` is at most
+/// [`tiles::MAX_SEQUENCE`]. A block reads only the one before it, so `width`
+/// is at most `BT + 1`.
 ///
 /// An `inf` or NaN in `x` reaches only its own channel, in the rows whose
 /// window holds it, and there the result is NaN (an `inf` does not stay
 /// `inf`). Earlier rows and other channels are unaffected.
 pub fn causal_conv_silu(x: &Tensor<f32>, w: &Tensor<bf16>) -> Result<Tensor<f32>, KernelError> {
     let (tokens, channels) = dims_2d("x", x.shape())?;
-    match w.shape() {
-        [c, 1, width] if *c as usize == channels && *width > 0 => {}
+    let width = match w.shape() {
+        [c, 1, width] if *c as usize == channels && *width > 0 => *width as usize,
         other => {
             return Err(KernelError::shape(format!(
                 "the weight must be [{channels}, 1, width], got {other:?}"
             )));
         }
+    };
+    let bt = tiles::sequence_blocks(tokens)?;
+    if width > bt + 1 {
+        return Err(KernelError::shape(format!(
+            "a window of {width} tokens is over the limit of {} for {tokens} tokens",
+            bt + 1
+        )));
     }
-    let bt = tiles::sequence_tile(tokens)?;
     let (_, bc) = tiles::elementwise_tiles(tokens, channels.min(CONV_COLUMNS))?;
     let mut y = api::zeros::<f32>(&[tokens, channels]).sync()?;
     entries::causal_conv_silu((&mut y).partition([bt, bc]), x, w)
@@ -81,9 +90,10 @@ pub fn delta_decay(
 /// before the first token, and for each token in order:
 /// `S *= decay`, `S += k ((v - S^T k) * beta)^T`, `out = S^T q`.
 ///
-/// One block per head steps through the tokens. `head_dim` is a power of two
-/// up to [`tiles::MAX_DELTA_HEAD`] and `tokens` at most
-/// [`tiles::MAX_SEQUENCE`].
+/// One block per head steps through the tokens, in tiles of
+/// [`tiles::sequence_blocks`] of them, carrying the head's state from tile to
+/// tile. `head_dim` is a power of two up to [`tiles::MAX_DELTA_HEAD`] and
+/// `tokens` at most [`tiles::MAX_SEQUENCE`].
 ///
 /// An `inf` or NaN in a token's `q` spoils that token's output for its head.
 /// One in `k` or `v` goes into the state and so into that token and every
@@ -121,10 +131,17 @@ pub fn gated_delta(
             beta.shape()
         )));
     }
-    let bt = tiles::sequence_tile(tokens)?;
+    let bt = tiles::sequence_blocks(tokens)?;
     let mut y = api::zeros::<f32>(&[tokens, cols]).sync()?;
+    // Without device debug information, which cutile adds in a debug profile:
+    // `ptxas` then takes about 4 GiB of host memory for this kernel, once per
+    // new mix of shapes.
+    let options = CompileOptions::new().device_debug(false);
     entries::gated_delta(
-        (&mut y).partition([bt, head_dim]),
+        // The token axis is owned: one block per head, over all its tiles.
+        (&mut y)
+            .partition([bt, head_dim])
+            .map([OWNED, 1], heads as u32),
         q,
         k,
         v,
@@ -133,7 +150,13 @@ pub fn gated_delta(
         1e-6,
         1.0 / (head_dim as f32).sqrt(),
     )
-    .generics(vec![bt.to_string(), head_dim.to_string()])
+    .generics(vec![
+        bt.to_string(),
+        head_dim.to_string(),
+        OWNED.to_string(),
+        "1".to_string(),
+    ])
+    .compile_options(options)
     .sync()?;
     Ok(y)
 }

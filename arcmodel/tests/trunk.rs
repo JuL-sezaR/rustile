@@ -1,19 +1,25 @@
 //! ARC's trunk against `transformers`, on the real weights. Needs a GPU, the
-//! files of release `20261111` and the output of `tools/arc_reference.py`, so
-//! everything here is ignored by default. Run it with:
+//! files of release `20261111` and the outputs of `tools/arc_reference.py`
+//! (`ARC_LONG` is the one of its `--long` form), so everything here is ignored
+//! by default. Run it with:
 //!
 //! ```sh
 //! ARC_DIR=$HOME/models/arc-1.0-20261111 \
 //! ARC_REF=$HOME/models/arc-ref/trunk.safetensors \
+//! ARC_LONG=$HOME/models/arc-ref/long.safetensors \
 //!   cargo test --release -p arcmodel --test trunk -- --ignored --nocapture --test-threads=1
 //! ```
 
 mod common;
 
 use arcmodel::rope::cos_sin;
-use arcmodel::{HIDDEN, LAYERS, ModelError, embed, layer, mixer, mixer_tapped, mlp, trunk};
-use common::{EVERYTHING, IDS, Reference, compare, host, load_arc};
-use tilekernels::tiles::MAX_SEQUENCE;
+use arcmodel::{
+    EPS, HIDDEN, LAYERS, MAX_TOKENS, ModelError, embed, layer, mixer, mixer_tapped, mlp, trunk,
+};
+use common::{EVERYTHING, IDS, Reference, compare, host, ids_repeated, load_arc};
+use cutile::half::bf16;
+use tilekernels::rmsnorm_zero_centered;
+use weights::arc::{MODEL, NORM};
 
 /// The names `mixer_tapped` gives a full attention layer's intermediates,
 /// with the reference's names for them (saved for layer 3).
@@ -84,7 +90,7 @@ fn check_mixer_steps(layer: usize, taps: &[(&str, &str)]) {
 #[ignore = "needs ARC 1.0's files and the reference; set ARC_DIR and ARC_REF"]
 fn the_rotary_tables_match_the_reference() {
     let mut reference = Reference::open();
-    let (cos, sin) = cos_sin(IDS.len());
+    let (cos, sin) = cos_sin(IDS.len()).expect("tables");
     for (name, got) in [("dbg.cos", cos), ("dbg.sin", sin)] {
         let (want, _) = reference.values(name);
         compare(name, &got, &want);
@@ -169,11 +175,31 @@ fn every_layer_and_the_whole_trunk_match_the_reference() {
     reference.check("trunk from ids", &y, "norm");
 }
 
+/// [`trunk`] builds the rotary tables once for the pass, [`layer`] builds its
+/// own; the two have to give the same bits. 65 tokens are two blocks of the
+/// kernels.
 #[test]
 #[ignore = "needs ARC 1.0's files; set ARC_DIR"]
-fn a_tight_budget_gives_the_same_bits_as_room_for_everything() {
+fn the_trunk_gives_the_bits_of_its_layers_run_one_by_one() {
+    let (mut m, arc) = load_arc(EVERYTHING);
+    let ids = ids_repeated(65);
+    let mut x = embed(&mut m, &arc, &ids).expect("embed");
+    for i in 0..LAYERS {
+        x = layer(&mut m, &arc, i, &x).expect("layer");
+    }
+    let norm = arc.find(MODEL, NORM).and_then(|t| t.id).expect("the norm");
+    m.ensure_resident(&[norm]).expect("resident");
+    let w = m.tensor::<bf16>(norm).expect("the norm's tensor");
+    let want = bits(&host(&rmsnorm_zero_centered(&x, w, EPS).expect("norm")));
+    let got = bits(&host(&trunk(&mut m, &arc, &ids).expect("trunk")));
+    assert!(got == want, "trunk differs from its layers run one by one");
+}
+
+/// Runs the trunk on `ids` with room for everything, then twice at [`TIGHT`],
+/// and requires the same bits from a budget that did force evictions.
+fn check_tight_budget(ids: &[i32]) {
     let (mut roomy, arc) = load_arc(EVERYTHING);
-    let want = bits(&host(&trunk(&mut roomy, &arc, &IDS).expect("trunk")));
+    let want = bits(&host(&trunk(&mut roomy, &arc, ids).expect("trunk")));
     assert_eq!(roomy.stats().evictions, 0);
     drop(roomy);
 
@@ -181,7 +207,7 @@ fn a_tight_budget_gives_the_same_bits_as_room_for_everything() {
     // Twice: the second request finds the embedding table evicted and has to
     // push resident layers out to bring it back.
     for request in 1..=2 {
-        let got = bits(&host(&trunk(&mut m, &arc, &IDS).expect("trunk")));
+        let got = bits(&host(&trunk(&mut m, &arc, ids).expect("trunk")));
         assert!(got == want, "request {request} differs from the roomy run");
         let s = m.stats();
         println!(
@@ -200,6 +226,18 @@ fn a_tight_budget_gives_the_same_bits_as_room_for_everything() {
     assert_eq!(s.clean_evictions, s.evictions);
     assert_eq!(s.bytes_to_host, 0, "every eviction reused the host copy");
     assert!(s.peak_resident_bytes <= TIGHT, "{}", s.peak_resident_bytes);
+}
+
+#[test]
+#[ignore = "needs ARC 1.0's files; set ARC_DIR"]
+fn a_tight_budget_gives_the_same_bits_as_room_for_everything() {
+    check_tight_budget(&IDS);
+}
+
+#[test]
+#[ignore = "needs ARC 1.0's files; set ARC_DIR"]
+fn a_tight_budget_gives_the_same_bits_at_512_tokens() {
+    check_tight_budget(&ids_repeated(512));
 }
 
 #[test]
@@ -227,17 +265,51 @@ fn the_longest_sequence_runs_and_its_first_tokens_still_match() {
     // their rows.
     let (mut m, arc) = load_arc(EVERYTHING);
     let mut reference = Reference::open();
-    let mut ids: Vec<i32> = IDS.iter().copied().cycle().take(MAX_SEQUENCE).collect();
+    let mut ids = ids_repeated(MAX_TOKENS);
     let y = trunk(&mut m, &arc, &ids).expect("trunk");
-    assert_eq!(y.shape(), [MAX_SEQUENCE as i32, HIDDEN as i32]);
+    assert_eq!(y.shape(), [MAX_TOKENS as i32, HIDDEN as i32]);
     let got = host(&y);
     assert!(got.iter().all(|v| v.is_finite()));
     let (want, _) = reference.values("norm");
-    compare("the first 23 rows of 64 tokens", &got[..want.len()], &want);
+    compare(
+        &format!("the first 23 rows of {MAX_TOKENS} tokens"),
+        &got[..want.len()],
+        &want,
+    );
 
     ids.push(1);
     assert!(matches!(
         trunk(&mut m, &arc, &ids),
         Err(ModelError::Input(_))
     ));
+}
+
+/// The trunk on one of the sequences of `$ARC_LONG`, every row of its final
+/// norm against the reference's.
+fn check_long(name: &str, tokens: usize) {
+    let (mut m, arc) = load_arc(EVERYTHING);
+    let mut reference =
+        Reference::open_unchecked("ARC_LONG", "the file tools/arc_reference.py --long wrote");
+    let ids = reference.token_ids(&format!("{name}.ids"));
+    assert_eq!(ids.len(), tokens, "the long reference has other sequences");
+    let y = trunk(&mut m, &arc, &ids).expect("trunk");
+    reference.check(
+        &format!("trunk at {tokens} tokens"),
+        &y,
+        &format!("{name}.norm"),
+    );
+}
+
+/// The longest golden request.
+#[test]
+#[ignore = "needs ARC 1.0's files and the long reference; set ARC_DIR and ARC_LONG"]
+fn the_trunk_matches_the_reference_at_321_tokens() {
+    check_long("turns", 321);
+}
+
+/// The 23 ids repeated.
+#[test]
+#[ignore = "needs ARC 1.0's files and the long reference; set ARC_DIR and ARC_LONG"]
+fn the_trunk_matches_the_reference_at_512_tokens() {
+    check_long("repeated", 512);
 }

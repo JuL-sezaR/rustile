@@ -2,11 +2,10 @@
 //! a tensor to hand over) but no weight files: the weights are empty, so a
 //! call that got past its checks would fail with `ModelError::Missing`.
 
-use arcmodel::{HIDDEN, LAYERS, ModelError, layer, mixer, mlp, signals};
+use arcmodel::{HIDDEN, LAYERS, MAX_TOKENS, ModelError, layer, mixer, mlp, signals};
 use cutile::api;
 use cutile::prelude::DeviceOp;
 use tiermem::{Config, Manager, Policy};
-use tilekernels::tiles::MAX_SEQUENCE;
 use weights::arc::ArcWeights;
 
 fn empty() -> (Manager, ArcWeights) {
@@ -24,7 +23,7 @@ fn empty() -> (Manager, ArcWeights) {
 #[test]
 fn a_layer_and_a_mixer_refuse_a_sequence_over_the_limit_before_using_a_weight() {
     let (mut m, arc) = empty();
-    let x = api::zeros::<f32>(&[MAX_SEQUENCE + 1, HIDDEN])
+    let x = api::zeros::<f32>(&[MAX_TOKENS + 1, HIDDEN])
         .sync()
         .expect("allocate");
     let layer = layer(&mut m, &arc, 0, &x);
@@ -36,7 +35,7 @@ fn a_layer_and_a_mixer_refuse_a_sequence_over_the_limit_before_using_a_weight() 
 #[test]
 fn the_mlp_half_has_no_sequence_limit_of_its_own() {
     let (mut m, arc) = empty();
-    let x = api::zeros::<f32>(&[MAX_SEQUENCE + 1, HIDDEN])
+    let x = api::zeros::<f32>(&[MAX_TOKENS + 1, HIDDEN])
         .sync()
         .expect("allocate");
     // It gets as far as looking for a weight.

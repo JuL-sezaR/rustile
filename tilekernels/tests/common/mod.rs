@@ -100,9 +100,10 @@ pub enum Reads {
     /// that read a bad value would hand the rest ordinary numbers computed
     /// as if the value were 0.
     AllNonFinite,
-    /// At least one is non-finite. For a bad key an `inf` can legitimately
-    /// give a row the weight 0 and leave it finite.
-    SomeNonFinite,
+    /// Non-finite exactly where the reference is, at least once, and within
+    /// the limit where the reference is finite. For an `inf` in a key: a
+    /// score of -inf is legitimately the weight 0 and leaves a row finite.
+    AsReference,
     /// Nothing: a very large finite value may or may not overflow there.
     Anything,
 }
@@ -126,23 +127,28 @@ pub fn check_contained(
         if affected(row, col) {
             count += 1;
             bad += usize::from(!g.is_finite());
-            if reads == Reads::AllNonFinite {
-                assert!(
+            match reads {
+                Reads::AllNonFinite => assert!(
                     !g.is_finite(),
                     "{label}: [{row}][{col}] reads the bad input but is {g}"
-                );
+                ),
+                Reads::AsReference => assert!(
+                    g.is_finite() == w.is_finite(),
+                    "{label}: [{row}][{col}] reads the bad input and is {g}, want {w}"
+                ),
+                Reads::Anything => {}
             }
-            continue;
+            // A finite value the reference gives there must be that value.
+            if reads != Reads::AsReference || !w.is_finite() {
+                continue;
+            }
         }
         let ratio = (f64::from(g) - w).abs() / (1e-5 + 1e-5 * w.abs());
         // `!(ratio <= 1.0)` is also true for a NaN.
-        assert!(
-            ratio <= 1.0,
-            "{label}: [{row}][{col}] is {g}, want {w}, but nothing there reads the bad input"
-        );
+        assert!(ratio <= 1.0, "{label}: [{row}][{col}] is {g}, want {w}");
     }
     assert!(count > 0, "{label}: the affected set is empty");
-    if reads == Reads::SomeNonFinite {
+    if reads == Reads::AsReference {
         assert!(bad > 0, "{label}: no element that reads it is non-finite");
     }
 }

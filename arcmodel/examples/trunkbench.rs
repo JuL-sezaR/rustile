@@ -378,7 +378,10 @@ impl Workload {
             Input::Ids(ids) => Workload::Trunk(ids.clone()),
             Input::Hidden { tokens, values } => {
                 // This series does not run the table, so it stays out of the budget.
-                mgr.unregister::<bf16>(arc.embedding())?;
+                let table = arc
+                    .embedding()
+                    .ok_or("the weights have no embedding table")?;
+                mgr.unregister::<bf16>(table)?;
                 let order: Vec<TensorId> = (0..LAYERS).flat_map(|i| arc.layer(i)).collect();
                 // Two requests ahead to start with, one more after each request,
                 // so that lookahead and prefetch see across requests.

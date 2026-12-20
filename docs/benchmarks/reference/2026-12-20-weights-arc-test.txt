@@ -1,0 +1,25 @@
+SCOPE: loading ARC's three files under a budget, correctness, not timed
+What:   weights/tests/arc.rs, the ignored real-file test, run again because
+        `ArcWeights::embedding` now returns an Option.
+Date:   2026-12-20
+Commit: 7775e38
+GPU:    NVIDIA GeForce RTX 5080 Laptop GPU, driver 621.40, WSL2
+Command:
+        ARC_DIR=$HOME/models/arc-1.0-20261111 cargo test --release -p weights --test arc -- --ignored --nocapture --test-threads=1
+Inputs (sha256): model.safetensors 87938497338ec46f0d8ff68b8d3203d4d3846fd0bd4b4037bfce020a737d7bda
+Below: the output as printed, without cargo's "Compiling", "Finished" and
+"Blocking" lines. `pin_time` is one run and is not a benchmark.
+------------------------------------------------------------------------
+     Running tests/arc.rs (target/release/build/weights/f9b025d9532c829b/out/arc-f9b025d9532c829b)
+
+running 1 test
+test arc_weights_round_trip_under_a_budget ... pinned_bytes        2290897572
+pin_time            959.629493ms
+evictions           157
+clean_evictions     157
+reloads             581
+bytes_to_device     2290897572
+peak_resident_bytes 805269564
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.97s

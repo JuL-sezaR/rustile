@@ -81,12 +81,17 @@ pub fn elementwise_tiles(rows: usize, cols: usize) -> Result<(usize, usize), Ker
     Ok((pow2("rows", rows)?.min(16), pow2("cols", cols)?.min(256)))
 }
 
-/// The longest sequence the kernels that hold a whole sequence in one tile
-/// take. This is the longest tile that has been compiled and tested. Their
-/// tiles grow with the sequence (attention and the convolution build
-/// `[tokens, tokens]` ones), and compiling for a few hundred tokens used all
-/// of a 31 GiB machine's memory.
-pub const MAX_SEQUENCE: usize = 64;
+/// The longest token side of a sequence kernel's tile. This is the longest one
+/// that has been compiled and tested. The tiles grow with their token side
+/// (attention and the convolution build `[tokens, tokens]` ones), and
+/// compiling for a few hundred tokens used all of a 31 GiB machine's memory.
+/// A sequence kernel takes a longer sequence in blocks of at most this many.
+pub const SEQUENCE_TILE: usize = 64;
+
+/// The longest sequence the kernels that work in blocks of at most
+/// [`SEQUENCE_TILE`] tokens take. A longer sequence means more blocks, not a
+/// bigger compile.
+pub const MAX_SEQUENCE: usize = 512;
 
 /// The widest head [`crate::grouped_causal_attention`] takes, and the widest
 /// block [`crate::take_blocks`] and half [`crate::rotate_pairs`] take: a tile
@@ -108,16 +113,17 @@ pub(crate) fn check_head(name: &str, n: usize, max: usize) -> Result<(), KernelE
     }
 }
 
-/// The token dimension of a one-tile-per-sequence kernel: the next power of
-/// two, at least 16.
-pub fn sequence_tile(tokens: usize) -> Result<usize, KernelError> {
+/// The rows of the tile of a kernel that works through a sequence in blocks:
+/// the next power of two of `tokens`, kept within 16 to [`SEQUENCE_TILE`].
+/// Takes 1 to [`MAX_SEQUENCE`] tokens.
+pub fn sequence_blocks(tokens: usize) -> Result<usize, KernelError> {
     check_dim("tokens", tokens)?;
     if tokens > MAX_SEQUENCE {
         return Err(KernelError::shape(format!(
             "{tokens} tokens is over the limit of {MAX_SEQUENCE}"
         )));
     }
-    Ok(pow2("tokens", tokens)?.max(16))
+    Ok(pow2("tokens", tokens)?.clamp(16, SEQUENCE_TILE))
 }
 
 /// The tile of a linear layer: `bm × bn` outputs per block, stepping `bk`
@@ -246,9 +252,20 @@ mod tests {
     }
 
     #[test]
-    fn sequences_stop_at_the_longest_tile_that_has_been_compiled() {
-        assert_eq!(sequence_tile(64).unwrap(), 64);
-        assert!(sequence_tile(65).is_err());
+    fn blocks_of_tokens_stay_between_16_and_the_tested_tile() {
+        for tokens in [1, 16] {
+            assert_eq!(sequence_blocks(tokens).unwrap(), 16, "{tokens}");
+        }
+        assert_eq!(sequence_blocks(17).unwrap(), 32);
+        for tokens in [63, 64, 65, 512] {
+            assert_eq!(sequence_blocks(tokens).unwrap(), 64, "{tokens}");
+        }
+        for tokens in [0, 513] {
+            assert!(
+                matches!(sequence_blocks(tokens), Err(KernelError::Shape(_))),
+                "{tokens}"
+            );
+        }
     }
 
     #[test]
@@ -258,16 +275,6 @@ mod tests {
         assert!(check_head("head_dim", 3, MAX_HEAD).is_err());
         assert!(check_head("head_dim", 128, MAX_DELTA_HEAD).is_ok());
         assert!(check_head("head_dim", 256, MAX_DELTA_HEAD).is_err());
-    }
-
-    #[test]
-    fn sequence_tile_covers_the_sequence_up_to_the_limit() {
-        assert_eq!(sequence_tile(1).unwrap(), 16);
-        assert_eq!(sequence_tile(16).unwrap(), 16);
-        assert_eq!(sequence_tile(23).unwrap(), 32);
-        assert_eq!(sequence_tile(MAX_SEQUENCE).unwrap(), MAX_SEQUENCE);
-        assert!(sequence_tile(MAX_SEQUENCE + 1).is_err());
-        assert!(sequence_tile(0).is_err());
     }
 
     fn linear(m: usize, k: usize, n: usize) -> (usize, usize, usize) {

@@ -19,6 +19,7 @@ upcast). It saves what `arcmodel`'s ignored tests compare against.
 
     uv run tools/arc_reference.py ARC_DIR OUT.safetensors
     uv run tools/arc_reference.py --signals GOLDENS_DIR ARC_DIR OUT.safetensors
+    uv run tools/arc_reference.py --long GOLDENS_DIR ARC_DIR OUT.safetensors
 
 ARC_DIR holds config.json and model.safetensors of release 20261111 (see
 docs/design/arc-weights.md, "Download"). Nothing here is a benchmark.
@@ -33,6 +34,11 @@ this reference and Rayline's published ones. The heads are not in
 `transformers`, so this mode does compute them here, in F64, with ReLU between
 their layers: that activation is inferred from the goldens, not published
 (tools/signal_activation.py).
+
+The third form, `--long`, is for sequences longer than the first two reach. It
+runs the trunk on two of them and saves `NAME.ids` (I64) and `NAME.norm` (the
+whole final norm, F32 [tokens, 1024]): `turns`, the longest golden request
+(321 tokens), and `repeated`, the 23 ids repeated to 512 tokens.
 
 Every saved tensor is captured from the reference's own modules and
 functions; nothing is recomputed here, with one exception: the rotary
@@ -96,7 +102,11 @@ SIGNAL_TENSORS = ("mean", "scale", "net.0.weight", "net.0.bias", "net.2.weight",
 # What tools/signal_activation.py finds for ReLU on the 26 rows (largest and
 # mean absolute difference from the goldens). `--signals` stops if it does not.
 EXPECTED_FIT = (0.0254, 0.0012)
-SHORT = 64  # the longest sequence arcmodel runs today
+SHORT = 64  # `--signals` also reports the fit on the rows this short
+# The golden request `--long` runs (a case_id without its `@` suffix), its
+# token count, and the length the 23 ids are repeated to.
+LONG_CASE = ("synthetic-turns-3:6", 321)
+LONG_REPEATED = 512
 
 PREFIX = "model.language_model."
 # The first layer of each kind: their insides are saved too.
@@ -188,6 +198,46 @@ def data_sha256(tensors):
             digest.update(part.encode() + b"\0")
         digest.update(t.numpy().tobytes())
     return digest.hexdigest()
+
+
+def golden_ids(goldens_dir, name, length):
+    """The token ids of one golden request, by its `case_id` before the `@`."""
+    with open(os.path.join(goldens_dir, "tokens.jsonl")) as f:
+        rows = [json.loads(line) for line in f]
+    found = [row["tokens"] for row in rows if row["case_id"].split("@")[0] == name]
+    if [len(ids) for ids in found] != [length]:
+        raise RuntimeError(f"{name}: expected one row of {length} tokens, found {[len(x) for x in found]}")
+    return found[0]
+
+
+def long_main(arc_dir, goldens_dir, out_path):
+    # A reference is never overwritten (docs/design/arc-forward.md).
+    if os.path.exists(out_path):
+        sys.exit(f"{out_path} exists: give a new name")
+    sequences = {
+        "turns": golden_ids(goldens_dir, *LONG_CASE),
+        "repeated": (IDS * (LONG_REPEATED // len(IDS) + 1))[:LONG_REPEATED],
+    }
+    model = load_model(arc_dir)
+    use_arcs_rotary_frequencies(model)
+    tensors = {}
+    for name, ids in sequences.items():
+        with torch.no_grad():
+            normed = model(input_ids=torch.tensor([ids]), use_cache=False).last_hidden_state[0]
+        tensors[f"{name}.ids"] = torch.tensor(ids, dtype=torch.int64)
+        tensors[f"{name}.norm"] = normed.to(torch.float32).contiguous().clone()
+        print(f"{name}: {len(ids)} tokens, final norm max |x| {normed.abs().max().item():.4f}")
+
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    metadata = {
+        "torch": torch.__version__,
+        "transformers": transformers.__version__,
+        "rotary": "rayline-ai/vllm-arc a7128a1 FORK_YARN_INV_FREQ (pairs 16 to 24)",
+        "case_id": LONG_CASE[0],
+    }
+    save_file(tensors, out_path, metadata=metadata)
+    print(f"{len(tensors)} tensors to {out_path}")
+    print(f"data sha256 {data_sha256(tensors)}")
 
 
 def load_signal_heads(arc_dir):
@@ -371,10 +421,13 @@ if __name__ == "__main__":
     args = sys.argv[1:]
     if len(args) == 4 and args[0] == "--signals":
         signals_main(args[2], os.path.expanduser(args[1]), args[3])
+    elif len(args) == 4 and args[0] == "--long":
+        long_main(args[2], os.path.expanduser(args[1]), args[3])
     elif len(args) == 2 and not args[0].startswith("--"):
         main(args[0], args[1])
     else:
         sys.exit(
             "usage: arc_reference.py ARC_DIR OUT.safetensors\n"
-            "       arc_reference.py --signals GOLDENS_DIR ARC_DIR OUT.safetensors"
+            "       arc_reference.py --signals GOLDENS_DIR ARC_DIR OUT.safetensors\n"
+            "       arc_reference.py --long GOLDENS_DIR ARC_DIR OUT.safetensors"
         )

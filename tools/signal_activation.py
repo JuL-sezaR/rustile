@@ -37,7 +37,7 @@ table, the published token ids, heads in F64.
 
 It prints: the 11-candidate table; a scan of leaky slopes (is it exactly ReLU,
 or nearly?); the same for the 20 requests of at most 64 tokens (the ones
-arcmodel can run today); and a BF16 run of our own against the F32 one, which
+arcmodel could run when this was written, 2026-12-15); and a BF16 run of our own against the F32 one, which
 shows how big the difference between two precisions is by itself. The goldens
 come from a BF16 engine, so even the right activation cannot match them
 exactly. Nothing here is a benchmark.
@@ -68,7 +68,7 @@ CANDIDATES = [
     ("None (identity)", lambda x: x),
 ]
 SLOPES = [-0.02, -0.01, -0.005, -0.002, 0.0, 0.002, 0.005, 0.01, 0.02]
-SHORT = 64  # the longest sequence arcmodel runs today
+SHORT = 64  # the longest sequence arcmodel ran on 2026-12-15
 
 
 def last_hidden(model, rows):

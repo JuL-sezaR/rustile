@@ -62,13 +62,24 @@ pub fn inverse_frequencies() -> [f64; HALF] {
     })
 }
 
+/// The length of a table of `tokens` rows of `width`.
+fn table_len(tokens: usize, width: usize) -> Result<usize, ModelError> {
+    tokens.checked_mul(width).ok_or_else(|| {
+        ModelError::Input(format!(
+            "a table of {tokens} rows of {width} is too large to address"
+        ))
+    })
+}
+
 /// The reference's `cos` and `sin` for positions `0..tokens`, each
 /// `[tokens, 64]`: the 32 angles twice over, times [`attention_factor`].
-pub fn cos_sin(tokens: usize) -> (Vec<f32>, Vec<f32>) {
+/// Refuses a `tokens` whose table length overflows.
+pub fn cos_sin(tokens: usize) -> Result<(Vec<f32>, Vec<f32>), ModelError> {
+    let len = table_len(tokens, ROTARY)?;
     let frequencies = inverse_frequencies();
     let factor = attention_factor();
-    let mut cos = Vec::with_capacity(tokens * ROTARY);
-    let mut sin = Vec::with_capacity(tokens * ROTARY);
+    let mut cos = Vec::with_capacity(len);
+    let mut sin = Vec::with_capacity(len);
     for t in 0..tokens {
         for d in 0..ROTARY {
             let angle = t as f64 * frequencies[d % HALF];
@@ -76,16 +87,17 @@ pub fn cos_sin(tokens: usize) -> (Vec<f32>, Vec<f32>) {
             sin.push((angle.sin() * factor) as f32);
         }
     }
-    (cos, sin)
+    Ok((cos, sin))
 }
 
 /// The `[tokens, 256]` tables [`rotate_pairs`] takes. Columns past the
 /// first 64 do not turn; the first 32 take `-sin` (the reference's
 /// `rotate_half` negates the half it moves down).
-fn tables(tokens: usize) -> (Vec<f32>, Vec<f32>) {
-    let (cos, sin) = cos_sin(tokens);
-    let mut full_cos = vec![1.0f32; tokens * HEAD];
-    let mut full_sin = vec![0.0f32; tokens * HEAD];
+fn tables(tokens: usize) -> Result<(Vec<f32>, Vec<f32>), ModelError> {
+    let len = table_len(tokens, HEAD)?;
+    let (cos, sin) = cos_sin(tokens)?;
+    let mut full_cos = vec![1.0f32; len];
+    let mut full_sin = vec![0.0f32; len];
     for t in 0..tokens {
         for d in 0..ROTARY {
             let sign = if d < HALF { -1.0 } else { 1.0 };
@@ -93,7 +105,7 @@ fn tables(tokens: usize) -> (Vec<f32>, Vec<f32>) {
             full_sin[t * HEAD + d] = sign * sin[t * ROTARY + d];
         }
     }
-    (full_cos, full_sin)
+    Ok((full_cos, full_sin))
 }
 
 /// The tables on the device, for one sequence length.
@@ -104,7 +116,7 @@ pub(crate) struct Rope {
 
 impl Rope {
     pub(crate) fn new(tokens: usize) -> Result<Self, ModelError> {
-        let (cos, sin) = tables(tokens);
+        let (cos, sin) = tables(tokens)?;
         let upload = |values: Vec<f32>| -> Result<Tensor<f32>, ModelError> {
             let flat = api::copy_host_vec_to_device(&Arc::new(values)).sync()?;
             Ok(flat.reshape(&[tokens, HEAD])?)
@@ -180,15 +192,25 @@ mod tests {
 
     #[test]
     fn position_zero_turns_nothing_and_scales_by_the_factor() {
-        let (cos, sin) = cos_sin(1);
+        let (cos, sin) = cos_sin(1).expect("tables");
         assert!(cos.iter().all(|&c| c == attention_factor() as f32));
         assert!(sin.iter().all(|&s| s == 0.0));
     }
 
     #[test]
+    fn a_token_count_whose_table_size_overflows_is_refused() {
+        // `tokens * 64` wraps around here.
+        let result = cos_sin(usize::MAX / ROTARY + 1);
+        assert!(matches!(result, Err(ModelError::Input(_))));
+        // `tokens * 256` does, `tokens * 64` does not.
+        let result = tables(usize::MAX / HEAD + 1);
+        assert!(matches!(result, Err(ModelError::Input(_))));
+    }
+
+    #[test]
     fn the_full_tables_negate_the_first_half_and_leave_the_rest_alone() {
-        let (cos, sin) = cos_sin(3);
-        let (full_cos, full_sin) = tables(3);
+        let (cos, sin) = cos_sin(3).expect("tables");
+        let (full_cos, full_sin) = tables(3).expect("tables");
         let row = 2;
         for d in 0..HEAD {
             let (c, s) = (full_cos[row * HEAD + d], full_sin[row * HEAD + d]);

@@ -6,11 +6,11 @@ use cutile::api;
 use cutile::half::bf16;
 use cutile::prelude::*;
 use tiermem::{Manager, TensorId};
-use tilekernels::tiles::MAX_SEQUENCE;
 use tilekernels::{gather, rmsnorm_zero_centered};
-use weights::arc::{ArcWeights, EMBEDDING, MODEL};
+use weights::arc::{ArcWeights, EMBEDDING};
 
-use crate::{EPS, HIDDEN, LAYERS, ModelError, check_mixer_input, mixer, mlp, weight};
+use crate::rope::Rope;
+use crate::{EPS, HIDDEN, LAYERS, MAX_TOKENS, ModelError, check_mixer_input, mixer, mlp, weight};
 
 /// Rows of the embedding table.
 pub const VOCABULARY: usize = 248_320;
@@ -18,9 +18,9 @@ pub const VOCABULARY: usize = 248_320;
 /// Checks token ids before anything is launched. The gather kernel would
 /// give a row of zeros for an id outside the table, not an error.
 fn check_ids(ids: &[i32]) -> Result<(), ModelError> {
-    if ids.is_empty() || ids.len() > MAX_SEQUENCE {
+    if ids.is_empty() || ids.len() > MAX_TOKENS {
         return Err(ModelError::Input(format!(
-            "a sequence has 1 to {MAX_SEQUENCE} tokens, not {}",
+            "a sequence has 1 to {MAX_TOKENS} tokens, not {}",
             ids.len()
         )));
     }
@@ -36,10 +36,9 @@ fn check_ids(ids: &[i32]) -> Result<(), ModelError> {
 }
 
 /// The embedding table's id, or [`ModelError::Missing`] if the weights have
-/// none (`ArcWeights::embedding` panics instead).
+/// none.
 fn embedding(arc: &ArcWeights) -> Result<TensorId, ModelError> {
-    arc.find(MODEL, EMBEDDING)
-        .and_then(|t| t.id)
+    arc.embedding()
         .ok_or_else(|| ModelError::Missing(EMBEDDING.to_string()))
 }
 
@@ -51,9 +50,20 @@ pub fn layer(
     i: usize,
     x: &Tensor<f32>,
 ) -> Result<Tensor<f32>, ModelError> {
+    layer_with(mgr, arc, i, x, None)
+}
+
+/// [`layer`] with the rotary tables of a pass that already has them.
+fn layer_with(
+    mgr: &mut Manager,
+    arc: &ArcWeights,
+    i: usize,
+    x: &Tensor<f32>,
+    rope: Option<&Rope>,
+) -> Result<Tensor<f32>, ModelError> {
     check_mixer_input(i, x)?;
     mgr.ensure_resident(&arc.layer(i))?;
-    let mid = mixer::resident(mgr, arc, i, x, &mut |_, _| {})?;
+    let mid = mixer::resident(mgr, arc, i, x, rope, &mut |_, _| {})?;
     mlp::resident(mgr, arc, i, &mid)
 }
 
@@ -107,8 +117,10 @@ fn forward(
     norm: TensorId,
 ) -> Result<Tensor<f32>, ModelError> {
     let mut x = embed(mgr, arc, ids)?;
+    // One set of tables for every full attention layer of the pass.
+    let rope = Rope::new(ids.len())?;
     for i in 0..LAYERS {
-        x = layer(mgr, arc, i, &x)?;
+        x = layer_with(mgr, arc, i, &x, Some(&rope))?;
     }
     mgr.ensure_resident(&[norm])?;
     Ok(rmsnorm_zero_centered(&x, mgr.tensor::<bf16>(norm)?, EPS)?)
@@ -126,7 +138,7 @@ mod tests {
     #[test]
     fn ids_inside_the_vocabulary_are_accepted_up_to_the_limit() {
         assert!(check_ids(&[0, VOCABULARY as i32 - 1]).is_ok());
-        assert!(check_ids(&vec![1; MAX_SEQUENCE]).is_ok());
+        assert!(check_ids(&vec![1; MAX_TOKENS]).is_ok());
     }
 
     #[test]
@@ -134,7 +146,7 @@ mod tests {
         assert!(refused(&[]));
         assert!(refused(&[-1]));
         assert!(refused(&[5, VOCABULARY as i32]));
-        assert!(refused(&vec![1; MAX_SEQUENCE + 1]));
+        assert!(refused(&vec![1; MAX_TOKENS + 1]));
     }
 
     /// A manager and weights with no tensors at all, which need no device.

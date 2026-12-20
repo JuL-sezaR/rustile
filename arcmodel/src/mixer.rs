@@ -7,6 +7,7 @@ use tiermem::Manager;
 use tilekernels::{add, rmsnorm_zero_centered};
 use weights::arc::ArcWeights;
 
+use crate::rope::Rope;
 use crate::{EPS, ModelError, attention, check_mixer_input, layer_weight, linear_attention};
 
 /// Receives each intermediate of a forward pass by name, so a test can
@@ -41,22 +42,25 @@ pub fn mixer_tapped(
 ) -> Result<Tensor<f32>, ModelError> {
     check_mixer_input(layer, x)?;
     mgr.ensure_resident(&arc.layer(layer))?;
-    resident(mgr, arc, layer, x, tap)
+    resident(mgr, arc, layer, x, None, tap)
 }
 
-/// [`mixer_tapped`] for a layer already resident.
+/// [`mixer_tapped`] for a layer already resident. `rope` is for a full
+/// attention layer: the rotary tables for `x`'s tokens, or `None` to have the
+/// layer build them.
 pub(crate) fn resident(
     mgr: &Manager,
     arc: &ArcWeights,
     layer: usize,
     x: &Tensor<f32>,
+    rope: Option<&Rope>,
     tap: Tap<'_>,
 ) -> Result<Tensor<f32>, ModelError> {
     let norm = mgr.tensor::<bf16>(layer_weight(arc, layer, "input_layernorm.weight")?)?;
     let h = rmsnorm_zero_centered(x, norm, EPS)?;
     tap("normed", &h);
     let out = if is_full_attention(layer) {
-        attention::resident(mgr, arc, layer, &h, tap)?
+        attention::resident(mgr, arc, layer, &h, rope, tap)?
     } else {
         linear_attention::resident(mgr, arc, layer, &h, tap)?
     };

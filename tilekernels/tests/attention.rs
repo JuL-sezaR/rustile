@@ -5,6 +5,7 @@ mod common;
 
 use common::{Reads, check_contained, dev, host, rnd, to_f64s, worst};
 use cutile::prelude::*;
+use std::sync::{Mutex, PoisonError};
 use tilekernels::tiles::MAX_SEQUENCE;
 use tilekernels::{KernelError, grouped_causal_attention, reference, rotate_pairs, take_blocks};
 
@@ -76,6 +77,17 @@ fn rotate_pairs_matches_the_reference() {
     }
 }
 
+/// Attention, one launch at a time. The kernel is compiled again for each new
+/// mix of shapes and pointer alignment, and a compile for 64 rows and heads of
+/// 256 takes about 3 GiB of host memory. Tests run in parallel, so without
+/// this several of those compiles run at once.
+fn attention(q: &Tensor<f32>, k: &Tensor<f32>, v: &Tensor<f32>, dim: usize) -> Tensor<f32> {
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    // A test that failed while holding the lock must not fail the others.
+    let _held = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    grouped_causal_attention(q, k, v, dim).expect("attention")
+}
+
 fn check_attention(tokens: usize, heads: usize, kv_heads: usize, dim: usize) {
     // q is scaled up so the weights are far from uniform.
     let qs: Vec<f32> = rnd(tokens * heads * dim, 1)
@@ -84,25 +96,34 @@ fn check_attention(tokens: usize, heads: usize, kv_heads: usize, dim: usize) {
         .collect();
     let ks = rnd(tokens * kv_heads * dim, 2);
     let vs = rnd(tokens * kv_heads * dim, 3);
-    let q = dev(qs.clone(), &[tokens, heads * dim]);
-    let k = dev(ks.clone(), &[tokens, kv_heads * dim]);
-    let v = dev(vs.clone(), &[tokens, kv_heads * dim]);
-    let y = grouped_causal_attention(&q, &k, &v, dim).expect("attention");
+    check_inputs(
+        &format!("attention {tokens}x{heads}/{kv_heads}x{dim}"),
+        [&qs, &ks, &vs],
+        (tokens, heads, kv_heads, dim),
+    );
+}
+
+/// Attention of the given `q`, `k` and `v` against the reference.
+fn check_inputs(
+    label: &str,
+    [qs, ks, vs]: [&[f32]; 3],
+    (tokens, heads, kv_heads, dim): (usize, usize, usize, usize),
+) {
+    let q = dev(qs.to_vec(), &[tokens, heads * dim]);
+    let k = dev(ks.to_vec(), &[tokens, kv_heads * dim]);
+    let v = dev(vs.to_vec(), &[tokens, kv_heads * dim]);
+    let y = attention(&q, &k, &v, dim);
     assert_eq!(y.shape(), [tokens as i32, (heads * dim) as i32]);
     let want = reference::attention(
-        &to_f64s(&qs),
-        &to_f64s(&ks),
-        &to_f64s(&vs),
+        &to_f64s(qs),
+        &to_f64s(ks),
+        &to_f64s(vs),
         tokens,
         heads,
         kv_heads,
         dim,
     );
-    close(
-        &format!("attention {tokens}x{heads}/{kv_heads}x{dim}"),
-        &y,
-        &want,
-    );
+    close(label, &y, &want);
 }
 
 #[test]
@@ -113,6 +134,89 @@ fn attention_matches_the_reference() {
     }
     check_attention(7, 4, 4, 16);
     check_attention(40, 2, 1, 64);
+}
+
+/// One test per length, so that each can be run alone, with ARC's 8 heads of
+/// 256 over 2. Above 64 tokens a query walks more than one block of keys.
+macro_rules! attention_lengths {
+    ($($name:ident: $tokens:literal,)*) => {$(
+        #[test]
+        fn $name() {
+            check_attention($tokens, 8, 2, 256);
+        }
+    )*};
+}
+
+attention_lengths! {
+    attention_over_65_tokens: 65,
+    attention_over_1_token: 1,
+    attention_over_16_tokens: 16,
+    attention_over_17_tokens: 17,
+    attention_over_63_tokens: 63,
+    attention_over_64_tokens: 64,
+    attention_over_66_tokens: 66,
+    attention_over_67_tokens: 67,
+    attention_over_100_tokens: 100,
+    attention_over_128_tokens: 128,
+    attention_over_129_tokens: 129,
+    attention_over_321_tokens: 321,
+    attention_over_512_tokens: 512,
+}
+
+#[test]
+fn attention_over_65_tokens_in_small_heads() {
+    check_attention(65, 4, 2, 16);
+}
+
+/// Attention over 129 tokens in which the keys of the `spikes` tokens score
+/// about `4 * bump` against every query, and every other key about 0: enough
+/// that the block holding the largest score decides the output, and little
+/// enough that the other blocks still show in it. The last row's largest score
+/// is at token `top`, and row 127's at token `top_127`.
+fn check_spikes(label: &str, spikes: &[(usize, f32)], top: usize, top_127: usize) {
+    let (tokens, heads, kv_heads, dim) = (129, 4, 2, 16);
+    let qs: Vec<f32> = rnd(tokens * heads * dim, 1)
+        .into_iter()
+        .map(|v| 1.0 + 0.1 * v)
+        .collect();
+    let mut ks: Vec<f32> = rnd(tokens * kv_heads * dim, 2)
+        .into_iter()
+        .map(|v| 0.25 * v)
+        .collect();
+    for &(token, bump) in spikes {
+        for x in &mut ks[token * kv_heads * dim..][..kv_heads * dim] {
+            *x += bump;
+        }
+    }
+    let vs = rnd(tokens * kv_heads * dim, 3);
+    for (row, want) in [(128, top), (127, top_127)] {
+        let query = &qs[row * heads * dim..][..dim];
+        let score = |token: usize| -> f32 {
+            let key = &ks[token * kv_heads * dim..][..dim];
+            query.iter().zip(key).map(|(a, b)| a * b).sum()
+        };
+        let largest = (0..=row).max_by(|&a, &b| score(a).total_cmp(&score(b)));
+        assert_eq!(largest, Some(want), "{label}: the inputs of row {row}");
+    }
+    check_inputs(label, [&qs, &ks, &vs], (tokens, heads, kv_heads, dim));
+}
+
+#[test]
+fn attention_with_the_largest_score_in_the_first_key_block() {
+    // No later block raises the maximum: they are weighed against block 0's.
+    check_spikes("largest score at token 5", &[(5, 1.0)], 5, 5);
+}
+
+#[test]
+fn attention_with_the_largest_score_in_the_last_key_block() {
+    // Rows 100 to 127 raise the maximum in the second block and row 128 in the
+    // third: what the earlier blocks gave has to be scaled down.
+    check_spikes(
+        "largest scores at tokens 100 and 128",
+        &[(100, 0.5), (128, 1.0)],
+        128,
+        100,
+    );
 }
 
 fn expect_shape_error<T>(result: Result<T, KernelError>, what: &str) {
@@ -154,6 +258,7 @@ fn wrong_arguments_are_reported_before_launching() {
         grouped_causal_attention(&wide, &wide, &wide, 512),
         "head over the limit",
     );
+    // 513 tokens; the length tests above accept everything up to 512.
     let long = dev(vec![0.0f32; (MAX_SEQUENCE + 1) * 4], &[MAX_SEQUENCE + 1, 4]);
     expect_shape_error(
         grouped_causal_attention(&long, &long, &long, 4),
@@ -165,8 +270,8 @@ fn wrong_arguments_are_reported_before_launching() {
 /// (head 1, key/value head 0 and column 3). 4 query heads over 2 key/value
 /// heads of 16, so heads 0 and 1 read key/value head 0. `bad` may be a very
 /// large finite value too, which nothing must take for a bad one.
-fn check_bad_attention(which: &str, bad_token: usize, bad: f32) {
-    let (tokens, heads, kv_heads, dim) = (8, 4, 2, 16);
+fn check_bad_attention(tokens: usize, which: &str, bad_token: usize, bad: f32) {
+    let (heads, kv_heads, dim) = (4, 2, 16);
     let mut q: Vec<f32> = rnd(tokens * heads * dim, 1)
         .into_iter()
         .map(|v| v * 8.0)
@@ -175,16 +280,22 @@ fn check_bad_attention(which: &str, bad_token: usize, bad: f32) {
     let mut v = rnd(tokens * kv_heads * dim, 3);
     match which {
         "q" => q[(bad_token * heads + 1) * dim + 3] = bad,
-        "k" => k[(bad_token * kv_heads) * dim + 3] = bad,
+        "k" => {
+            k[(bad_token * kv_heads) * dim + 3] = bad;
+            // A score of -inf is a legitimate weight 0, so an `inf` key spoils
+            // a row only if its query is positive there. Make one such reader:
+            // head 0 of the bad token itself.
+            let own = &mut q[(bad_token * heads) * dim + 3];
+            *own = own.abs();
+        }
         _ => v[(bad_token * kv_heads) * dim + 3] = bad,
     }
-    let y = grouped_causal_attention(
+    let y = attention(
         &dev(q.clone(), &[tokens, heads * dim]),
         &dev(k.clone(), &[tokens, kv_heads * dim]),
         &dev(v.clone(), &[tokens, kv_heads * dim]),
         dim,
-    )
-    .expect("attention");
+    );
     let want = reference::attention(
         &to_f64s(&q),
         &to_f64s(&k),
@@ -199,11 +310,11 @@ fn check_bad_attention(which: &str, bad_token: usize, bad: f32) {
         // A very large finite value may overflow where it is read, or not.
         (_, true, _) => Reads::Anything,
         // An `inf` key gives a score of +inf or -inf, and -inf is weight 0.
-        ("k", _, false) => Reads::SomeNonFinite,
+        ("k", _, false) => Reads::AsReference,
         _ => Reads::AllNonFinite,
     };
     check_contained(
-        &format!("attention {bad} in {which} of token {bad_token}"),
+        &format!("attention {bad} in {which} of token {bad_token} of {tokens}"),
         &host(&y),
         &want,
         heads * dim,
@@ -227,7 +338,21 @@ fn a_bad_value_in_attention_reaches_only_the_tokens_that_read_it() {
     for bad_token in [3, 7] {
         for which in ["q", "k", "v"] {
             for bad in [f32::INFINITY, f32::NAN] {
-                check_bad_attention(which, bad_token, bad);
+                check_bad_attention(8, which, bad_token, bad);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_bad_value_in_attention_over_several_key_blocks_stays_with_its_readers() {
+    // Of 129 tokens: token 3 is in the first block of 64 and its flag has to
+    // reach the third, token 70 is in the second, and token 128 is the only
+    // real one of the third.
+    for bad_token in [3, 70, 128] {
+        for which in ["q", "k", "v"] {
+            for bad in [f32::INFINITY, f32::NAN] {
+                check_bad_attention(129, which, bad_token, bad);
             }
         }
     }
@@ -236,5 +361,6 @@ fn a_bad_value_in_attention_reaches_only_the_tokens_that_read_it() {
 #[test]
 fn a_very_large_finite_value_in_attention_is_not_taken_for_a_bad_one() {
     // 3e38 in the value of the last token: no earlier row may change.
-    check_bad_attention("v", 7, 3.0e38);
+    check_bad_attention(8, "v", 7, 3.0e38);
+    check_bad_attention(129, "v", 70, 3.0e38);
 }

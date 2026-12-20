@@ -181,7 +181,7 @@ fn arc_weights_round_trip_under_a_budget() {
     for e in &hot {
         assert!(m.is_resident(e.id), "a Hot tensor was evicted");
     }
-    assert!(!m.is_resident(arc.embedding()));
+    assert!(!m.is_resident(arc.embedding().expect("table")));
     let s = m.stats();
     assert!(s.evictions > 0);
     assert_eq!(s.bytes_to_host, 0, "every eviction reused the host copy");

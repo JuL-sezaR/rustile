@@ -320,7 +320,7 @@ fn arc_layers_are_found_by_their_full_prefix() {
     assert_eq!(arc.layer(11).len(), 2);
     assert_eq!(arc.layer(12).len(), 2);
     assert_eq!(arc.layer(13).len(), 1);
-    assert_eq!(arc.embedding(), arc.model[4].id.unwrap());
+    assert_eq!(arc.embedding(), arc.model[4].id);
     let hints: HashMap<TensorId, Hint> = m
         .snapshot()
         .entries
@@ -328,7 +328,7 @@ fn arc_layers_are_found_by_their_full_prefix() {
         .map(|e| (e.id, e.hint))
         .collect();
     assert_eq!(hints[&arc.layer(1)[0]], Hint::Hot);
-    assert_eq!(hints[&arc.embedding()], Hint::Evictable);
+    assert_eq!(hints[&arc.embedding().expect("table")], Hint::Evictable);
     assert_eq!(hints[&arc.layer(12)[0]], Hint::Evictable);
     std::fs::remove_dir_all(dir).unwrap();
 }

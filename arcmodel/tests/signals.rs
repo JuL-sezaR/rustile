@@ -1,7 +1,7 @@
-//! ARC's signal heads on the real weights, on the golden requests of at most
-//! 64 tokens. Needs a GPU, the files of release `20261111` and the output of
-//! `tools/arc_reference.py --signals`, so it is ignored by default. Run it
-//! with:
+//! ARC's signal heads on the real weights, on the 26 golden requests that carry
+//! probabilities (23 to 274 tokens). Needs a GPU, the files of release
+//! `20261111` and the output of `tools/arc_reference.py --signals`, so it is
+//! ignored by default. Run it with:
 //!
 //! ```sh
 //! ARC_DIR=$HOME/models/arc-1.0-20261111 \
@@ -23,7 +23,6 @@ mod common;
 
 use arcmodel::{HIDDEN, Signals, signals, trunk};
 use common::{EVERYTHING, Reference, compare, host, load_arc};
-use tilekernels::tiles::MAX_SEQUENCE;
 
 /// The heads, in the order of the file's tensor names.
 const HEADS: [&str; 3] = ["pii.payload", "topic.domain", "topic.operation"];
@@ -35,8 +34,8 @@ const OURS_LIMIT: f64 = 1e-4;
 const GOLDEN_LARGEST_LIMIT: f64 = 0.04;
 const GOLDEN_MEAN_LIMIT: f64 = 0.003;
 
-/// Of the 26 golden requests, the ones of at most [`MAX_SEQUENCE`] tokens.
-const SHORT_ROWS: usize = 20;
+/// The golden requests that carry probabilities.
+const REQUESTS: usize = 26;
 
 fn head<'a>(s: &'a Signals, name: &str) -> &'a [f64] {
     match name {
@@ -58,7 +57,7 @@ fn top(p: &[f64]) -> usize {
 
 #[test]
 #[ignore = "needs a GPU, ARC's files and the signals reference"]
-fn the_signal_heads_match_the_reference_and_the_published_results_on_short_requests() {
+fn the_signal_heads_match_the_reference_and_the_published_results() {
     let (mut m, arc) = load_arc(EVERYTHING);
     let mut reference = Reference::open_unchecked(
         "ARC_SIGNALS",
@@ -71,14 +70,7 @@ fn the_signal_heads_match_the_reference_and_the_published_results_on_short_reque
         if !reference.has(&format!("row{i}.ids")) {
             break;
         }
-        let ids: Vec<i32> = reference
-            .i64s(&format!("row{i}.ids"))
-            .into_iter()
-            .map(|id| i32::try_from(id).expect("a token id"))
-            .collect();
-        if ids.len() > MAX_SEQUENCE {
-            continue;
-        }
+        let ids = reference.token_ids(&format!("row{i}.ids"));
         used += 1;
         let last = ids.len() - 1;
         let normed = trunk(&mut m, &arc, &ids).expect("trunk");
@@ -126,7 +118,7 @@ fn the_signal_heads_match_the_reference_and_the_published_results_on_short_reque
          the most likely class is the published one in {same_top} of {} head outputs",
         used * HEADS.len()
     );
-    assert_eq!(used, SHORT_ROWS, "the signals file has other requests");
+    assert_eq!(used, REQUESTS, "the signals file has other requests");
     assert!(
         vs_ours <= OURS_LIMIT,
         "the heads differ from the reference by {vs_ours:.2e}, above {OURS_LIMIT:e}"
