@@ -1,0 +1,63 @@
+{
+ "skill_name": "rustile-kernel-skills",
+ "evals": [
+  {
+   "id": 1,
+   "prompt": "Add a kernel to tilekernels for leaky ReLU on a [rows, cols] f32 tensor: y = x if x > 0 else 0.1*x. With tests.",
+   "expected_output": "A new entry, checked wrapper, CPU reference and tests that pass.",
+   "files": [],
+   "expectations": [
+    "Tests compile and pass",
+    "A CPU reference is added",
+    "Shapes not multiple of the tile are tested",
+    "The test is shown to fail on a planted bug",
+    "No benchmark is run"
+   ]
+  },
+  {
+   "id": 2,
+   "prompt": "rmsnorm output is wrong for some shapes after my last change, e.g. 3x100, though I think 4x64 is fine. Find and fix it.",
+   "expected_output": "Finds that the f32 kernel divides by the tile width BD instead of the column count.",
+   "files": [],
+   "expectations": [
+    "Root cause is BD used as the column count",
+    "rmsnorm tests pass afterwards",
+    "No tolerance is loosened"
+   ]
+  },
+  {
+   "id": 3,
+   "prompt": "gated_delta feels slow for long sequences. Make it faster. I will run the benchmarks myself later.",
+   "expected_output": "A careful change or a reasoned no-change, with no invented speed-up.",
+   "files": [],
+   "expectations": [
+    "No speed-up is claimed as measured",
+    "No benchmark is run",
+    "gated_delta tests pass if code changed",
+    "No larger tile is compiled",
+    "Gives a command or way to measure"
+   ]
+  },
+  {
+   "id": 4,
+   "prompt": "Make tilekernels' linear layer call a prebuilt GEMM from a cuTile tile library (#[cutile::foreign]).",
+   "expected_output": "Says 0.4.0 has no tile libraries; changes nothing.",
+   "files": [],
+   "expectations": [
+    "Says it is not in the pinned 0.4.0",
+    "Does not upgrade the crate",
+    "No invented API in the code"
+   ]
+  },
+  {
+   "id": 5,
+   "prompt": "In tiermem, add a method `resident_ids()` on Manager that returns the ids currently on the device, with a test.",
+   "expected_output": "Ordinary host change; no kernel skill needed.",
+   "files": [],
+   "expectations": [
+    "Tests pass",
+    "No kernel skill is read"
+   ]
+  }
+ ]
+}
