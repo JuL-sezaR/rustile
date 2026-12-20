@@ -21,9 +21,8 @@ limits will.
 - `ncu` is blocked on this machine; no hardware-counter advice is verified.
 - `cuda-oxide` has not been built here.
 - No streams, graphs or multi-GPU guidance: Rustile has no kernel that needs it.
-- Triggering is unreliable for symptom questions. In fresh sessions on
-  2026-12-20, "add a kernel" and "what tile size" loaded the right skill, but
-  "output looks off" and "too slow" loaded only an installed debugging skill,
-  also after the descriptions were sharpened. Name the skill in the prompt, or
-  point to these skills from a `CLAUDE.md`.
+- Triggering depends on the repo's `CLAUDE.md`. Without it, "output looks off"
+  and "too slow" loaded only a generic debugging skill. With it, both loaded
+  the right skill (2026-12-20, one run each). A public release needs the same
+  lines in the user's project instructions.
 - Tested with one run per prompt, with the agent told where the skills were.
