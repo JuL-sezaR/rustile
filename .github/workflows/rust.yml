@@ -50,8 +50,14 @@ jobs:
           cargo test -p tilekernels --lib --test float_out
           cargo test -p weights --lib --test header
           cargo test -p arcmodel --lib
-          # The one tiermem unit test that opens a device runs in the gpu job.
-          cargo test -p tiermem --lib -- --skip load_refuses_a_partial_element_block
+          # The tiermem unit tests that open a device run in the gpu job. `pool_`
+          # is the prefix of the host pool's.
+          cargo test -p tiermem --lib -- \
+            --skip load_refuses_a_partial_element_block \
+            --skip pool_ \
+            --skip a_tensor_still_held_by_a_copy \
+            --skip a_best_effort_error \
+            --skip a_failed_prefetch
 
       - name: Install cargo-audit
         uses: taiki-e/install-action@v2
