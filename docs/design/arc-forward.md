@@ -780,8 +780,9 @@ only checked to be accepted). The manifest's `base_model.trunk_lower_digest`,
 which covers the embedding table, layers 0 to 11 and the final norm, could not
 be reproduced (the manifest names a `lower_digest` but does not say how it
 computes), so whether the release's trunk is the one the head was trained on is
-unchecked. Nothing was timed: `arcmodel/examples/questionbench.rs` exists and
-has not been run as a benchmark.
+unchecked. Timing: `arcmodel/examples/questionbench.rs` was run once, in one
+process, on 2026-12-21 (see the README); it is one sample, with no spread between
+processes.
 
 ## Reference files
 

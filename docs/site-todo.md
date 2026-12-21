@@ -29,15 +29,19 @@ and date; none is repeated here so that this file cannot go out of date.
   when you decide Milestone 2 is finished. It is not until the benchmarks have
   been run and their numbers are in the README.
 
-## Add when the benchmarks have been run (by you)
+## Add now that the benchmarks have been run (one process each, 2026-12-21 and 2026-12-22)
 
-- [ ] The trunk results (`trunkbench`) and the question results (`questionbench`),
+- [ ] The README's tables are the source ("ARC's question path under a budget" and
+  the trunk's). The trunk's 2026-12-15 tables are from 4 processes; the question's
+  are from one, so say "one process" beside them. The trunk results (`trunkbench`) and the question results (`questionbench`),
   each in its own table, **never in one table**: the trunk-only and the
   whole-question-path numbers are of different things. Say "trunk only" and
   "whole question path, not the whole model" on the page, as the programs' first
   line does.
-- [ ] If `--embedding host-rows` is run: its numbers in a third table, with the line
-  that they are not to be set beside the `device` ones.
+- [ ] The `--embedding host-rows` question numbers (run) in a third table, with the
+  line that they are not to be set beside the `device` ones. There is no trunk
+  host-rows run yet (the command was mistyped): run `trunkbench --series trunk
+  --embedding host-rows` first, or leave the trunk out.
 - [ ] The README's rule applies to the site: only what is implemented and measured,
   with hardware and date; no speed claim where "nothing was timed".
 
