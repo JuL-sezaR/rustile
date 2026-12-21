@@ -1417,8 +1417,11 @@ milliseconds in one process and are not a reliable figure.
   them. Loading is not timed.
 - `weights::load_file` handles five element types (BF16, F32, F64, I64, U8),
   and lists tensors with no elements without managing them.
-- ARC's embedding table (485 MiB) moves as a whole, although a request reads
-  a few of its rows.
+- With `Embedding::Device` (the default), ARC's embedding table (485 MiB) moves
+  as a whole, although a request reads a few of its rows. `Embedding::HostRows`
+  avoids that (see "Embedding rows read on the host"); it is checked bit for bit
+  on the trunk and the question path, and timed only on the question path, in one
+  process.
 - The places where the trunk, the signal heads and the question head depart
   from what Rayline publishes, or assume what it does not say (F32 activations,
   token ids instead of requests, the 512-token limit, the inferred activation,
@@ -1503,7 +1506,8 @@ milliseconds in one process and are not a reliable figure.
 - Gather takes `i32` ids only: cutile 0.4 cannot narrow `i64` to `i32` in a
   kernel. An id outside the table gives a row of zeros, not an error.
 - Gather needs the whole table on the device; the manager moves whole
-  tensors, so it cannot keep only the rows in use resident.
+  tensors, so it cannot keep only the rows in use resident. (ARC's
+  `Embedding::HostRows` reads the rows on the host instead of gathering.)
 - The gather benchmark reads the same rows on every call, so it may measure
   a cache-warm gather.
 - `kernelbench` cases are not comparable with each other to better than
@@ -1531,11 +1535,14 @@ milliseconds in one process and are not a reliable figure.
   with an F32 reference on inputs of 23, 321 and 512 tokens (layer by layer
   only at 23), and through the signal heads on all 26 published requests (23
   to 274 tokens); not with a BF16 run.
-- The only timings of ARC here are of the trunk alone, under a budget, at 64
-  tokens (see "ARC's trunk under a budget"), from before the kernel and pass
-  changes of 2026-12-19; they have not been repeated. The question head is not
-  timed. A pass launches one kernel per step and waits for each, and has not
-  been tuned.
+- The timings of ARC here are of the trunk alone and of the whole question path,
+  each under a budget, at 64 tokens: the trunk in 4 processes on 2026-12-15 (from
+  before the kernel and pass changes of 2026-12-19) and once more in one process
+  on 2026-12-22, and the question path in one process on 2026-12-21, with both
+  embedding paths (see "ARC's trunk under a budget" and "ARC's question path under
+  a budget"). There is no whole-model number, no trunk run with
+  `Embedding::HostRows`, and no spread between processes for the question path. A
+  pass launches one kernel per step and waits for each, and has not been tuned.
 
 ## Building
 

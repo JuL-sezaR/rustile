@@ -134,7 +134,7 @@
         <li><code>tiermem</code><span>The VRAM budget manager this page is about.</span></li>
         <li><code>tilekernels</code><span>Tile kernels on cuTile Rust, each tested against a CPU reference: softmax, RMSNorm, embedding gather, a linear layer, and what ARC's decoder layers need on top of those.</span></li>
         <li><code>weights</code><span>Loads safetensors files into a tiermem manager from host memory. Knows ARC 1.0's three weight files and which of their tensors to keep on the device.</span></li>
-        <li><code>arcmodel</code><span>ARC 1.0's shared trunk on weights tiermem holds, checked layer by layer against transformers.</span></li>
+        <li><code>arcmodel</code><span>ARC 1.0's shared trunk, its three signal heads and its question head, on weights tiermem holds. The trunk is checked layer by layer against transformers.</span></li>
         <li><code>vecadd</code><span>The original cuTile hello world: one tile kernel that adds two vectors.</span></li>
       </ul>
     </div>
@@ -273,7 +273,7 @@
         <span class="mark mark--done" aria-hidden="true"></span>
         <div>
           <h3 class="title">Milestone 2: ARC 1.0's weights as managed tensors</h3>
-          <p>The model is ARC 1.0. All 583 tensors of its three weight files (2.2 GB, five element types) load from host memory under a 768 MiB budget, and the 581 that hold data come back from the device byte for byte. The shared lower layers stay on the device while the rest rotate. Checked <span class="nb">2026-12-03</span> on the RTX 5080 Laptop; loading is not timed.</p>
+          <p>ARC 1.0's three weight files load from host memory under a 768 MiB budget, and every tensor with data comes back byte for byte. The lower layers stay on the device while the rest rotate. Checked <span class="nb">2026-12-03</span>.</p>
         </div>
         <p class="state">Done</p>
       </li>
@@ -281,17 +281,25 @@
         <span class="mark mark--done" aria-hidden="true"></span>
         <div>
           <h3 class="title">Milestone 2: ARC's shared trunk runs on managed weights</h3>
-          <p>The embedding, 12 decoder layers and the final norm, with new kernels for attention, rotary positions and the gated delta rule. Each layer matches <code>transformers</code> to within 1.3e-6 of its largest value. Under a 768 MiB budget, with tensors evicted and reloaded, the output is bit for bit the same as with room for everything. Checked <span class="nb">2026-12-07</span> on the RTX 5080 Laptop with one 23 token input; not timed.</p>
+          <p>The embedding, 12 decoder layers and the final norm. Each layer matches <code>transformers</code> with ARC's rotary frequencies, and a 768 MiB budget gives the same output bit for bit. Checked <span class="nb">2026-12-20</span>.</p>
         </div>
         <p class="state">Done</p>
       </li>
       <li>
-        <span class="mark mark--idea" aria-hidden="true"></span>
+        <span class="mark mark--done" aria-hidden="true"></span>
         <div>
-          <h3 class="title">Milestone 2: the rest of ARC, then its benchmark</h3>
-          <p>The signal heads and the question head do not run yet. Then the benchmark at budgets that fit everything, about half and about a quarter.</p>
+          <h3 class="title">Milestone 2: ARC's signal heads and question head</h3>
+          <p>Both run on managed weights. The signal heads pick Rayline's published class 78 out of 78 times, and the question head matches our own reference on 12 questions. Still unconfirmed: the signal heads' activation is inferred, and the question head has no published answers. Checked <span class="nb">2026-12-20</span>.</p>
         </div>
-        <p class="state">Not started</p>
+        <p class="state">Done</p>
+      </li>
+      <li>
+        <span class="mark mark--done" aria-hidden="true"></span>
+        <div>
+          <h3 class="title">Milestone 2: ARC under a budget</h3>
+          <p>The trunk and the question path are timed, and every timed output matched the run that fits. Still to do: a host rows run of the trunk, repeat runs of the question path and longer sequences.</p>
+        </div>
+        <p class="state">Timed in part</p>
       </li>
       <li>
         <span class="mark mark--idea" aria-hidden="true"></span>
@@ -311,16 +319,133 @@
       </li>
     </ol>
 
+    <div class="block" id="arc-results">
+      <div class="grid intro">
+        <h3 class="h2">ARC 1.0 under a budget</h3>
+        <div class="intro-copy">
+          <p>Three separate measurements, each on its own scale. Shorter bars are faster.</p>
+          <ul class="bar-key plate--dark">
+            <li><i class="key key--wait" aria-hidden="true"></i>Waiting on copies</li>
+            <li><i class="key key--rest" aria-hidden="true"></i>Everything else</li>
+            <li><i class="key key--range" aria-hidden="true"></i>Spread between runs</li>
+          </ul>
+        </div>
+      </div>
+
+      <figure class="result plate--dark">
+        <figcaption class="result-head"><h4 class="h3">The trunk alone</h4><p>Embedding, layers 0 to 11 and the final norm. Not the whole model.</p></figcaption>
+        <div class="result-scroll" role="region" aria-label="The trunk alone: results by budget" tabindex="0">
+          <table class="data results" style="--max:107">
+            <thead>
+              <tr><th scope="col">Setting</th><th scope="col">Time per request, ms</th><th scope="col" class="num">Waiting, ms</th><th scope="col" class="num reloads">Reloads</th></tr>
+            </thead>
+            <tbody>
+              <tr><th scope="rowgroup" colspan="4">1024 MiB, everything fits</th></tr>
+              <tr><th scope="row">Fits</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:53;--w:0;--hi:63"><i></i><s></s><u></u></span><b>53 to 63</b></span></td><td class="num">0.0</td><td class="num reloads">0</td></tr>
+            </tbody>
+            <tbody>
+              <tr><th scope="rowgroup" colspan="4">768 MiB</th></tr>
+              <tr><th scope="row">LRU</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:84;--w:29.0;--hi:91"><i></i><s></s><u></u></span><b>84 to 91</b></span></td><td class="num">29.0 to 29.6</td><td class="num reloads">66</td></tr>
+              <tr><th scope="row">Lookahead</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:84;--w:29.1;--hi:93"><i></i><s></s><u></u></span><b>84 to 93</b></span></td><td class="num">29.1 to 29.8</td><td class="num reloads">65</td></tr>
+              <tr><th scope="row">Lookahead + prefetch</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:78;--w:18.4;--hi:85"><i></i><s></s><u></u></span><b>78 to 85</b></span></td><td class="num">18.4 to 19.0</td><td class="num reloads">65</td></tr>
+            </tbody>
+            <tbody>
+              <tr><th scope="rowgroup" colspan="4">512 MiB</th></tr>
+              <tr><th scope="row">LRU</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:99;--w:43.8;--hi:107"><i></i><s></s><u></u></span><b>99 to 107</b></span></td><td class="num">43.8 to 44.4</td><td class="num reloads">152</td></tr>
+              <tr><th scope="row">Lookahead</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:97;--w:43.6;--hi:106"><i></i><s></s><u></u></span><b>97 to 106</b></span></td><td class="num">43.6 to 45.4</td><td class="num reloads">151</td></tr>
+              <tr><th scope="row">Lookahead + prefetch</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:87;--w:19.5;--hi:93"><i></i><s></s><u></u></span><b>87 to 93</b></span></td><td class="num">19.5 to 19.6</td><td class="num reloads">151</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="fine">RTX 5080 Laptop, WSL2, <span class="nb">2026-12-15</span>, 4 processes, 64 tokens, before the later kernel changes. <a href="https://github.com/JuL-sezaR/rustile#arcs-trunk-under-a-budget-trunk-only">Full numbers in the README</a>.</p>
+      </figure>
+
+      <figure class="result plate--dark">
+        <figcaption class="result-head"><h4 class="h3">The question path</h4><p>The whole question path with the embedding table in the budget. 64 tokens, 3 options.</p></figcaption>
+        <div class="result-scroll" role="region" aria-label="The question path: results by budget" tabindex="0">
+          <table class="data results" style="--max:165">
+            <thead>
+              <tr><th scope="col">Setting</th><th scope="col">Time per request, ms</th><th scope="col" class="num">Waiting, ms</th><th scope="col" class="num reloads">Reloads</th></tr>
+            </thead>
+            <tbody>
+              <tr><th scope="rowgroup" colspan="4">1536 MiB, everything fits</th></tr>
+              <tr><th scope="row">Fits</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:88.6;--w:0"><i></i><s></s></span><b>88.6</b></span></td><td class="num">0.0</td><td class="num reloads">0</td></tr>
+            </tbody>
+            <tbody>
+              <tr><th scope="rowgroup" colspan="4">768 MiB</th></tr>
+              <tr><th scope="row">LRU</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:142.5;--w:51.1"><i></i><s></s></span><b>142.5</b></span></td><td class="num">51.1</td><td class="num reloads">228</td></tr>
+              <tr><th scope="row">Lookahead</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:148.9;--w:53.2"><i></i><s></s></span><b>148.9</b></span></td><td class="num">53.2</td><td class="num reloads">227</td></tr>
+              <tr><th scope="row">Lookahead + prefetch</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:131.9;--w:18.4"><i></i><s></s></span><b>131.9</b></span></td><td class="num">18.4</td><td class="num reloads">227</td></tr>
+            </tbody>
+            <tbody>
+              <tr><th scope="rowgroup" colspan="4">512 MiB</th></tr>
+              <tr><th scope="row">LRU</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:162.4;--w:64.8"><i></i><s></s></span><b>162.4</b></span></td><td class="num">64.8</td><td class="num reloads">315</td></tr>
+              <tr><th scope="row">Lookahead</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:163.3;--w:65.1"><i></i><s></s></span><b>163.3</b></span></td><td class="num">65.1</td><td class="num reloads">319</td></tr>
+              <tr><th scope="row">Lookahead + prefetch</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:140.2;--w:19.6"><i></i><s></s></span><b>140.2</b></span></td><td class="num">19.6</td><td class="num reloads">322</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="fine">RTX 5080 Laptop, WSL2, <span class="nb">2026-12-21</span>, one process, median of 20. <a href="https://github.com/JuL-sezaR/rustile#arcs-question-path-under-a-budget-whole-question-path">Full numbers and ranges in the README</a>.</p>
+      </figure>
+
+      <figure class="result plate--dark">
+        <figcaption class="result-head"><h4 class="h3">The question path, host rows</h4><p>The embedding rows are read on the host, so the table never takes budget. Not comparable with the table above.</p></figcaption>
+        <div class="result-scroll" role="region" aria-label="The question path, host rows: results by budget" tabindex="0">
+          <table class="data results" style="--max:165">
+            <thead>
+              <tr><th scope="col">Setting</th><th scope="col">Time per request, ms</th><th scope="col" class="num">Waiting, ms</th><th scope="col" class="num reloads">Reloads</th></tr>
+            </thead>
+            <tbody>
+              <tr><th scope="rowgroup" colspan="4">1024 MiB, everything fits</th></tr>
+              <tr><th scope="row">Fits</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:95.4;--w:0"><i></i><s></s></span><b>95.4</b></span></td><td class="num">0.0</td><td class="num reloads">0</td></tr>
+            </tbody>
+            <tbody>
+              <tr><th scope="rowgroup" colspan="4">480 MiB</th></tr>
+              <tr><th scope="row">LRU</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:124.0;--w:26.6"><i></i><s></s></span><b>124.0</b></span></td><td class="num">26.6</td><td class="num reloads">176</td></tr>
+              <tr><th scope="row">Lookahead</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:120.4;--w:26.1"><i></i><s></s></span><b>120.4</b></span></td><td class="num">26.1</td><td class="num reloads">175</td></tr>
+              <tr><th scope="row">Lookahead + prefetch</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:108.3;--w:2.2"><i></i><s></s></span><b>108.3</b></span></td><td class="num">2.2</td><td class="num reloads">189</td></tr>
+            </tbody>
+            <tbody>
+              <tr><th scope="rowgroup" colspan="4">240 MiB</th></tr>
+              <tr><th scope="row">LRU</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:146.8;--w:48.0"><i></i><s></s></span><b>146.8</b></span></td><td class="num">48.0</td><td class="num reloads">322</td></tr>
+              <tr><th scope="row">Lookahead</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:137.0;--w:38.6"><i></i><s></s></span><b>137.0</b></span></td><td class="num">38.6</td><td class="num reloads">256</td></tr>
+              <tr><th scope="row">Lookahead + prefetch</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:114.8;--w:2.3"><i></i><s></s></span><b>114.8</b></span></td><td class="num">2.3</td><td class="num reloads">276</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="fine">RTX 5080 Laptop, WSL2, <span class="nb">2026-12-21</span>, one process, median of 20. <a href="https://github.com/JuL-sezaR/rustile#questionbench---embedding-host-rows">Full numbers and ranges in the README</a>.</p>
+      </figure>
+
+      <div class="findings">
+        <h3 class="h2">What the tables show</h3>
+        <ul>
+          <li><h4 class="h3">Same bits, every time</h4><p>Evicting changed no answer, in any row of any table.</p></li>
+          <li><h4 class="h3">Waiting is the cost</h4><p>At 768 MiB the question path goes from 88.6 ms to about 142 to 149 ms, and most of the extra time is waiting on copies.</p></li>
+          <li><h4 class="h3">Prefetch cuts the wait</h4><p>From 51 ms to 18 ms at 768 MiB, and down to about 2 ms with the rows read on the host.</p></li>
+          <li><h4 class="h3">A quarter budget runs</h4><p>240 MiB works once the embedding table stays on the host.</p></li>
+        </ul>
+      </div>
+
+      <div class="not-shown plate--dark">
+        <h3 class="h3">What they don't show</h3>
+        <ul class="ticks">
+          <li>A whole model number. This is one laptop at 64 tokens.</li>
+          <li>That host rows are faster or slower. The ranges overlap and each is one process.</li>
+          <li>A lookahead win in the first two tables. The order is only declared inside each call.</li>
+        </ul>
+      </div>
+    </div>
+
     <div class="limits">
-      <h3 class="title">What it does not do yet</h3>
+      <h3 class="h2">What it does not do yet</h3>
       <ul class="ticks">
         <li>One GPU and one thread.</li>
         <li>The budget is the manager's own accounting. Allocations it does not manage are outside it.</li>
         <li>The element type is checked when a tensor is read back, not at compile time. A wrong type returns <code>WrongDType</code>.</li>
         <li>The benchmark GPU reports one async copy engine, so reloads and write backs take turns. Devices with more engines are untested.</li>
         <li>An eviction forced by an access still waits for its copy.</li>
-        <li>Tensors move whole. ARC's 485 MiB embedding table is copied in full, although a request reads a few of its rows.</li>
-        <li>Only ARC's trunk runs: one sequence of up to 64 token ids, with no tokenizer, batching or KV cache.</li>
+        <li>Tensors move whole. ARC's 485 MiB embedding table is copied in full unless you use <code>Embedding::HostRows</code>.</li>
+        <li>ARC takes one sequence of up to 512 token ids. There is no tokenizer, batching or KV cache, and the vision tower and routing heads do not run.</li>
         <li>Kernel benchmark cases cannot be compared with each other to better than about 35% (issue 12).</li>
       </ul>
       <p class="fine">The full list is the Limitations section of the <a href="https://github.com/JuL-sezaR/rustile#limitations">README</a>. Open work is in the <a href="https://github.com/JuL-sezaR/rustile/issues">issues</a>.</p>

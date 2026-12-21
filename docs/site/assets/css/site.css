@@ -381,6 +381,67 @@ input[type="range"]::-moz-range-thumb { inline-size: 1.25rem; block-size: 1.5rem
 .data .num { white-space: normal; }
 .data tbody .num:last-child { white-space: nowrap; }
 
+/* ARC results: a dark slab per measurement. Rust-hot is the time spent waiting on copies. */
+.bar-key { list-style: none; display: flex; flex-wrap: wrap; gap: var(--s-100) var(--s-400); margin: var(--s-300) 0 0; padding: var(--s-200) var(--s-300); font-size: var(--t-sm); background: var(--bg); color: var(--fg); }
+.key { display: inline-block; inline-size: 1rem; block-size: 1rem; margin-inline-end: var(--s-75); vertical-align: -.15em; }
+.key--wait { background: var(--rust-hot); }
+.key--rest { background: var(--concrete); }
+.key--range { border: 3px solid var(--concrete); }
+.result { margin: 0 auto var(--s-600); background: var(--bg); color: var(--fg); }
+.result ::selection { background: var(--rust-hot); color: var(--formwork); }
+.result-head { background: var(--rust-hot); color: var(--formwork); padding: var(--s-300); }
+.result-head p { margin: var(--s-75) 0 0; max-width: 70ch; font-size: var(--t-sm); font-weight: 500; }
+.result-scroll { overflow-x: auto; padding-inline: var(--s-300); }
+.result > .fine { margin: 0; padding: var(--s-200) var(--s-300) var(--s-300); max-width: none; }
+.results thead th { border-top: 0; padding-top: var(--s-300); }
+.results th, .results td { vertical-align: middle; }
+.results tbody th[scope="row"] { font-weight: 500; white-space: nowrap; padding-inline-end: var(--s-300); }
+.results th[scope="rowgroup"] { padding-top: var(--s-400); border-top: 0; font-family: var(--display); font-weight: 800; font-size: var(--t-2xl); line-height: 1.1; color: var(--rust-hot); }
+.results tbody tr:last-child > * { border-bottom: 0; }
+.results .num { white-space: nowrap; padding-inline-start: var(--s-300) !important; }
+.results .time { inline-size: 100%; }
+.time-cell { display: flex; align-items: center; gap: var(--s-200); }
+.meter { display: flex; flex: 1; gap: 2px; block-size: 1.5rem; min-inline-size: 4rem; }
+.meter i { inline-size: calc(var(--w) / var(--max) * 100%); background: var(--rust-hot); }
+.meter s { inline-size: calc((var(--t) - var(--w)) / var(--max) * 100%); background: var(--concrete); }
+.meter u { inline-size: calc((var(--hi) - var(--t)) / var(--max) * 100%); border: 3px solid var(--concrete); }
+.time b { flex: none; min-inline-size: 5.5em; text-align: end; font-family: var(--display); font-weight: 800; font-size: var(--t-2xl); font-variant-numeric: tabular-nums; white-space: nowrap; }
+@media (max-width: 47.99rem) {
+  .result-scroll, .result-head, .result > .fine { padding-inline: var(--s-200); }
+  .results, .results tbody { display: block; }
+  .results thead { position: absolute; inline-size: 1px; block-size: 1px; overflow: hidden; clip-path: inset(50%); }
+  .results tr { display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: var(--s-200); }
+  .results th[scope="rowgroup"] { grid-column: 1 / -1; }
+  .results tbody th[scope="row"], .results td { border-top: 0; }
+  .results tbody th[scope="row"] { grid-area: 1 / 1 / 2 / -1; padding-bottom: 0; }
+  .results td.num:not(.reloads) { grid-area: 3 / 1 / 4 / -1; text-align: start !important; padding: 0 0 var(--s-100) !important; color: var(--fg-2); border-bottom: 1px solid var(--rule); }
+  .results td.num:not(.reloads)::after { content: " ms waiting"; }
+  .results .time { grid-area: 2 / 1 / 3 / -1; padding: var(--s-75) 0 var(--s-25); }
+  .results .reloads { display: none; }
+  .time-cell { flex-direction: column; align-items: stretch; gap: var(--s-50); }
+  .meter { flex: none; block-size: 1rem; min-inline-size: 0; }
+  .time b { font-size: var(--t-xl); text-align: start; min-inline-size: 0; }
+  .time b::after { content: " ms"; }
+}
+
+.findings { margin-top: var(--s-800); }
+.findings > .h2, .not-shown > .h3 { margin-bottom: var(--s-400); }
+.findings ul { list-style: none; margin: 0; padding: 0; display: grid; column-gap: var(--s-600); }
+.findings li { border-top: 2px solid var(--fg); padding: var(--s-300) 0 var(--s-400); }
+.findings li .h3 { color: var(--accent); font-size: clamp(var(--t-4xl), 1rem + 2.4vw, var(--t-5xl)); line-height: 1; }
+.findings li p { margin: var(--s-200) 0 0; font-size: var(--t-lg); max-width: 40ch; }
+@media (min-width: 48rem) { .findings ul { grid-template-columns: 1fr 1fr; } }
+.not-shown { margin-top: var(--s-300); padding: var(--s-400) var(--s-300); background: var(--bg); color: var(--fg); }
+.not-shown .h3 { color: var(--accent); font-size: clamp(var(--t-4xl), 1rem + 2.4vw, var(--t-5xl)); line-height: 1; }
+.not-shown ::selection { background: var(--rust-hot); color: var(--formwork); }
+
+/* Text sitting on rust-hot needs the reverse highlight, or a selection cannot be seen. */
+.result-head::selection, .result-head ::selection,
+.btn--primary::selection, .btn--primary ::selection,
+.step::selection { background: var(--formwork); color: var(--concrete); }
+.not-shown .ticks li { font-size: var(--t-base); max-width: 40ch; }
+@media (min-width: 64rem) { .not-shown .ticks { grid-template-columns: repeat(3, 1fr); gap: var(--s-400); } }
+
 /* ---------- status ---------- */
 .timeline { list-style: none; margin: 0; padding: 0; border-top: 2px solid var(--fg); }
 .timeline li { display: grid; grid-template-columns: 2rem 1fr; column-gap: var(--s-200); row-gap: var(--s-75); padding: var(--s-300) 0; border-bottom: 1px solid var(--rule); }
@@ -399,7 +460,7 @@ input[type="range"]::-moz-range-thumb { inline-size: 1.25rem; block-size: 1.5rem
 .limits > * { grid-column: auto; }
 @media (min-width: 64rem) {
   .limits { grid-template-columns: repeat(12, minmax(0, 1fr)); column-gap: var(--s-300); }
-  .limits > .title { grid-column: 1 / 6; }
+  .limits > h3 { grid-column: 1 / 6; }
   .limits > .ticks, .limits > .fine { grid-column: 7 / 13; }
 }
 
