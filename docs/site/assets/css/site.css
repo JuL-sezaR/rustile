@@ -381,6 +381,19 @@ input[type="range"]::-moz-range-thumb { inline-size: 1.25rem; block-size: 1.5rem
 .data .num { white-space: normal; }
 .data tbody .num:last-child { white-space: nowrap; }
 
+/* ARC results: one table per measurement, rows grouped by budget.
+   A 2px rule opens each budget group and closes the table; the range sits under the median. */
+.result { margin: var(--s-500) 0 0; max-inline-size: 64rem; }
+.result > .title { margin-bottom: var(--s-200); }
+.result-scroll { overflow-x: auto; }
+.results .num { white-space: nowrap; }
+.results th[scope="rowgroup"] { padding-top: var(--s-200); border-top: 2px solid var(--fg); font-size: var(--t-xs); font-weight: 500; color: var(--fg-2); }
+.results tbody:first-of-type th[scope="rowgroup"] { border-top-width: 1px; }
+.results tbody tr:last-child > * { border-bottom: 0; }
+.results tbody:last-of-type tr:last-child > * { border-bottom: 2px solid var(--fg); }
+.results .range { display: block; font-size: var(--t-xs); color: var(--fg-2); }
+.results caption { max-inline-size: 70ch; }
+
 /* ---------- status ---------- */
 .timeline { list-style: none; margin: 0; padding: 0; border-top: 2px solid var(--fg); }
 .timeline li { display: grid; grid-template-columns: 2rem 1fr; column-gap: var(--s-200); row-gap: var(--s-75); padding: var(--s-300) 0; border-bottom: 1px solid var(--rule); }
