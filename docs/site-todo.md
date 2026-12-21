@@ -45,9 +45,12 @@ moves whole" lines; those are fixed (commit `9c593b9`).
   nothing claims host-rows is faster or slower than device.
 - [ ] No trunk host-rows table: that run was never done (the command was mistyped).
   Run `trunkbench --series trunk --embedding host-rows`, then add a fourth table.
-- [ ] The tables leave out the "Hidden" column on purpose: the README calls it not
-  reliable and the page says why. The `layers` series (half and quarter budgets for
-  layers 0 to 11 alone) is only linked, not shown.
+- [x] Redesigned after review: each table is a dark slab with a bar per row (rust-hot is
+  time waiting on copies), findings as large headlines, shorter Milestone 2 copy. Checked
+  in headless Edge at desktop width and in a 390 px frame.
+- [ ] Left out of the page on purpose, all still in the README: the "Hidden" column, the
+  prefetch depth 28 rows (no better than 14), the per-row ranges of the question runs,
+  the 2026-12-22 trunk re-run and the `layers` series.
 - [ ] The links under the tables point at README headings that exist on `main` only
   after `arc-host-embedding` is merged. Check them once it is.
 
@@ -92,20 +95,13 @@ When you want it on the site:
 
 ## Check before publishing anything
 
-- [ ] `docs/site/DESIGN.md` rules, and the site's own "Source" lines under each
-  figure: the new tables follow them, but only a look at the render can confirm it (no
-  browser was available when they were added; see below).
-- [ ] Look at `#arc-results` at about 390 px wide and at 1440. Things to check: the
-  four-column tables fit or scroll sideways inside their own region, the range under
-  each median stays on one line, and the 2px rules open each budget group.
+- [ ] Have your own look at the "ARC 1.0 under a budget" block before merging.
 - [ ] Links: `index.html` footer "Milestone 2 report" and any new link must point at a
   file that exists on `main`, not only on a branch.
 - [ ] `NOVELTIES.md` is not edited by anyone but its author; the site must not
   claim a novelty the file does not. It was not touched.
-- [ ] The design detector reports 8 findings, the same 8 before and after the edit
-  (rust plates' text contrast, which `PRODUCT.md` documents as large text only; plate
-  padding; display headings at line height 1; the command blocks' colours). None is in
-  the new block.
+- [ ] The design detector reports 9 findings. Eight predate this work; the ninth is the
+  rust headlines on concrete (3.3:1), which passes only because they are large text.
 
 ## Your items
 
