@@ -1,0 +1,31 @@
+SCOPE: whole question path (embedding rows read on the host, layers 0-23, norm, pointer). Not a whole-model number, and not to be set beside the --embedding device numbers.
+What: stdout of questionbench --embedding host-rows, one process.
+When: 2026-12-21, commit 9c35ae1 (arcmodel/examples/questionbench.rs).
+Command: ARC_DIR=$HOME/models/arc-1.0-20261111 cargo run --release -p arcmodel --example questionbench -- --embedding host-rows
+Run by the user. The "GPU / Date / Commit" line below is the program's own placeholder, kept as printed: RTX 5080 Laptop, WSL2.
+Other programs' use of the GPU was not checked.
+
+SCOPE: whole question path (embedding rows read on the host, layers 0-23, norm, pointer)
+- Timed: one `arcmodel::question_with` call per request: the embedding rows read from the table's copy in host memory and uploaded (inside the time; the 485 MiB table is never in the budget), layers 0 to 23, the final norm and the pointer head (about 952 MiB of weights), on 64 token ids (the tests' 23, repeated) as a choice question with 3 options. The upload of the ids and the option offsets, the read-back of the pointer's results, and the dot products and softmax on the host are inside the time. Every kernel is waited for, so the timer stops when the call returns.
+- Not timed: loading and page-locking the weights, compiling the kernels, the 3 warmup requests, and comparing the answers (3 logits, then 3 probabilities, bit for bit).
+- Each configuration is a new manager: 3 warmup requests, then 20 timed ones in the same manager.
+- `arcmodel::question_with` declares its own order of accesses, without the table, and clears it on entry and on exit, so the order is not declared across requests. 1024 MiB holds everything, 480 MiB is about half of it and 240 MiB about a quarter.
+- Reloads, MiB moved and prefetches are per timed request. Stall is the sum of the durations of the `Reload` events per request: for a prefetched tensor, only what was left of the wait. Peak resident is over the whole run.
+- Hidden = (lookahead - prefetch) / (lookahead - fits) from the medians, the measure of "Overhead hidden" in the README; "none" below 10%.
+- This is the whole question path, not the whole model: the signal heads, the routing heads and the vision tower do not run. Do not set these numbers beside `trunkbench`'s, which are of the trunk alone.
+
+GPU: (fill in)   Date: (fill in)   Commit: (fill in)   Flags: --tokens 64 --runs 20 --warmup 3
+
+| Budget (MiB) | Configuration | Per request, ms: median (min to max) | Reloads | To device (MiB) | To host (MiB) | Prefetches (cancelled) | Stall (ms) | Hidden | Peak resident (MiB) |
+|---|---|---|---|---|---|---|---|---|---|
+| 1024 | fits | 95.4 (89.1 to 106.6) | 0 | 0.0 | 0.0 | 0 (0) | 0.0 | — | 952 |
+| 480 | LRU | 124.0 (117.2 to 131.5) | 176 | 518.2 | 0.0 | 0 (0) | 26.6 | — | 479 |
+| 480 | lookahead | 120.4 (115.3 to 130.4) | 175 | 518.2 | 0.0 | 0 (0) | 26.1 | — | 479 |
+| 480 | lookahead, prefetch 14 | 108.3 (103.6 to 128.7) | 189 | 559.3 | 0.0 | 175 (0) | 2.2 | 48% | 479 |
+| 480 | lookahead, prefetch 28 | 109.3 (103.5 to 118.2) | 203 | 600.4 | 0.0 | 189 (0) | 2.3 | 44% | 479 |
+| 240 | LRU | 146.8 (141.9 to 151.4) | 322 | 952.1 | 0.0 | 0 (0) | 48.0 | — | 239 |
+| 240 | lookahead | 137.0 (132.4 to 147.1) | 256 | 758.7 | 0.0 | 0 (0) | 38.6 | — | 239 |
+| 240 | lookahead, prefetch 14 | 114.8 (108.3 to 120.0) | 276 | 805.8 | 0.0 | 262 (0) | 2.3 | 53% | 239 |
+| 240 | lookahead, prefetch 28 | 114.5 (110.4 to 136.8) | 290 | 847.0 | 0.0 | 276 (0) | 2.4 | 54% | 239 |
+
+Every timed request had the bits of the run that fits (20 requests per configuration).
