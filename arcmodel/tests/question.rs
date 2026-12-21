@@ -11,7 +11,9 @@
 
 mod common;
 
-use arcmodel::{Answer, DEPTH, LAYERS, Question, QuestionKind, embed, layer, question};
+use arcmodel::{
+    Answer, DEPTH, Embedding, LAYERS, Question, QuestionKind, embed, layer, question, question_with,
+};
 use common::{EVERYTHING, Reference, load_arc};
 use tiermem::Manager;
 use weights::arc::ArcWeights;
@@ -239,4 +241,38 @@ fn a_tight_budget_gives_the_same_bits_as_room_for_everything() {
     assert_eq!(s.clean_evictions, s.evictions);
     assert_eq!(s.bytes_to_host, 0, "every eviction reused the host copy");
     assert!(s.peak_resident_bytes <= TIGHT, "{}", s.peak_resident_bytes);
+}
+
+#[test]
+#[ignore = "needs ARC 1.0's files and the question reference; set ARC_DIR and ARC_QUESTION"]
+fn host_rows_give_the_bits_of_the_device_table_for_a_question() {
+    let rows = rows(&mut reference());
+    // A short question and the longest one.
+    let requests = [&rows[1], &rows[11]];
+
+    let (mut roomy, arc) = load_arc(EVERYTHING);
+    let want: Vec<_> = requests
+        .iter()
+        .map(|row| bits(&ask(&mut roomy, &arc, row)))
+        .collect();
+    drop(roomy);
+
+    // Above the largest layer, far below the table (485 MiB).
+    let budget = 128 << 20;
+    let (mut m, arc) = load_arc(budget);
+    let table = arc.embedding().expect("the table");
+    for (n, (row, want)) in requests.iter().zip(&want).enumerate() {
+        let q = Question {
+            ids: &row.ids,
+            options: &row.options,
+            kind: row.kind,
+        };
+        let answer = question_with(&mut m, &arc, &q, Embedding::HostRows).expect("question_with");
+        assert!(bits(&answer) == *want, "request {} differs", n + 1);
+        assert!(!m.is_resident(table), "the table was made resident");
+        assert_eq!(m.expected_accesses(), 0, "a pass left its plan");
+    }
+    let peak = m.stats().peak_resident_bytes;
+    println!("peak resident {peak} bytes");
+    assert!(peak <= budget, "{peak}");
 }

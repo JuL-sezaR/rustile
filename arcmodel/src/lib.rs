@@ -18,9 +18,9 @@ mod trunk;
 
 pub use mixer::{Tap, is_full_attention, mixer, mixer_tapped};
 pub use mlp::mlp;
-pub use question::{Answer, Question, QuestionKind, question};
+pub use question::{Answer, Question, QuestionKind, question, question_with};
 pub use signals::{PII_PAYLOAD, Signals, TOPIC_DOMAIN, TOPIC_OPERATION, signals};
-pub use trunk::{VOCABULARY, embed, layer, trunk};
+pub use trunk::{Embedding, VOCABULARY, embed, embed_with, layer, trunk, trunk_with};
 
 use std::fmt;
 

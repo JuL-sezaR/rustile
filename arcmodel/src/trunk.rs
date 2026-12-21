@@ -67,10 +67,54 @@ pub(crate) fn layer_with(
     mlp::resident(mgr, arc, i, &mid)
 }
 
+/// Where a pass takes the embedding rows of its token ids from. Both give the
+/// same output, bit for bit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Embedding {
+    /// The table is made resident on the device and gathered there. It needs
+    /// a budget of the table's size (485 MiB).
+    Device,
+    /// The rows are read from the table's copy in host memory
+    /// ([`Manager::host_rows`]) and uploaded; the table is never declared or
+    /// made resident. It needs a host copy: weights loaded by
+    /// [`weights::arc`] have one until something writes to the table.
+    HostRows,
+}
+
 /// The embedding rows of `ids` as F32, `[tokens, 1024]`.
 pub fn embed(mgr: &mut Manager, arc: &ArcWeights, ids: &[i32]) -> Result<Tensor<f32>, ModelError> {
+    embed_with(mgr, arc, ids, Embedding::Device)
+}
+
+/// [`embed`] with the rows taken from `from`.
+///
+/// With [`Embedding::HostRows`] a table without a host copy is
+/// [`ModelError::Input`]: there is no fallback to the device, because that
+/// would need the budget the caller chose this option to avoid.
+pub fn embed_with(
+    mgr: &mut Manager,
+    arc: &ArcWeights,
+    ids: &[i32],
+    from: Embedding,
+) -> Result<Tensor<f32>, ModelError> {
     check_ids(ids)?;
     let table = embedding(arc)?;
+    if from == Embedding::HostRows {
+        // `check_ids` has shown every id to be in 0..VOCABULARY.
+        let rows: Vec<usize> = ids.iter().map(|&id| id as usize).collect();
+        let Some(values) = mgr.host_rows::<bf16>(table, &rows)? else {
+            return Err(ModelError::Input(
+                "the embedding table has no copy in host memory (it is only on the device, \
+                 was written to, or is rebuilt rather than spilled); use Embedding::Device"
+                    .to_string(),
+            ));
+        };
+        // BF16 to F32 is exact, so these are the bits the device path gives.
+        let values: Vec<f32> = values.into_iter().map(f32::from).collect();
+        return Ok(api::copy_host_vec_to_device(&Arc::new(values))
+            .sync()?
+            .reshape(&[ids.len(), HIDDEN])?);
+    }
     mgr.ensure_resident(&[table])?;
     let ids_on_device = api::copy_host_vec_to_device(&Arc::new(ids.to_vec()))
         .sync()?
@@ -94,17 +138,32 @@ pub fn embed(mgr: &mut Manager, arc: &ArcWeights, ids: &[i32]) -> Result<Tensor<
 /// The access plan is the pass's own: one declared before the call is
 /// discarded, and none is left behind, also when the pass fails.
 pub fn trunk(mgr: &mut Manager, arc: &ArcWeights, ids: &[i32]) -> Result<Tensor<f32>, ModelError> {
+    trunk_with(mgr, arc, ids, Embedding::Device)
+}
+
+/// [`trunk`] with the embedding rows taken from `from`. With
+/// [`Embedding::HostRows`] the table is left out of the access plan, and the
+/// budget only has to hold the largest layer.
+pub fn trunk_with(
+    mgr: &mut Manager,
+    arc: &ArcWeights,
+    ids: &[i32],
+    from: Embedding,
+) -> Result<Tensor<f32>, ModelError> {
     check_ids(ids)?;
     let table = embedding(arc)?;
     let norm = weight(arc, "norm.weight")?;
-    let mut order: Vec<TensorId> = vec![table];
+    let mut order: Vec<TensorId> = Vec::new();
+    if from == Embedding::Device {
+        order.push(table);
+    }
     order.extend((0..LAYERS).flat_map(|i| arc.layer(i)));
     order.push(norm);
     // Declarations are appended to what is there, and a failed pass would
     // leave the rest of its own to steer later eviction.
     mgr.clear_expected();
     mgr.expect_accesses(&order)?;
-    let out = forward(mgr, arc, ids, norm);
+    let out = forward(mgr, arc, ids, norm, from);
     mgr.clear_expected();
     out
 }
@@ -115,10 +174,11 @@ fn forward(
     arc: &ArcWeights,
     ids: &[i32],
     norm: TensorId,
+    from: Embedding,
 ) -> Result<Tensor<f32>, ModelError> {
     // One set of tables for every full attention layer of the pass.
     let rope = Rope::new(ids.len())?;
-    let x = lower(mgr, arc, ids, &rope)?;
+    let x = lower(mgr, arc, ids, &rope, from)?;
     final_norm(mgr, norm, &x)
 }
 
@@ -130,8 +190,9 @@ pub(crate) fn lower(
     arc: &ArcWeights,
     ids: &[i32],
     rope: &Rope,
+    from: Embedding,
 ) -> Result<Tensor<f32>, ModelError> {
-    let mut x = embed(mgr, arc, ids)?;
+    let mut x = embed_with(mgr, arc, ids, from)?;
     for i in 0..LAYERS {
         x = layer_with(mgr, arc, i, &x, Some(rope))?;
     }

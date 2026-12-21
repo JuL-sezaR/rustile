@@ -29,7 +29,7 @@ use weights::Element;
 use weights::arc::{ArcWeights, POINTER};
 
 use crate::rope::Rope;
-use crate::trunk::{check_ids, embedding, final_norm, layer_with, lower};
+use crate::trunk::{Embedding, check_ids, embedding, final_norm, layer_with, lower};
 use crate::{DEPTH, HIDDEN, LAYERS, ModelError, weight};
 
 /// The width of the pointer head: the rows of `q.weight` and `k.weight`.
@@ -115,17 +115,32 @@ pub fn question(
     arc: &ArcWeights,
     q: &Question<'_>,
 ) -> Result<Answer, ModelError> {
+    question_with(mgr, arc, q, Embedding::Device)
+}
+
+/// [`question`] with the embedding rows taken from `from`. With
+/// [`Embedding::HostRows`] the table is left out of the access plan, and the
+/// budget only has to hold the largest layer.
+pub fn question_with(
+    mgr: &mut Manager,
+    arc: &ArcWeights,
+    q: &Question<'_>,
+    from: Embedding,
+) -> Result<Answer, ModelError> {
     check_question(q)?;
     let table = embedding(arc)?;
     let norm = weight(arc, "norm.weight")?;
     let pointer = pointer_ids(arc)?;
-    let mut order: Vec<TensorId> = vec![table];
+    let mut order: Vec<TensorId> = Vec::new();
+    if from == Embedding::Device {
+        order.push(table);
+    }
     order.extend((0..DEPTH).flat_map(|i| arc.layer(i)));
     order.push(norm);
     order.extend(pointer.all());
     mgr.clear_expected();
     mgr.expect_accesses(&order)?;
-    let out = forward(mgr, arc, q, norm, &pointer);
+    let out = forward(mgr, arc, q, norm, &pointer, from);
     mgr.clear_expected();
     out
 }
@@ -137,10 +152,11 @@ fn forward(
     q: &Question<'_>,
     norm: TensorId,
     pointer: &PointerIds,
+    from: Embedding,
 ) -> Result<Answer, ModelError> {
     // One set of tables for every full attention layer of the pass.
     let rope = Rope::new(q.ids.len())?;
-    let mut x = lower(mgr, arc, q.ids, &rope)?;
+    let mut x = lower(mgr, arc, q.ids, &rope, from)?;
     for i in LAYERS..DEPTH {
         x = layer_with(mgr, arc, i, &x, Some(&rope))?;
     }
