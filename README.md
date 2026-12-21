@@ -1261,6 +1261,32 @@ ARC_DIR=$HOME/models/arc-1.0-20261111 \
   cargo run --release -p arcmodel --example questionbench
 ```
 
+### Embedding rows read on the host
+
+`arcmodel::trunk_with` and `arcmodel::question_with` take an `Embedding`:
+`Device` (what `trunk` and `question` do: the 485 MiB table is made resident and
+gathered on the device) or `HostRows`, which reads the rows of the token ids from
+the table's copy in host memory (`Manager::host_rows`), uploads them and never
+declares the table or makes it resident, so the budget only has to hold the
+largest layer. A table with no host copy is `ModelError::Input`; there is no
+silent fallback to the device.
+
+Checked on the real weights, 2026-12-21 (RTX 5080 Laptop, WSL2; the output of the
+three tests is not saved in `docs/benchmarks`):
+
+| Check | Result |
+|---|---|
+| Trunk, 23 and 321 tokens, budget 64 MiB, two requests each, against `Device` with room for everything | bit for bit; the table was never resident; peak resident 66,186,336 bytes |
+| One short and one long question (the 69 and 368 token ones), budget 128 MiB, against `Device` with room for everything | bit for bit; the table was never resident; peak resident 133,422,276 bytes |
+| Table written to (no host copy), `HostRows` | `ModelError::Input`, no plan left behind; `Device` still works |
+
+The benchmarks take `--embedding device|host-rows` (default `device`).
+`trunkbench --series layers` refuses `host-rows`, as it has no embedding. With
+`host-rows` the first line says "embedding rows read on the host" and the
+budgets are 512, 240 and 120 MiB for the trunk and 1024, 480 and 240 MiB for the
+question. **Nothing was timed**: these runs say nothing about speed, and numbers
+measured with `host-rows` are not to be set beside the `device` ones.
+
 ## Limitations
 
 - The budget is the manager's own accounting, not the driver's free-memory
