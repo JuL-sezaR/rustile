@@ -3,7 +3,8 @@
 //!
 //!   ARC_DIR=$HOME/models/arc-1.0-20261111 \
 //!   cargo run --release -p arcmodel --example trunkbench -- \
-//!       [--series trunk|layers] [--tokens N] [--runs N] [--warmup N]
+//!       [--series trunk|layers] [--embedding device|host-rows] [--tokens N] \
+//!       [--runs N] [--warmup N]
 //!
 //! **Scope: the trunk only.** None of these numbers is a whole-model number.
 //! The first line printed says which series ran.
@@ -16,6 +17,12 @@
 //!   norm (475 MiB of weights), with budgets of 512 MiB (fits), 240 (about
 //!   half) and 120 (about a quarter). This is the series with a true half and
 //!   quarter.
+//!
+//! `--embedding host-rows` (trunk series only) reads the embedding rows of the
+//! request from the table's copy in host memory instead of making the table
+//! resident, so the table is never in the budget and the budgets are those of
+//! the layers series: 512, 240 and 120 MiB. The first line says so. The default,
+//! `device`, is what the published numbers were measured with.
 //!
 //! For each budget that does not fit, four configurations run: LRU; lookahead;
 //! lookahead with `prefetch_depth` 14; and with 28. The depth counts tensors,
@@ -39,7 +46,7 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use arcmodel::{HIDDEN, LAYERS, ModelError, embed, layer, trunk};
+use arcmodel::{Embedding, HIDDEN, LAYERS, ModelError, embed, layer, trunk_with};
 use common::{MIB, Measured, Setup, arc_dir, check_counts, exit_code, ids, manager, number, value};
 use cutile::api;
 use cutile::half::bf16;
@@ -47,8 +54,8 @@ use cutile::prelude::{DeviceOp, Reshape, Tensor, ToHostVecOp};
 use tiermem::{Config, Manager, Policy, TensorId};
 use weights::arc::{self, ArcWeights};
 
-const USAGE: &str =
-    "usage: trunkbench [--series trunk|layers] [--tokens N] [--runs N] [--warmup N]";
+const USAGE: &str = "usage: trunkbench [--series trunk|layers] [--embedding device|host-rows] \
+     [--tokens N] [--runs N] [--warmup N]";
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Series {
@@ -65,18 +72,24 @@ impl Series {
     }
 
     /// The first line of the output: what the numbers are numbers of.
-    fn scope(self) -> &'static str {
-        match self {
-            Series::Trunk => "SCOPE: trunk only (embedding, layers 0-11, norm)",
-            Series::Layers => "SCOPE: layers 0-11 only (no embedding, no norm)",
+    fn scope(self, embedding: Embedding) -> &'static str {
+        match (self, embedding) {
+            (Series::Trunk, Embedding::Device) => {
+                "SCOPE: trunk only (embedding, layers 0-11, norm)"
+            }
+            (Series::Trunk, Embedding::HostRows) => {
+                "SCOPE: trunk only (embedding rows read on the host, layers 0-11, norm)"
+            }
+            (Series::Layers, _) => "SCOPE: layers 0-11 only (no embedding, no norm)",
         }
     }
 
     /// The budgets in MiB; the first holds the whole working set.
-    fn budgets_mib(self) -> [usize; 3] {
-        match self {
-            Series::Trunk => [1024, 768, 512],
-            Series::Layers => [512, 240, 120],
+    fn budgets_mib(self, embedding: Embedding) -> [usize; 3] {
+        match (self, embedding) {
+            (Series::Trunk, Embedding::Device) => [1024, 768, 512],
+            // The table is never in the budget, so these are the layers'.
+            (Series::Trunk, Embedding::HostRows) | (Series::Layers, _) => [512, 240, 120],
         }
     }
 }
@@ -84,6 +97,7 @@ impl Series {
 #[derive(Debug, PartialEq)]
 struct Args {
     series: Series,
+    embedding: Embedding,
     tokens: usize,
     runs: usize,
     warmup: usize,
@@ -92,6 +106,7 @@ struct Args {
 fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     let mut out = Args {
         series: Series::Trunk,
+        embedding: Embedding::Device,
         tokens: 64,
         runs: 20,
         warmup: 3,
@@ -106,6 +121,17 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
                     other => return Err(format!("--series needs trunk or layers, not {other:?}")),
                 }
             }
+            "--embedding" => {
+                out.embedding = match value(&mut it, "--embedding")?.as_str() {
+                    "device" => Embedding::Device,
+                    "host-rows" => Embedding::HostRows,
+                    other => {
+                        return Err(format!(
+                            "--embedding needs device or host-rows, not {other:?}"
+                        ));
+                    }
+                }
+            }
             "--tokens" => out.tokens = number(&mut it, "--tokens")?,
             "--runs" => out.runs = number(&mut it, "--runs")?,
             "--warmup" => out.warmup = number(&mut it, "--warmup")?,
@@ -115,19 +141,35 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     if out.tokens < 1 {
         return Err("--tokens needs at least 1".to_string());
     }
+    if out.series == Series::Layers && out.embedding == Embedding::HostRows {
+        return Err(
+            "--embedding host-rows needs --series trunk: the layers series has no embedding"
+                .to_string(),
+        );
+    }
     check_counts(out.runs, out.warmup)?;
     Ok(out)
 }
 
 /// What runs, in order: the series' budgets with the configurations of
 /// [`common::plan`].
-fn plan(series: Series) -> Vec<(usize, Setup)> {
-    common::plan(series.budgets_mib())
+fn plan(series: Series, embedding: Embedding) -> Vec<(usize, Setup)> {
+    common::plan(series.budgets_mib(embedding))
 }
 
 /// What the output says about what was timed and what was left out.
 fn notes(args: &Args) -> String {
     let (timed, order, scope) = match args.series {
+        Series::Trunk if args.embedding == Embedding::HostRows => (
+            "one `arcmodel::trunk_with` call per request, with the embedding rows read from \
+             the table's copy in host memory and uploaded (inside the time): layers 0 to 11 and \
+             the final norm (475 MiB of weights; the 485 MiB table is never in the budget).",
+            "`arcmodel::trunk_with` declares its own order of accesses, without the table, and \
+             clears it on entry and on exit, so the order is not declared across requests: \
+             this series never prefetches across requests.",
+            "This is the trunk alone, not a whole-model number, and its embedding is not the \
+             one the published trunk numbers used.",
+        ),
         Series::Trunk => (
             "one `arcmodel::trunk` call per request: the embedding, layers 0 to 11 and the \
              final norm (960 MiB of weights). The upload of the token ids is inside the time.",
@@ -196,7 +238,7 @@ fn input(args: &Args, dir: &Path) -> Result<Input, Box<dyn Error>> {
 
 /// What one request does.
 enum Workload {
-    Trunk(Vec<i32>),
+    Trunk(Vec<i32>, Embedding),
     Layers {
         x0: Tensor<f32>,
         /// One request's weights in the order it uses them.
@@ -205,9 +247,14 @@ enum Workload {
 }
 
 impl Workload {
-    fn new(mgr: &mut Manager, arc: &ArcWeights, input: &Input) -> Result<Self, Box<dyn Error>> {
+    fn new(
+        mgr: &mut Manager,
+        arc: &ArcWeights,
+        input: &Input,
+        embedding: Embedding,
+    ) -> Result<Self, Box<dyn Error>> {
         Ok(match input {
-            Input::Ids(ids) => Workload::Trunk(ids.clone()),
+            Input::Ids(ids) => Workload::Trunk(ids.clone(), embedding),
             Input::Hidden { tokens, values } => {
                 // This series does not run the table, so it stays out of the budget.
                 let table = arc
@@ -234,7 +281,7 @@ impl Workload {
     /// output is ready.
     fn request(&mut self, mgr: &mut Manager, arc: &ArcWeights) -> Result<Tensor<f32>, ModelError> {
         match self {
-            Workload::Trunk(ids) => trunk(mgr, arc, ids),
+            Workload::Trunk(ids, from) => trunk_with(mgr, arc, ids, *from),
             Workload::Layers { x0, order } => {
                 let mut x = layer(mgr, arc, 0, x0)?;
                 for i in 1..LAYERS {
@@ -259,7 +306,7 @@ fn measure(
 ) -> Result<Measured, Box<dyn Error>> {
     let mut mgr = manager(budget_mib, setup);
     let arc = arc::load(&mut mgr, dir)?;
-    let mut workload = Workload::new(&mut mgr, &arc, input)?;
+    let mut workload = Workload::new(&mut mgr, &arc, input, args.embedding)?;
     common::measure(
         &mut mgr,
         (budget_mib, setup),
@@ -274,11 +321,11 @@ fn measure(
 /// Returns whether every timed request had the bits of the run that fits.
 fn run(args: &Args) -> Result<bool, Box<dyn Error>> {
     let dir = arc_dir()?;
-    println!("{}", args.series.scope());
+    println!("{}", args.series.scope(args.embedding));
     println!("{}", notes(args));
     let input = input(args, &dir)?;
     let mut results: Vec<Measured> = Vec::new();
-    for (budget_mib, setup) in plan(args.series) {
+    for (budget_mib, setup) in plan(args.series, args.embedding) {
         eprintln!("[{}] {budget_mib} MiB, {}", args.series.name(), setup.label);
         let reference = results.first().map(|fits| fits.first_output.as_slice());
         results.push(measure(args, &dir, &input, budget_mib, setup, reference)?);
@@ -321,6 +368,7 @@ mod tests {
             args(&[]),
             Ok(Args {
                 series: Series::Trunk,
+                embedding: Embedding::Device,
                 tokens: 64,
                 runs: 20,
                 warmup: 3
@@ -336,6 +384,7 @@ mod tests {
             ]),
             Ok(Args {
                 series: Series::Layers,
+                embedding: Embedding::Device,
                 tokens: 23,
                 runs: 5,
                 warmup: 1
@@ -364,20 +413,53 @@ mod tests {
     }
 
     #[test]
+    fn the_embedding_option_is_read_and_the_layers_series_refuses_host_rows() {
+        let host = args(&["--embedding", "host-rows"]).unwrap();
+        assert_eq!(host.embedding, Embedding::HostRows);
+        assert_eq!(host.series, Series::Trunk);
+        let device = args(&["--series", "layers", "--embedding", "device"]).unwrap();
+        assert_eq!(device.embedding, Embedding::Device);
+        assert!(
+            args(&["--embedding", "gpu"])
+                .unwrap_err()
+                .contains("device or host-rows")
+        );
+        assert!(
+            args(&["--series", "layers", "--embedding", "host-rows"])
+                .unwrap_err()
+                .contains("needs --series trunk")
+        );
+    }
+
+    #[test]
+    fn the_host_rows_notes_say_the_table_is_not_in_the_budget_and_the_embedding_differs() {
+        let n = notes(&args(&["--embedding", "host-rows"]).unwrap());
+        assert!(n.contains("host memory"), "{n}");
+        assert!(n.contains("never in the budget"), "{n}");
+        assert!(n.contains("not a whole-model number"), "{n}");
+        assert!(!n.contains("960 MiB"), "{n}");
+    }
+
+    #[test]
     fn the_first_line_says_what_the_series_is() {
+        let device = Embedding::Device;
         assert_eq!(
-            Series::Trunk.scope(),
+            Series::Trunk.scope(device),
             "SCOPE: trunk only (embedding, layers 0-11, norm)"
         );
         assert_eq!(
-            Series::Layers.scope(),
+            Series::Trunk.scope(Embedding::HostRows),
+            "SCOPE: trunk only (embedding rows read on the host, layers 0-11, norm)"
+        );
+        assert_eq!(
+            Series::Layers.scope(device),
             "SCOPE: layers 0-11 only (no embedding, no norm)"
         );
     }
 
     #[test]
     fn a_series_runs_the_budget_that_fits_first_then_four_configurations_of_each_smaller_one() {
-        let plan = plan(Series::Trunk);
+        let plan = plan(Series::Trunk, Embedding::Device);
         assert_eq!(plan.len(), 9);
         assert_eq!(plan[0], (1024, FITS));
         let budgets: Vec<usize> = plan.iter().map(|p| p.0).collect();
@@ -395,17 +477,22 @@ mod tests {
     }
 
     /// The distinct budgets of a series, in order.
-    fn plan_budgets(series: Series) -> Vec<usize> {
-        let mut budgets: Vec<usize> = plan(series).iter().map(|p| p.0).collect();
+    fn plan_budgets(series: Series, embedding: Embedding) -> Vec<usize> {
+        let mut budgets: Vec<usize> = plan(series, embedding).iter().map(|p| p.0).collect();
         budgets.dedup();
         budgets
     }
 
     #[test]
     fn the_series_budgets_are_the_ones_in_the_plan_of_the_milestone() {
-        assert_eq!(plan_budgets(Series::Trunk), [1024, 768, 512]);
-        assert_eq!(plan_budgets(Series::Layers), [512, 240, 120]);
-        assert_eq!(plan(Series::Layers).len(), 9);
+        let device = Embedding::Device;
+        assert_eq!(plan_budgets(Series::Trunk, device), [1024, 768, 512]);
+        assert_eq!(plan_budgets(Series::Layers, device), [512, 240, 120]);
+        assert_eq!(plan(Series::Layers, device).len(), 9);
+        // Without the table in the budget, the trunk has the layers' budgets.
+        let host = Embedding::HostRows;
+        assert_eq!(plan_budgets(Series::Trunk, host), [512, 240, 120]);
+        assert_eq!(plan(Series::Trunk, host).len(), 9);
     }
 
     #[test]
@@ -541,6 +628,7 @@ mod tests {
     fn one_timed_request(series: Series) -> Args {
         Args {
             series,
+            embedding: Embedding::Device,
             tokens: 23,
             runs: 1,
             warmup: 1,

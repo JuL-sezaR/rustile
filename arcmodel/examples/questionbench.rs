@@ -3,7 +3,7 @@
 //!
 //!   ARC_DIR=$HOME/models/arc-1.0-20261111 \
 //!   cargo run --release -p arcmodel --example questionbench -- \
-//!       [--tokens N] [--runs N] [--warmup N]
+//!       [--embedding device|host-rows] [--tokens N] [--runs N] [--warmup N]
 //!
 //! **Scope: the whole question path**, that is `arcmodel::question` as a caller
 //! runs it: the embedding, decoder layers 0 to 23, the final norm and the
@@ -14,6 +14,12 @@
 //! The working set is about 1437 MiB of weights, with budgets of 1536 MiB
 //! (everything fits), 768 (about half) and 512. There is no quarter: the
 //! embedding table alone is 485 MiB and moves whole.
+//!
+//! `--embedding host-rows` reads the embedding rows from the table's copy in
+//! host memory instead of making the table resident, so the table is never in
+//! the budget: the working set is about 952 MiB and the budgets are 1024 MiB
+//! (everything fits), 480 and 240 (about half and a quarter). The first line
+//! says so. The default, `device`, is what the other numbers were measured with.
 //!
 //! The input is `--tokens` ids (the tests' 23, repeated; at least 4) as a
 //! choice question whose three options end at the three tokens before the last
@@ -35,23 +41,39 @@ use std::error::Error;
 use std::path::Path;
 use std::process::ExitCode;
 
-use arcmodel::{Answer, MAX_TOKENS, Question, QuestionKind, question};
-use common::{Measured, Setup, arc_dir, check_counts, exit_code, ids, manager, number};
+use arcmodel::{Answer, Embedding, MAX_TOKENS, Question, QuestionKind, question_with};
+use common::{Measured, Setup, arc_dir, check_counts, exit_code, ids, manager, number, value};
 use weights::arc;
 
-const USAGE: &str = "usage: questionbench [--tokens N] [--runs N] [--warmup N]";
+const USAGE: &str =
+    "usage: questionbench [--embedding device|host-rows] [--tokens N] [--runs N] [--warmup N]";
 
 /// The first line of the output: what the numbers are numbers of.
 const SCOPE: &str = "SCOPE: whole question path (embedding, layers 0-23, norm, pointer)";
 
+/// The same with the embedding rows read on the host.
+const SCOPE_HOST_ROWS: &str =
+    "SCOPE: whole question path (embedding rows read on the host, layers 0-23, norm, pointer)";
+
 /// The budgets in MiB; the first holds the whole working set.
 const BUDGETS_MIB: [usize; 3] = [1536, 768, 512];
+
+/// The budgets when the table is not in the budget (about 952 MiB of weights).
+const HOST_ROWS_BUDGETS_MIB: [usize; 3] = [1024, 480, 240];
+
+fn scope(embedding: Embedding) -> &'static str {
+    match embedding {
+        Embedding::Device => SCOPE,
+        Embedding::HostRows => SCOPE_HOST_ROWS,
+    }
+}
 
 /// The fewest tokens: the three options and the query after them.
 const MIN_TOKENS: usize = 4;
 
 #[derive(Debug, PartialEq)]
 struct Args {
+    embedding: Embedding,
     tokens: usize,
     runs: usize,
     warmup: usize,
@@ -59,6 +81,7 @@ struct Args {
 
 fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     let mut out = Args {
+        embedding: Embedding::Device,
         tokens: 64,
         runs: 20,
         warmup: 3,
@@ -66,6 +89,17 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     let mut it = args.into_iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
+            "--embedding" => {
+                out.embedding = match value(&mut it, "--embedding")?.as_str() {
+                    "device" => Embedding::Device,
+                    "host-rows" => Embedding::HostRows,
+                    other => {
+                        return Err(format!(
+                            "--embedding needs device or host-rows, not {other:?}"
+                        ));
+                    }
+                }
+            }
             "--tokens" => out.tokens = number(&mut it, "--tokens")?,
             "--runs" => out.runs = number(&mut it, "--runs")?,
             "--warmup" => out.warmup = number(&mut it, "--warmup")?,
@@ -84,8 +118,11 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
 }
 
 /// What runs, in order.
-fn plan() -> Vec<(usize, Setup)> {
-    common::plan(BUDGETS_MIB)
+fn plan(embedding: Embedding) -> Vec<(usize, Setup)> {
+    common::plan(match embedding {
+        Embedding::Device => BUDGETS_MIB,
+        Embedding::HostRows => HOST_ROWS_BUDGETS_MIB,
+    })
 }
 
 /// Where the three options end: at the three tokens before the last.
@@ -105,22 +142,37 @@ fn values(answer: &Answer) -> Vec<f64> {
 
 /// What the output says about what was timed and what was left out.
 fn notes(args: &Args) -> String {
+    let host_rows = args.embedding == Embedding::HostRows;
     let timed = format!(
-        "one `arcmodel::question` call per request: the embedding, layers 0 to 23, the final \
-         norm and the pointer head (about 1437 MiB of weights), on {} token ids (the tests' 23, \
+        "one `arcmodel::question{}` call per request: {}, layers 0 to 23, the final \
+         norm and the pointer head (about {} MiB of weights), on {} token ids (the tests' 23, \
          repeated) as a choice question with 3 options. The upload of the ids and the option \
          offsets, the read-back of the pointer's results, and the dot products and softmax on \
          the host are inside the time.",
+        if host_rows { "_with" } else { "" },
+        if host_rows {
+            "the embedding rows read from the table's copy in host memory and uploaded (inside \
+             the time; the 485 MiB table is never in the budget)"
+        } else {
+            "the embedding"
+        },
+        if host_rows { 952 } else { 1437 },
         args.tokens
     );
     common::notes(
         &timed,
         "comparing the answers (3 logits, then 3 probabilities, bit for bit)",
-        "`arcmodel::question` declares its own order of accesses and clears it on entry and on \
-         exit, so the order is not declared across requests: this program never prefetches the \
-         embedding table. 1536 MiB holds everything, 768 MiB is about half of it and 512 MiB \
-         about a third; there is no quarter, because the embedding table alone is 485 MiB and \
-         moves whole.",
+        if host_rows {
+            "`arcmodel::question_with` declares its own order of accesses, without the table, \
+             and clears it on entry and on exit, so the order is not declared across requests. \
+             1024 MiB holds everything, 480 MiB is about half of it and 240 MiB about a quarter."
+        } else {
+            "`arcmodel::question` declares its own order of accesses and clears it on entry and \
+             on exit, so the order is not declared across requests: this program never \
+             prefetches the embedding table. 1536 MiB holds everything, 768 MiB is about half of \
+             it and 512 MiB about a third; there is no quarter, because the embedding table \
+             alone is 485 MiB and moves whole."
+        },
         "This is the whole question path, not the whole model: the signal heads, the routing \
          heads and the vision tower do not run. Do not set these numbers beside `trunkbench`'s, \
          which are of the trunk alone.",
@@ -152,7 +204,7 @@ fn measure(
         args.warmup,
         args.runs,
         reference,
-        |mgr| Ok(question(mgr, &arc, &q)?),
+        |mgr| Ok(question_with(mgr, &arc, &q, args.embedding)?),
         |answer| Ok(values(answer)),
     )
 }
@@ -160,10 +212,10 @@ fn measure(
 /// Returns whether every timed question had the bits of the run that fits.
 fn run(args: &Args) -> Result<bool, Box<dyn Error>> {
     let dir = arc_dir()?;
-    println!("{SCOPE}");
+    println!("{}", scope(args.embedding));
     println!("{}", notes(args));
     let mut results: Vec<Measured<f64>> = Vec::new();
-    for (budget_mib, setup) in plan() {
+    for (budget_mib, setup) in plan(args.embedding) {
         eprintln!("[question] {budget_mib} MiB, {}", setup.label);
         let reference = results.first().map(|fits| fits.first_output.as_slice());
         results.push(measure(args, &dir, budget_mib, setup, reference)?);
@@ -200,6 +252,7 @@ mod tests {
         assert_eq!(
             args(&[]),
             Ok(Args {
+                embedding: Embedding::Device,
                 tokens: 64,
                 runs: 20,
                 warmup: 3
@@ -212,6 +265,7 @@ mod tests {
         assert_eq!(
             args(&["--tokens", "300", "--runs", "5", "--warmup", "1"]),
             Ok(Args {
+                embedding: Embedding::Device,
                 tokens: 300,
                 runs: 5,
                 warmup: 1
@@ -250,6 +304,28 @@ mod tests {
     }
 
     #[test]
+    fn the_embedding_option_is_read_and_changes_the_first_line_budgets_and_notes() {
+        let host = args(&["--embedding", "host-rows"]).unwrap();
+        assert_eq!(host.embedding, Embedding::HostRows);
+        assert!(
+            args(&["--embedding", "gpu"])
+                .unwrap_err()
+                .contains("device or host-rows")
+        );
+        assert_eq!(
+            scope(Embedding::HostRows),
+            "SCOPE: whole question path (embedding rows read on the host, layers 0-23, norm, pointer)"
+        );
+        let budgets: Vec<usize> = plan(Embedding::HostRows).iter().map(|p| p.0).collect();
+        assert_eq!(budgets, [1024, 480, 480, 480, 480, 240, 240, 240, 240]);
+        let n = notes(&host);
+        assert!(n.contains("host memory"), "{n}");
+        assert!(n.contains("never in the budget"), "{n}");
+        assert!(n.contains("not the whole model"), "{n}");
+        assert!(!n.contains("1437 MiB"), "{n}");
+    }
+
+    #[test]
     fn the_first_line_says_the_whole_question_path() {
         assert_eq!(
             SCOPE,
@@ -259,7 +335,7 @@ mod tests {
 
     #[test]
     fn the_budget_that_fits_runs_first_then_four_configurations_at_768_and_at_512() {
-        let plan = plan();
+        let plan = plan(Embedding::Device);
         let budgets: Vec<usize> = plan.iter().map(|p| p.0).collect();
         assert_eq!(budgets, [1536, 768, 768, 768, 768, 512, 512, 512, 512]);
         assert_eq!(plan[0], (1536, FITS));
@@ -298,7 +374,7 @@ mod tests {
                 options: &options,
                 kind: QuestionKind::Choice,
             };
-            match question(&mut mgr, &arc, &q) {
+            match question_with(&mut mgr, &arc, &q, Embedding::Device) {
                 Err(ModelError::Missing(name)) => assert_eq!(name, EMBEDDING),
                 other => panic!("{tokens} tokens: {other:?}"),
             }
@@ -339,12 +415,13 @@ mod tests {
     fn every_configuration_keeps_the_bits_and_stays_within_its_budget() {
         let dir: PathBuf = arc_dir().expect("ARC_DIR");
         let args = Args {
+            embedding: Embedding::Device,
             tokens: 64,
             runs: 2,
             warmup: 1,
         };
         let mut reference: Option<Vec<f64>> = None;
-        for (budget_mib, setup) in plan() {
+        for (budget_mib, setup) in plan(args.embedding) {
             let case = format!("{budget_mib} MiB, {}", setup.label);
             let m = measure(&args, &dir, budget_mib, setup, reference.as_deref())
                 .unwrap_or_else(|e| panic!("{case}: {e}"));
