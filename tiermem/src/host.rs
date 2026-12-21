@@ -399,6 +399,116 @@ impl Drop for HostBlock {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cutile::cuda_async::device_context::{get_default_device, with_device};
+
+    // The `pool_` tests lock host memory, which needs a GPU. CI skips them by
+    // that prefix where there is none.
+
+    const S: usize = 4096;
+
+    fn device() -> Arc<Device> {
+        with_device(get_default_device(), |device| device.new_stream())
+            .unwrap()
+            .unwrap()
+            .device()
+            .clone()
+    }
+
+    fn fill(block: &mut HostBlock, value: u8) {
+        block.fill_from(&vec![MaybeUninit::new(value); block.bytes()]);
+    }
+
+    fn holds(block: &HostBlock, value: u8) -> bool {
+        // SAFETY: the tests read only blocks they have filled, and the block
+        // is borrowed, so nothing writes or moves it meanwhile.
+        let bytes = unsafe { std::slice::from_raw_parts(block.as_ptr::<u8>(), block.bytes()) };
+        bytes.iter().all(|&b| b == value)
+    }
+
+    #[test]
+    fn pool_locks_a_chunk_for_each_block_and_reuses_one_of_the_same_size() {
+        let (device, pool) = (device(), HostPool::new(usize::MAX));
+        let empty = pool.alloc(&device, 0, true).unwrap().unwrap();
+        assert_eq!((empty.bytes(), pool.pinned_bytes()), (0, 0));
+
+        let mut a = pool.alloc(&device, S, true).unwrap().unwrap();
+        let mut b = pool.alloc(&device, S, true).unwrap().unwrap();
+        fill(&mut a, 1);
+        fill(&mut b, 2);
+        assert!(holds(&a, 1) && holds(&b, 2), "the blocks do not overlap");
+        assert_eq!(pool.pinned_bytes(), 2 * S);
+        assert!(pool.pin_time() > Duration::ZERO);
+
+        let first = a.as_ptr::<u8>();
+        drop(a);
+        let again = pool.alloc(&device, S, true).unwrap().unwrap();
+        assert_eq!(again.as_ptr::<u8>(), first);
+        assert_eq!(pool.pinned_bytes(), 2 * S);
+        let other = pool.alloc(&device, 2 * S, true).unwrap().unwrap();
+        assert_eq!(other.bytes(), 2 * S);
+        assert_eq!(pool.pinned_bytes(), 4 * S);
+    }
+
+    #[test]
+    fn pool_stays_within_its_limit_and_unlocks_unused_chunks_to_do_so() {
+        let (device, pool) = (device(), HostPool::new(2 * S));
+        let a = pool.alloc(&device, S, true).unwrap().unwrap();
+        let b = pool.alloc(&device, S, true).unwrap().unwrap();
+        assert!(pool.alloc(&device, S, true).unwrap().is_none());
+        assert_eq!(pool.pinned_bytes(), 2 * S);
+
+        // Another size cannot use a free chunk, but its room can be given up.
+        drop(a);
+        let c = pool.alloc(&device, S / 2, true).unwrap().unwrap();
+        assert_eq!(pool.pinned_bytes(), S + S / 2);
+        // More than the unused chunks can give: nothing to return.
+        assert!(pool.alloc(&device, 2 * S, true).unwrap().is_none());
+        drop((b, c));
+        assert!(pool.alloc(&device, 2 * S, true).unwrap().is_some());
+        assert_eq!(pool.pinned_bytes(), 2 * S);
+    }
+
+    #[test]
+    fn pool_compaction_moves_the_blocks_together_and_keeps_their_bytes() {
+        let (device, pool) = (device(), HostPool::new(4 * S));
+        pool.reserve(&device, 4 * S).unwrap();
+        let cut = || pool.alloc(&device, S, false).unwrap().unwrap();
+        let (a, mut b, c, mut d) = (cut(), cut(), cut(), cut());
+        fill(&mut b, 2);
+        fill(&mut d, 4);
+        assert!(pool.alloc(&device, S, false).unwrap().is_none(), "full");
+        assert_eq!(pool.fragmented_free_bytes(), 0);
+        drop((a, c));
+        assert_eq!(pool.fragmented_free_bytes(), 2 * S);
+        assert!(pool.alloc(&device, 2 * S, false).unwrap().is_none());
+
+        let before = (b.as_ptr::<u8>(), d.as_ptr::<u8>());
+        assert!(!pool.compact(&mut [&mut d]), "`b` is missing");
+        assert_eq!((b.as_ptr::<u8>(), d.as_ptr::<u8>()), before);
+
+        assert!(pool.compact(&mut [&mut d, &mut b]));
+        assert!(holds(&b, 2) && holds(&d, 4));
+        let mut wide = pool.alloc(&device, 2 * S, false).unwrap().unwrap();
+        fill(&mut wide, 5);
+        assert!(holds(&b, 2) && holds(&d, 4), "the free range is free");
+        assert_eq!(pool.pinned_bytes(), 4 * S, "the arena never grows");
+    }
+
+    #[test]
+    fn pool_release_unlocks_only_the_chunks_with_no_block_in_use() {
+        let (device, pool) = (device(), HostPool::new(usize::MAX));
+        let a = pool.alloc(&device, S, true).unwrap().unwrap();
+        let mut b = pool.alloc(&device, 2 * S, true).unwrap().unwrap();
+        fill(&mut b, 2);
+        assert_eq!(pool.release_unused(), 0);
+        drop(a);
+        assert_eq!(pool.release_unused(), S);
+        assert_eq!(pool.pinned_bytes(), 2 * S);
+        assert!(holds(&b, 2));
+        drop(b);
+        assert_eq!(pool.release_unused(), 2 * S);
+        assert_eq!(pool.pinned_bytes(), 0);
+    }
 
     #[test]
     fn a_take_comes_from_the_front_of_its_range_and_is_not_padded() {

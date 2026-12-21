@@ -26,7 +26,8 @@
 //! requests untimed, then `--runs` timed ones in the same manager: the steady
 //! state of a server. The output of every timed request is compared bit for bit
 //! with the run that fits, outside the timer; any difference is printed and the
-//! exit status is 1.
+//! exit status is 1. It is also 1, with no table, if the manager's trace drops
+//! an event: the stall is summed from it.
 //!
 //! Needs a GPU, the three weight files of release `20261111` in `ARC_DIR`, and
 //! about 2 GiB of page-locked host memory.

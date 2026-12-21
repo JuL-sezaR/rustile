@@ -30,8 +30,10 @@ pub enum TierError {
         stored: DTypeId,
         requested: DTypeId,
     },
-    /// The arguments do not describe a tensor the manager can hold. Nothing
-    /// was changed.
+    /// The arguments do not describe a tensor the manager can hold, and
+    /// nothing was changed; or a [`Backing::Reconstruct`](crate::Backing)
+    /// closure rebuilt a tensor of another shape than was registered, which
+    /// is then still evicted.
     InvalidArgument(String),
     /// Not recoverable by the manager: a CUDA or cutile operation failed.
     Device(cutile::error::Error),

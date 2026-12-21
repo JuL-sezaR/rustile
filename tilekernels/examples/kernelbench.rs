@@ -3,6 +3,7 @@
 //! ```sh
 //! # latency per call against the CPU loop
 //! cargo run --release -p tilekernels --example kernelbench -- <softmax|rmsnorm|gather|linear> [--runs N] [--reps R]
+//!     [--order forward|reverse] [--rounds N] [--clocks]
 //! # the first call of each case (the JIT compile), over separate processes
 //! cargo run --release -p tilekernels --example kernelbench -- <softmax|rmsnorm|gather|linear> --first-call [--processes N]
 //! ```
@@ -17,6 +18,16 @@
 //! for the stream. It is not the kernel's own time. The CPU reference gets one
 //! unreported warmup call and `--runs` timed calls. Medians are reported with
 //! min and max; nothing else is excluded.
+//!
+//! **Comparing cases.** Cases have differed by more than their own min-to-max
+//! spread (issue #12). Three options of the latency mode help to find out why.
+//! `--order reverse` runs the cases, and the tiles of each linear case, last
+//! to first. `--rounds N` runs the whole list N times in one process, so a case
+//! can be compared with itself. cutile caches kernels per process, so only the
+//! first round's warmups should compile; this has not been observed.
+//! `--clocks` prints the GPU's clocks, power, temperature and performance
+//! state from `nvidia-smi` before each case's warmup and after its result
+//! line. Those are samples between cases, not during them.
 //!
 //! **First call.** A compile happens once per process, so it cannot be
 //! repeated inside one. `--first-call` starts `--processes` copies of this
@@ -38,6 +49,12 @@ use tilekernels::{
 const DEFAULT_RUNS: usize = 5;
 const DEFAULT_REPS: usize = 20;
 const DEFAULT_PROCESSES: usize = 5;
+
+/// What `--clocks` asks `nvidia-smi` for.
+const CLOCK_QUERY: [&str; 2] = [
+    "--query-gpu=clocks.sm,clocks.mem,power.draw,temperature.gpu,pstate",
+    "--format=csv,noheader",
+];
 
 type BoxError = Box<dyn std::error::Error>;
 
@@ -70,12 +87,119 @@ enum Mode {
     FirstCallChild,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Order {
+    Forward,
+    Reverse,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Elem {
+    F32,
+    Bf16,
+}
+
+/// One entry of a kernel's list.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Case {
+    /// `(rows, cols)`
+    Softmax(Elem, usize, usize),
+    /// `(rows, d)`
+    Rmsnorm(Elem, usize, usize),
+    /// `(v, d, n_ids)`
+    Gather(Elem, usize, usize, usize),
+    /// The shape `(m, k, n)`, and whether [`LINEAR_SWEEP`] runs besides the
+    /// default tile. Each tile gives one result line.
+    Linear(Elem, (usize, usize, usize), bool),
+}
+
+const LINEAR_SWEEP: [LinearTiles; 4] = [
+    LinearTiles {
+        bm: 16,
+        bn: 16,
+        bk: 16,
+    },
+    LinearTiles {
+        bm: 32,
+        bn: 32,
+        bk: 32,
+    },
+    LinearTiles {
+        bm: 64,
+        bn: 64,
+        bk: 32,
+    },
+    LinearTiles {
+        bm: 64,
+        bn: 64,
+        bk: 64,
+    },
+];
+
+/// The cases of a kernel, in forward order.
+fn cases(kernel: Kernel) -> Vec<Case> {
+    use Elem::{Bf16, F32};
+    match kernel {
+        Kernel::Softmax => vec![
+            Case::Softmax(F32, 4096, 1024),
+            Case::Softmax(F32, 16, 32768),
+            Case::Softmax(Bf16, 4096, 1024),
+        ],
+        Kernel::Rmsnorm => vec![
+            Case::Rmsnorm(F32, 4096, 1024),
+            Case::Rmsnorm(Bf16, 4096, 1024),
+            Case::Rmsnorm(F32, 4096, 1000),
+        ],
+        Kernel::Gather => vec![
+            Case::Gather(F32, 65536, 1024, 4096),
+            Case::Gather(Bf16, 65536, 1024, 4096),
+        ],
+        Kernel::Linear => vec![
+            Case::Linear(F32, (256, 1024, 4096), true),
+            Case::Linear(Bf16, (256, 1024, 4096), false),
+            Case::Linear(F32, (100, 1000, 3000), false),
+            Case::Linear(F32, (1, 1024, 4096), false),
+        ],
+    }
+}
+
+fn ordered<T: Copy>(list: &[T], order: Order) -> Vec<T> {
+    let mut list = list.to_vec();
+    if order == Order::Reverse {
+        list.reverse();
+    }
+    list
+}
+
+/// What each round runs: the whole list, in the chosen order.
+fn schedule<T: Copy>(list: &[T], order: Order, rounds: usize) -> Vec<Vec<T>> {
+    vec![ordered(list, order); rounds]
+}
+
+/// The tiles of one linear case, in the order to run them. Forward is the
+/// default tile, then each of [`LINEAR_SWEEP`] that differs from it.
+fn linear_tiles(
+    (m, k, n): (usize, usize, usize),
+    sweep: bool,
+    order: Order,
+) -> Result<Vec<LinearTiles>, KernelError> {
+    let default = LinearTiles::for_shape(m, k, n)?;
+    let mut tiles = vec![default];
+    if sweep {
+        tiles.extend(LINEAR_SWEEP.into_iter().filter(|&t| t != default));
+    }
+    Ok(ordered(&tiles, order))
+}
+
 #[derive(Debug, PartialEq)]
 struct Args {
     kernel: Kernel,
     runs: usize,
     reps: usize,
     mode: Mode,
+    order: Order,
+    rounds: usize,
+    clocks: bool,
 }
 
 fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -83,6 +207,9 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut runs = DEFAULT_RUNS;
     let mut reps = DEFAULT_REPS;
     let mut processes = None;
+    let mut order = None;
+    let mut rounds = None;
+    let mut clocks = false;
     let mut first_call = false;
     let mut child = false;
     let mut it = args.iter();
@@ -98,6 +225,18 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             "--runs" => runs = number("--runs")?,
             "--reps" => reps = number("--reps")?,
             "--processes" => processes = Some(number("--processes")?),
+            "--rounds" => rounds = Some(number("--rounds")?),
+            "--order" => {
+                order = Some(match it.next().map(String::as_str) {
+                    Some("forward") => Order::Forward,
+                    Some("reverse") => Order::Reverse,
+                    Some(other) => {
+                        return Err(format!("--order needs forward or reverse, got {other}"));
+                    }
+                    None => return Err("--order needs forward or reverse".into()),
+                });
+            }
+            "--clocks" => clocks = true,
             "--first-call" => first_call = true,
             "--first-call-child" => child = true,
             "softmax" => kernel = Some(Kernel::Softmax),
@@ -113,7 +252,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         }
     }
     let kernel = kernel.ok_or(
-        "usage: kernelbench <kernel> [--runs N] [--reps R] [--first-call [--processes N]]; kernels: softmax, rmsnorm, gather, linear",
+        "usage: kernelbench <kernel> [--runs N] [--reps R] [--order forward|reverse] [--rounds N] [--clocks] [--first-call [--processes N]]; kernels: softmax, rmsnorm, gather, linear",
     )?;
     let mode = match (first_call, child, processes) {
         (true, true, _) => {
@@ -126,11 +265,18 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         (false, false, None) => Mode::Bench,
         (false, false, Some(_)) => return Err("--processes needs --first-call".into()),
     };
+    // a first call happens once per process, and the children run forward
+    if mode != Mode::Bench && (order.is_some() || rounds.is_some() || clocks) {
+        return Err("--order, --rounds and --clocks are for the latency mode only".into());
+    }
     Ok(Args {
         kernel,
         runs,
         reps,
         mode,
+        order: order.unwrap_or(Order::Forward),
+        rounds: rounds.unwrap_or(1),
+        clocks,
     })
 }
 
@@ -201,6 +347,63 @@ fn format_line(label: &str, tiles: &str, gpu: Stats, cpu: Stats) -> String {
         ms(cpu.min),
         ms(cpu.max),
     )
+}
+
+/// The lines before the first result of the latency mode.
+fn header_lines(args: &Args) -> Vec<String> {
+    let mut lines = vec![format!(
+        "# {}: latency is end to end per call (argument checks, kernel cache lookup, launch, wait); median of {} runs after a warmup call, {} calls per measurement",
+        args.kernel.name(),
+        args.runs,
+        args.reps
+    )];
+    if args.order == Order::Reverse {
+        lines.push(
+            "# order: reverse (the cases, and the tiles of each linear case, run last to first)"
+                .into(),
+        );
+    }
+    if args.clocks {
+        lines.push(
+            "# clocks: SM clock, memory clock, power draw, temperature (C) and performance state from nvidia-smi, before each case's warmup and after its result; these are samples between cases, not during them"
+                .into(),
+        );
+    }
+    lines
+}
+
+/// The line that starts a round, if there is more than one.
+fn round_line(round: usize, rounds: usize) -> Option<String> {
+    (rounds > 1).then(|| format!("# round {round} of {rounds}"))
+}
+
+/// One `nvidia-smi` sample, or `None` if it could not be taken. With several
+/// GPUs, their lines are joined with ` / `.
+fn sample_clocks(program: &str) -> Option<String> {
+    let output = Command::new(program).args(CLOCK_QUERY).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let gpus: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    (!gpus.is_empty()).then(|| gpus.join(" / "))
+}
+
+fn clocks_line(when: &str, label: &str, tiles: &str, sample: Option<&str>) -> String {
+    let sample = sample.unwrap_or("unavailable");
+    format!("clocks: {sample} ({when} {label} tiles {tiles})")
+}
+
+/// Prints one sample if `--clocks` was given. Call it outside every timer.
+fn print_clocks(args: &Args, when: &str, label: &str, tiles: &str) {
+    if args.clocks {
+        let sample = sample_clocks("nvidia-smi");
+        println!("{}", clocks_line(when, label, tiles, sample.as_deref()));
+    }
 }
 
 /// What a child prints for the parent: one line per case.
@@ -355,11 +558,12 @@ where
         .reshape(&[rows, cols])?;
     let mut y = api::zeros::<E::Out>(&[rows, cols]).sync()?;
 
+    let label = format!("softmax {name} {rows}x{cols}");
+    let tile = format!("{bm}x{bn}");
+    print_clocks(args, "before", &label, &tile);
     let start = Instant::now();
     softmax_into(&mut y, &x)?;
     let first = start.elapsed().as_secs_f64();
-    let label = format!("softmax {name} {rows}x{cols}");
-    let tile = format!("{bm}x{bn}");
     if args.mode == Mode::FirstCallChild {
         println!("{}", child_line(&label, &tile, first));
         return Ok(true);
@@ -384,6 +588,7 @@ where
     if let Err(message) = &verdict {
         eprintln!("MISMATCH {label}: {message}");
     }
+    print_clocks(args, "after", &label, &tile);
     Ok(verdict.is_ok())
 }
 
@@ -435,11 +640,12 @@ where
     let g = api::copy_host_vec_to_device(&Arc::new(gs.clone())).sync()?;
     let mut y = api::zeros::<E::Out>(&[rows, d]).sync()?;
 
+    let label = format!("rmsnorm {name} {rows}x{d}");
+    let tile = format!("{bm}x{bd}");
+    print_clocks(args, "before", &label, &tile);
     let start = Instant::now();
     rmsnorm_into(&mut y, &x, &g, EPS)?;
     let first = start.elapsed().as_secs_f64();
-    let label = format!("rmsnorm {name} {rows}x{d}");
-    let tile = format!("{bm}x{bd}");
     if args.mode == Mode::FirstCallChild {
         println!("{}", child_line(&label, &tile, first));
         return Ok(true);
@@ -465,6 +671,7 @@ where
     if let Err(message) = &verdict {
         eprintln!("MISMATCH {label}: {message}");
     }
+    print_clocks(args, "after", &label, &tile);
     Ok(verdict.is_ok())
 }
 
@@ -507,11 +714,12 @@ where
     let i = api::copy_host_vec_to_device(&Arc::new(ids.clone())).sync()?;
     let mut y = api::zeros::<E>(&[n, d]).sync()?;
 
+    let label = format!("gather {name} {v}x{d} {n} ids");
+    let tile = format!("{bm}x{bd}");
+    print_clocks(args, "before", &label, &tile);
     let start = Instant::now();
     gather_into(&mut y, &t, &i)?;
     let first = start.elapsed().as_secs_f64();
-    let label = format!("gather {name} {v}x{d} {n} ids");
-    let tile = format!("{bm}x{bd}");
     if args.mode == Mode::FirstCallChild {
         println!("{}", child_line(&label, &tile, first));
         return Ok(true);
@@ -528,6 +736,7 @@ where
     if let Err(message) = &verdict {
         eprintln!("MISMATCH {label}: {message}");
     }
+    print_clocks(args, "after", &label, &tile);
     Ok(verdict.is_ok())
 }
 
@@ -586,14 +795,14 @@ fn tile_name(t: LinearTiles, default: LinearTiles) -> String {
     }
 }
 
-/// The linear cases for one shape: `x: [m, k]`, `w: [n, k]`, with a bias. The
-/// default tile first, then each of `sweep` that differs from it. The inputs,
-/// the CPU timing and the reference are made once and shared by the tiles,
-/// since none of them depends on the tile. Otherwise as [`softmax_case`].
+/// The linear cases for one shape: `x: [m, k]`, `w: [n, k]`, with a bias, one
+/// for each tile of [`linear_tiles`]. The inputs, the CPU timing and the
+/// reference are made once and shared by the tiles, since none of them depends
+/// on the tile. Otherwise as [`softmax_case`].
 fn linear_cases<E>(
     name: &str,
     (m, k, n): (usize, usize, usize),
-    sweep: &[LinearTiles],
+    sweep: bool,
     args: &Args,
 ) -> Result<bool, KernelError>
 where
@@ -601,8 +810,7 @@ where
     E::Out: Num,
 {
     let default = LinearTiles::for_shape(m, k, n)?;
-    let mut tiles = vec![default];
-    tiles.extend(sweep.iter().copied().filter(|&t| t != default));
+    let tiles = linear_tiles((m, k, n), sweep, args.order)?;
 
     let xs: Vec<E> = rnd(m * k, 1).into_iter().map(E::from_f32).collect();
     let ws: Vec<E> = rnd(n * k, 2).into_iter().map(E::from_f32).collect();
@@ -642,6 +850,8 @@ where
 
     let mut ok = true;
     for &t in &tiles {
+        let tile = tile_name(t, default);
+        print_clocks(args, "before", &label, &tile);
         // the warmup, which includes the compile
         linear_into(&mut y, &x, &w, Some(&b), t)?;
         let gpu = time_gpu(args.runs, args.reps, || {
@@ -655,14 +865,12 @@ where
             .map(Num::to_f64)
             .collect();
         let verdict = check_scaled(&got, &want, &scale, factor, tiny);
-        println!("{}", format_line(&label, &tile_name(t, default), gpu, cpu));
+        println!("{}", format_line(&label, &tile, gpu, cpu));
         if let Err(message) = &verdict {
-            eprintln!(
-                "MISMATCH {label} tiles {}: {message}",
-                tile_name(t, default)
-            );
+            eprintln!("MISMATCH {label} tiles {tile}: {message}");
             ok = false;
         }
+        print_clocks(args, "after", &label, &tile);
     }
     Ok(ok)
 }
@@ -717,47 +925,41 @@ fn first_call(args: &Args, processes: usize) -> Result<bool, BoxError> {
     Ok(true)
 }
 
+fn run_case(case: Case, args: &Args) -> Result<bool, KernelError> {
+    use Elem::{Bf16, F32};
+    match case {
+        Case::Softmax(F32, rows, cols) => softmax_case::<f32>("f32", rows, cols, args),
+        Case::Softmax(Bf16, rows, cols) => softmax_case::<bf16>("bf16", rows, cols, args),
+        Case::Rmsnorm(F32, rows, d) => rmsnorm_case::<f32>("f32", rows, d, args),
+        Case::Rmsnorm(Bf16, rows, d) => rmsnorm_case::<bf16>("bf16", rows, d, args),
+        Case::Gather(F32, v, d, n) => gather_case::<f32>("f32", v, d, n, args),
+        Case::Gather(Bf16, v, d, n) => gather_case::<bf16>("bf16", v, d, n, args),
+        Case::Linear(F32, shape, sweep) => linear_cases::<f32>("f32", shape, sweep, args),
+        Case::Linear(Bf16, shape, sweep) => linear_cases::<bf16>("bf16", shape, sweep, args),
+    }
+}
+
 fn run(args: &Args) -> Result<bool, BoxError> {
     if let Mode::FirstCall { processes } = args.mode {
         return first_call(args, processes);
     }
     warm_toolchain()?;
     if args.mode == Mode::Bench {
-        println!(
-            "# {}: latency is end to end per call (argument checks, kernel cache lookup, launch, wait); median of {} runs after a warmup call, {} calls per measurement",
-            args.kernel.name(),
-            args.runs,
-            args.reps
-        );
-    }
-    match args.kernel {
-        Kernel::Softmax => {
-            let mut ok = softmax_case::<f32>("f32", 4096, 1024, args)?;
-            ok &= softmax_case::<f32>("f32", 16, 32768, args)?;
-            ok &= softmax_case::<bf16>("bf16", 4096, 1024, args)?;
-            Ok(ok)
-        }
-        Kernel::Rmsnorm => {
-            let mut ok = rmsnorm_case::<f32>("f32", 4096, 1024, args)?;
-            ok &= rmsnorm_case::<bf16>("bf16", 4096, 1024, args)?;
-            ok &= rmsnorm_case::<f32>("f32", 4096, 1000, args)?;
-            Ok(ok)
-        }
-        Kernel::Gather => {
-            let mut ok = gather_case::<f32>("f32", 65536, 1024, 4096, args)?;
-            ok &= gather_case::<bf16>("bf16", 65536, 1024, 4096, args)?;
-            Ok(ok)
-        }
-        Kernel::Linear => {
-            let sweep = [(16, 16, 16), (32, 32, 32), (64, 64, 32), (64, 64, 64)]
-                .map(|(bm, bn, bk)| LinearTiles { bm, bn, bk });
-            let mut ok = linear_cases::<f32>("f32", (256, 1024, 4096), &sweep, args)?;
-            ok &= linear_cases::<bf16>("bf16", (256, 1024, 4096), &[], args)?;
-            ok &= linear_cases::<f32>("f32", (100, 1000, 3000), &[], args)?;
-            ok &= linear_cases::<f32>("f32", (1, 1024, 4096), &[], args)?;
-            Ok(ok)
+        for line in header_lines(args) {
+            println!("{line}");
         }
     }
+    let mut ok = true;
+    let rounds = schedule(&cases(args.kernel), args.order, args.rounds);
+    for (i, round) in rounds.into_iter().enumerate() {
+        if let Some(line) = round_line(i + 1, args.rounds) {
+            println!("{line}");
+        }
+        for case in round {
+            ok &= run_case(case, args)?;
+        }
+    }
+    Ok(ok)
 }
 
 fn main() {
@@ -795,7 +997,10 @@ mod tests {
                 kernel: Kernel::Softmax,
                 runs: 5,
                 reps: 20,
-                mode: Mode::Bench
+                mode: Mode::Bench,
+                order: Order::Forward,
+                rounds: 1,
+                clocks: false
             }
         );
     }
@@ -807,6 +1012,9 @@ mod tests {
             runs: 3,
             reps: 7,
             mode: Mode::Bench,
+            order: Order::Forward,
+            rounds: 1,
+            clocks: false,
         };
         assert_eq!(
             args(&["softmax", "--runs", "3", "--reps", "7"]).unwrap(),
@@ -1091,5 +1299,196 @@ mod tests {
         })
         .unwrap();
         assert_eq!(calls, 12);
+    }
+
+    #[test]
+    fn order_rounds_and_clocks_default_to_forward_once_and_off() {
+        let a = args(&["softmax"]).unwrap();
+        assert_eq!((a.order, a.rounds, a.clocks), (Order::Forward, 1, false));
+    }
+
+    #[test]
+    fn order_rounds_and_clocks_are_read() {
+        let a = args(&["linear", "--order", "reverse", "--rounds", "3", "--clocks"]).unwrap();
+        assert_eq!((a.order, a.rounds, a.clocks), (Order::Reverse, 3, true));
+        let a = args(&["--order", "forward", "linear"]).unwrap();
+        assert_eq!(a.order, Order::Forward);
+    }
+
+    #[test]
+    fn bad_order_and_rounds_are_rejected() {
+        for list in [
+            &["softmax", "--order"][..],
+            &["softmax", "--order", "random"],
+        ] {
+            let message = args(list).unwrap_err();
+            assert!(message.contains("forward or reverse"), "{message}");
+        }
+        assert!(args(&["softmax", "--rounds", "0"]).is_err());
+        assert!(
+            args(&["softmax", "--rounds"])
+                .unwrap_err()
+                .contains("needs a number")
+        );
+    }
+
+    #[test]
+    fn order_rounds_and_clocks_do_not_go_with_first_call() {
+        let extras: [&[&str]; 4] = [
+            &["--order", "reverse"],
+            &["--order", "forward"],
+            &["--rounds", "1"],
+            &["--clocks"],
+        ];
+        for extra in extras {
+            for first in ["--first-call", "--first-call-child"] {
+                let mut list = vec!["softmax", first];
+                list.extend_from_slice(extra);
+                let message = args(&list).unwrap_err();
+                assert!(message.contains("latency mode"), "{list:?}: {message}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_cases_of_each_kernel_are_the_documented_ones() {
+        use Elem::{Bf16, F32};
+        assert_eq!(
+            cases(Kernel::Softmax),
+            [
+                Case::Softmax(F32, 4096, 1024),
+                Case::Softmax(F32, 16, 32768),
+                Case::Softmax(Bf16, 4096, 1024),
+            ]
+        );
+        assert_eq!(
+            cases(Kernel::Rmsnorm),
+            [
+                Case::Rmsnorm(F32, 4096, 1024),
+                Case::Rmsnorm(Bf16, 4096, 1024),
+                Case::Rmsnorm(F32, 4096, 1000),
+            ]
+        );
+        assert_eq!(
+            cases(Kernel::Gather),
+            [
+                Case::Gather(F32, 65536, 1024, 4096),
+                Case::Gather(Bf16, 65536, 1024, 4096),
+            ]
+        );
+        assert_eq!(
+            cases(Kernel::Linear),
+            [
+                Case::Linear(F32, (256, 1024, 4096), true),
+                Case::Linear(Bf16, (256, 1024, 4096), false),
+                Case::Linear(F32, (100, 1000, 3000), false),
+                Case::Linear(F32, (1, 1024, 4096), false),
+            ]
+        );
+    }
+
+    #[test]
+    fn one_forward_round_is_the_list_as_it_is() {
+        assert_eq!(schedule(&[1, 2, 3], Order::Forward, 1), [[1, 2, 3]]);
+    }
+
+    #[test]
+    fn every_round_runs_the_whole_list_in_the_chosen_order() {
+        assert_eq!(
+            schedule(&[1, 2, 3], Order::Forward, 2),
+            [[1, 2, 3], [1, 2, 3]]
+        );
+        assert_eq!(
+            schedule(&[1, 2, 3], Order::Reverse, 3),
+            [[3, 2, 1], [3, 2, 1], [3, 2, 1]]
+        );
+    }
+
+    #[test]
+    fn a_linear_case_takes_its_tiles_in_the_chosen_order() {
+        let shape = (256, 1024, 4096);
+        let default = LinearTiles::for_shape(256, 1024, 4096).unwrap();
+        let forward = linear_tiles(shape, true, Order::Forward).unwrap();
+        assert_eq!(forward[0], default);
+        assert_eq!(forward.iter().filter(|&&t| t == default).count(), 1);
+        for t in LINEAR_SWEEP {
+            assert!(forward.contains(&t), "{t:?}");
+        }
+        let mut reversed = linear_tiles(shape, true, Order::Reverse).unwrap();
+        reversed.reverse();
+        assert_eq!(reversed, forward);
+        assert_eq!(
+            linear_tiles(shape, false, Order::Reverse).unwrap(),
+            [default]
+        );
+    }
+
+    const HEADER: &str = "# softmax: latency is end to end per call (argument checks, kernel cache lookup, launch, wait); median of 5 runs after a warmup call, 20 calls per measurement";
+
+    #[test]
+    fn with_the_defaults_the_header_is_the_one_line_as_before() {
+        let a = args(&["softmax"]).unwrap();
+        assert_eq!(header_lines(&a), [HEADER]);
+        assert_eq!(round_line(1, a.rounds), None);
+    }
+
+    #[test]
+    fn the_header_names_a_reverse_order_and_says_when_clocks_are_sampled() {
+        let a = args(&["softmax", "--order", "reverse"]).unwrap();
+        let lines = header_lines(&a);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0], HEADER);
+        assert!(lines[1].starts_with("# order: reverse"), "{}", lines[1]);
+
+        let a = args(&["softmax", "--clocks"]).unwrap();
+        let lines = header_lines(&a);
+        assert_eq!(lines.len(), 2);
+        assert!(
+            lines[1].contains("samples between cases, not during them"),
+            "{}",
+            lines[1]
+        );
+    }
+
+    #[test]
+    fn more_than_one_round_is_numbered() {
+        assert_eq!(round_line(1, 3).as_deref(), Some("# round 1 of 3"));
+        assert_eq!(round_line(3, 3).as_deref(), Some("# round 3 of 3"));
+    }
+
+    #[test]
+    fn a_clocks_line_says_which_case_and_which_side_of_it() {
+        assert_eq!(
+            clocks_line(
+                "before",
+                "softmax f32 4096x1024",
+                "4x1024",
+                Some("210 MHz, 405 MHz, 12.00 W, 45, P8")
+            ),
+            "clocks: 210 MHz, 405 MHz, 12.00 W, 45, P8 (before softmax f32 4096x1024 tiles 4x1024)"
+        );
+        assert_eq!(
+            clocks_line("after", "softmax f32 4096x1024", "4x1024", None),
+            "clocks: unavailable (after softmax f32 4096x1024 tiles 4x1024)"
+        );
+    }
+
+    #[test]
+    fn the_clock_query_asks_nvidia_smi_for_these_fields() {
+        // `echo` prints the arguments it was given
+        assert_eq!(
+            sample_clocks("echo").as_deref(),
+            Some(
+                "--query-gpu=clocks.sm,clocks.mem,power.draw,temperature.gpu,pstate --format=csv,noheader"
+            )
+        );
+    }
+
+    #[test]
+    fn a_clock_query_that_fails_gives_no_sample() {
+        // not there, exits non-zero, prints nothing
+        assert_eq!(sample_clocks("/nonexistent/nvidia-smi"), None);
+        assert_eq!(sample_clocks("false"), None);
+        assert_eq!(sample_clocks("true"), None);
     }
 }

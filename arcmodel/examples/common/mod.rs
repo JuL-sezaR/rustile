@@ -218,7 +218,7 @@ pub fn measure<O, T: Bits>(
         }
     }
     let after = mgr.stats();
-    let stall_total = stall(&mgr.trace().events()[events_before..]);
+    let stall_total = timed_stall(mgr, events_before)?;
     Ok(Measured {
         budget_mib,
         setup,
@@ -447,6 +447,21 @@ impl Counters {
     }
 }
 
+/// The stall of the events from position `events_before` of `mgr`'s trace on.
+/// A full trace stores no later event, so the sum would be too low: that is an
+/// error, not a number. It stays full once it is, so events dropped during the
+/// warmup mean that those of the timed requests were dropped too.
+pub fn timed_stall(mgr: &Manager, events_before: usize) -> Result<Duration, String> {
+    let dropped = mgr.trace().dropped();
+    if dropped > 0 {
+        return Err(format!(
+            "the manager's trace dropped {dropped} events, so the stall cannot be summed: \
+             use fewer --runs or --warmup, or raise Config::trace_capacity"
+        ));
+    }
+    Ok(stall(&mgr.trace().events()[events_before..]))
+}
+
 /// The sum of the durations of the `Reload` events. For a tensor that was
 /// prefetched, such an event covers only what was left of the copy when the
 /// tensor was needed, so this is the time a request spent waiting for the
@@ -511,6 +526,7 @@ pub fn table(header: &[&str], rows: &[Vec<String>]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tiermem::Hint;
 
     fn ms(values: &[u64]) -> Vec<Duration> {
         values.iter().map(|&v| Duration::from_millis(v)).collect()
@@ -589,6 +605,21 @@ mod tests {
             start_us: 0,
             duration_us,
         }
+    }
+
+    #[test]
+    fn a_stall_read_from_a_trace_that_dropped_events_is_an_error() {
+        // Room for one event: the registration from host memory.
+        let mut mgr = Manager::new(Config {
+            trace_capacity: 1,
+            ..Config::new(MIB, Policy::EvictLru)
+        });
+        let a = mgr.register_host(&[1.0f32], &[1], Hint::Evictable).unwrap();
+        assert_eq!(timed_stall(&mgr, 0), Ok(Duration::ZERO));
+
+        mgr.ensure_resident(&[a]).unwrap(); // the reload is not stored
+        let why = timed_stall(&mgr, 1).unwrap_err();
+        assert!(why.contains("dropped"), "{why}");
     }
 
     #[test]

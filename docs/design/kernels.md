@@ -627,6 +627,25 @@ processes:
 softmax f32 4096x1024 tiles 4x1024: first call 0.22 s (min 0.20, max 0.30) over 5 processes
 ```
 
+**Comparing cases.** Cases have differed by more than their own min-to-max
+spread (issue #12). Three options of the latency mode are there to find out
+why. They are refused with `--first-call`.
+
+- `--order forward|reverse` (default `forward`): `reverse` runs the cases, and
+  the tiles of each linear case, last to first, so the result lines come out in
+  the opposite order.
+- `--rounds N` (default 1): the whole list runs `N` times in the same process,
+  each round under a `# round i of N` line, so a case can be compared with
+  itself. cutile caches kernels per process, so only the first round's warmups
+  should compile; this has not been observed.
+- `--clocks`: before each case's warmup and after its result line, outside
+  every timer, one `nvidia-smi` sample of the SM clock, memory clock, power
+  draw, temperature and performance state:
+  `clocks: 2100 MHz, 8001 MHz, 80.00 W, 55, P0 (before <case> tiles <t>)`
+  (placeholder numbers), or `clocks: unavailable (...)` if `nvidia-smi` fails.
+  These are samples between cases, not during them: the GPU may change its
+  clocks in between.
+
 Cases:
 
 | Kernel | Cases |

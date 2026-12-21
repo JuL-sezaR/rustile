@@ -30,6 +30,8 @@ pub enum EventKind {
     WriteBack,
     Reconstruct,
     Pressure,
+    /// The automatic prefetch after an access failed; the access did not.
+    PrefetchFailed,
     /// Resident bytes after a change; `bytes` holds the new total.
     Resident,
 }
@@ -54,6 +56,7 @@ impl EventKind {
             EventKind::WriteBack => "write_back",
             EventKind::Reconstruct => "reconstruct",
             EventKind::Pressure => "pressure",
+            EventKind::PrefetchFailed => "prefetch_failed",
             EventKind::Resident => "resident_bytes",
         }
     }
@@ -74,18 +77,43 @@ pub struct Event {
 pub struct Trace {
     origin: Instant,
     events: Vec<Event>,
+    capacity: usize,
+    dropped: u64,
 }
 
 impl Trace {
-    pub(crate) fn new(origin: Instant) -> Self {
+    pub(crate) fn new(origin: Instant, capacity: usize) -> Self {
         Self {
             origin,
             events: Vec::new(),
+            capacity,
+            dropped: 0,
         }
     }
 
     pub fn events(&self) -> &[Event] {
         &self.events
+    }
+
+    /// How many events were not stored because the trace was full (see
+    /// [`Config::trace_capacity`](crate::Config::trace_capacity)).
+    pub fn dropped(&self) -> u64 {
+        self.dropped
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.events.clear();
+        self.dropped = 0;
+    }
+
+    /// Stores `event` if there is room. A full trace keeps what it has, so
+    /// that positions in [`Trace::events`] stay valid.
+    fn push(&mut self, event: Event) {
+        if self.events.len() < self.capacity {
+            self.events.push(event);
+        } else {
+            self.dropped += 1;
+        }
     }
 
     pub(crate) fn now(&self) -> u64 {
@@ -100,7 +128,7 @@ impl Trace {
         start_us: u64,
     ) {
         let duration_us = self.now().saturating_sub(start_us);
-        self.events.push(Event {
+        self.push(Event {
             kind,
             id,
             bytes,
@@ -111,7 +139,7 @@ impl Trace {
 
     pub(crate) fn instant(&mut self, kind: EventKind, id: Option<TensorId>, bytes: usize) {
         let start_us = self.now();
-        self.events.push(Event {
+        self.push(Event {
             kind,
             id,
             bytes,
@@ -124,6 +152,9 @@ impl Trace {
         self.instant(EventKind::Resident, None, resident_bytes);
     }
 
+    /// The events as Chrome trace JSON. If the trace dropped any, their number
+    /// is at the top level as `otherData.dropped_events`, which the format
+    /// keeps for data about the trace.
     pub fn to_chrome_json(&self) -> String {
         let mut out = String::from("{\"traceEvents\":[\n");
         for (i, e) in self.events.iter().enumerate() {
@@ -138,7 +169,7 @@ impl Trace {
                     r#"{{"name":"{name}","ph":"C","ts":{ts},"pid":0,"args":{{"MiB":{:.1}}}}}"#,
                     e.bytes as f64 / (1024.0 * 1024.0)
                 ),
-                EventKind::Pressure | EventKind::AdmitFailed => write!(
+                EventKind::Pressure | EventKind::AdmitFailed | EventKind::PrefetchFailed => write!(
                     out,
                     r#"{{"name":"{name}","ph":"i","s":"p","ts":{ts},"pid":0,"tid":0,"args":{{"bytes":{}}}}}"#,
                     e.bytes
@@ -154,7 +185,16 @@ impl Trace {
             }
             .unwrap();
         }
-        out.push_str("\n]}\n");
+        out.push_str("\n]");
+        if self.dropped > 0 {
+            write!(
+                out,
+                ",\n\"otherData\":{{\"dropped_events\":{}}}",
+                self.dropped
+            )
+            .unwrap();
+        }
+        out.push_str("}\n");
         out
     }
 

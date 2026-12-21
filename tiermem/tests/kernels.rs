@@ -150,3 +150,42 @@ fn gather_runs_on_a_managed_table() {
     assert_eq!(second.reloads - first.reloads, 2);
     assert!(second.peak_resident_bytes <= budget);
 }
+
+/// A kernel's output written into a managed tensor through `tensor_mut`
+/// survives eviction, also when the tensor had a clean host copy before the
+/// write.
+#[test]
+fn a_kernel_write_through_tensor_mut_survives_eviction() {
+    const V: usize = 50;
+    const D: usize = 100;
+    const IDS: usize = 13;
+    let table: Vec<f32> = (0..V * D).map(|i| i as f32 * 0.37 + 1.0).collect();
+    let id_values: Vec<i32> = (0..IDS).map(|i| ((i * 17 + 3) % V) as i32).collect();
+    let zeros = vec![0.0f32; IDS * D];
+    // Room for one output, so the two evict each other.
+    let mut mgr = Manager::new(Config::new(size_of_val(&zeros[..]), Policy::EvictLru));
+    let y = mgr
+        .register_host(&zeros, &[IDS, D], Hint::Evictable)
+        .unwrap();
+    let other = mgr
+        .register_host(&zeros, &[IDS, D], Hint::Evictable)
+        .unwrap();
+    mgr.ensure_resident(&[y]).unwrap(); // `y` has a clean host copy now
+    let table_on_device = upload(table.clone(), &[V, D]);
+    let ids = upload(id_values.clone(), &[IDS]);
+
+    tilekernels::gather_into(mgr.tensor_mut::<f32>(y).unwrap(), &table_on_device, &ids).unwrap();
+    let want = reference::gather(&table, &id_values, D, 0.0);
+    assert_eq!(read_back(mgr.tensor::<f32>(y).unwrap()), want);
+
+    mgr.ensure_resident(&[other]).unwrap();
+    assert!(!mgr.is_resident(y));
+    mgr.ensure_resident(&[y]).unwrap();
+    assert_eq!(read_back(mgr.tensor::<f32>(y).unwrap()), want);
+    let s = mgr.stats();
+    assert_eq!(
+        s.bytes_to_host,
+        size_of_val(&zeros[..]) as u64,
+        "the output"
+    );
+}

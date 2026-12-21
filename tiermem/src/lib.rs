@@ -157,13 +157,19 @@ pub struct Config {
     /// none. Zero, the default, keeps the policy's order. Automatic prefetch
     /// is not affected: it evicts only tensors that are free to evict anyway.
     pub free_victim_slack: usize,
+    /// How many events the [`Trace`] holds, so that a long run does not grow
+    /// without bound. Once it is full, later events are only counted (see
+    /// [`Trace::dropped`]) and the earlier ones keep their places.
+    /// [`Manager::clear_trace`] makes room again.
+    pub trace_capacity: usize,
     pub policy: Policy,
 }
 
 impl Config {
     /// A config with the soft limit at 80% of the budget, pressure re-arming
     /// at 60%, no host limit, host memory locked as it is needed, and no
-    /// automatic prefetch, and a copy stream for each direction.
+    /// automatic prefetch, a copy stream for each direction, and a trace of
+    /// up to a million events.
     pub fn new(budget_bytes: usize, policy: Policy) -> Self {
         Self {
             budget_bytes,
@@ -174,6 +180,7 @@ impl Config {
             prefetch_depth: 0,
             copy_streams: 2,
             free_victim_slack: 0,
+            trace_capacity: 1_000_000,
             policy,
         }
     }
@@ -218,6 +225,14 @@ pub struct Stats {
     /// Evictions for an access where [`Config::free_victim_slack`] chose a
     /// tensor that was free to evict over the policy's first choice.
     pub free_victims_chosen: u64,
+    /// Calls of [`Manager::ensure_resident`] that succeeded although the
+    /// automatic prefetch after the access, or the write-behind that goes
+    /// with it, failed. Write-behind running short of host memory is counted
+    /// in [`Stats::write_behind_skipped`] instead.
+    pub prefetch_failures: u64,
+    /// Rounds of the write-behind that goes with automatic prefetch which
+    /// were cut short for lack of host memory.
+    pub write_behind_skipped: u64,
     pub bytes_to_host: u64,
     pub bytes_to_device: u64,
 }
@@ -289,6 +304,29 @@ enum Evicted {
 
 fn dev(e: impl Into<Error>) -> TierError {
     TierError::Device(e.into())
+}
+
+/// A submission that fails keeps its owners alive, among them the handle a
+/// copy to the host holds on the tensor, which can then no longer be taken
+/// or written.
+fn held_by_a_copy(id: TensorId) -> TierError {
+    dev(DeviceError::Internal(format!(
+        "tensor {id:?} is still held by a copy that failed"
+    )))
+}
+
+/// Refuses a spilled tensor that could not be reloaded. cutile holds tensor
+/// dimensions as `i32`, and a reload allocates a 1-D tensor of all the
+/// elements; above that limit it panics and leaks the device memory it has
+/// just allocated.
+fn check_element_count(elements: usize) -> Result<(), TierError> {
+    if i32::try_from(elements).is_err() {
+        return Err(TierError::InvalidArgument(format!(
+            "data has {elements} elements; a tensor holds at most {}",
+            i32::MAX
+        )));
+    }
+    Ok(())
 }
 
 /// How many copies the default device can run at once, as the driver reports
@@ -370,7 +408,7 @@ impl Manager {
             stats: Stats::default(),
             pressure_armed: true,
             on_pressure: None,
-            trace: Trace::new(Instant::now()),
+            trace: Trace::new(Instant::now(), config.trace_capacity),
         }
     }
 
@@ -386,7 +424,9 @@ impl Manager {
 
     /// Admits a device tensor whose contents are spilled to host RAM on eviction.
     ///
-    /// On failure the tensor is dropped and its device memory freed.
+    /// Returns [`TierError::InvalidArgument`] if the tensor has more than
+    /// `i32::MAX` elements: it could be spilled but not reloaded. On failure
+    /// the tensor is dropped and its device memory freed.
     pub fn register<T: DType>(
         &mut self,
         tensor: Tensor<T>,
@@ -415,6 +455,7 @@ impl Manager {
         let bytes = tensor.num_bytes();
         let start = self.trace.now();
         if matches!(backing, Backing::Spill) {
+            check_element_count(tensor.size())?;
             self.reserve_host()?;
         }
         self.make_room(bytes, &[])?;
@@ -473,16 +514,7 @@ impl Manager {
         if data.is_empty() {
             return Err(TierError::InvalidArgument("data is empty".into()));
         }
-        // cutile holds tensor dimensions as `i32`. A reload allocates a 1-D
-        // tensor of `data.len()` elements, which above that panics and leaks
-        // the device memory it has just allocated.
-        if i32::try_from(data.len()).is_err() {
-            return Err(TierError::InvalidArgument(format!(
-                "data has {} elements; a tensor holds at most {}",
-                data.len(),
-                i32::MAX
-            )));
-        }
+        check_element_count(data.len())?;
         let elements = shape.iter().try_fold(1usize, |n, &d| n.checked_mul(d));
         if elements != Some(data.len()) {
             return Err(TierError::InvalidArgument(format!(
@@ -531,12 +563,19 @@ impl Manager {
 
     /// Removes a tensor from management, returning it if it is on the device.
     /// Waits for a copy of it that is in flight.
+    ///
+    /// Returns [`TierError::Device`], with the tensor still registered, if a
+    /// copy that failed still holds it.
     pub fn unregister<T: DType>(&mut self, id: TensorId) -> Result<Option<Tensor<T>>, TierError> {
         let entry = self.typed_entry::<T>(id)?;
         if matches!(entry.location, Location::Loading(_)) {
             self.finish_load(id)?;
         }
         self.finish_save(id)?;
+        // Checked while the entry is still there, so that nothing is lost.
+        if matches!(&self.entries[&id].location, Location::Device(t) if Arc::strong_count(t) != 1) {
+            return Err(held_by_a_copy(id));
+        }
         let entry = self.entries.remove(&id).unwrap();
         self.expected.retain(|&e| e != id);
         if entry.clean_copy.is_some() {
@@ -547,7 +586,7 @@ impl Manager {
                 self.sub_resident(entry.bytes);
                 let t = Arc::downcast::<Tensor<T>>(t)
                     .unwrap_or_else(|_| unreachable!("the type was checked above"));
-                Ok(Some(Arc::into_inner(t).expect("no copy holds the tensor")))
+                Ok(Some(Arc::into_inner(t).expect("checked above")))
             }
             Location::Host(_) => {
                 self.stats.spilled_bytes -= entry.bytes;
@@ -562,6 +601,13 @@ impl Manager {
     /// Makes every tensor in `ids` resident, evicting others if needed.
     /// Afterwards, [`Manager::tensor`] returns each of them until the next
     /// `&mut self` call.
+    ///
+    /// The automatic prefetch that follows (see [`Config::prefetch_depth`])
+    /// is best effort: once every tensor in `ids` is resident the call
+    /// succeeds. A prefetch that finds no room stops there, and that is not
+    /// counted. A failure of the prefetch or of its write-behind is only
+    /// recorded, in [`Stats::prefetch_failures`] or
+    /// [`Stats::write_behind_skipped`].
     pub fn ensure_resident(&mut self, ids: &[TensorId]) -> Result<(), TierError> {
         for &id in ids {
             let entry = self.entries.get(&id).ok_or(TierError::UnknownTensor(id))?;
@@ -584,7 +630,32 @@ impl Manager {
         self.in_use.clear();
         self.in_use.extend_from_slice(ids);
         if self.config.prefetch_depth > 0 {
-            self.prefetch_expected(ids)?;
+            let prefetched = self.prefetch_expected(ids);
+            self.settle_prefetch(ids, prefetched)?;
+        }
+        Ok(())
+    }
+
+    /// What an error from the automatic prefetch and the write-behind after
+    /// an access means for that access. If every tensor it asked for is
+    /// resident it succeeded, and the error is only recorded.
+    fn settle_prefetch(
+        &mut self,
+        requested: &[TensorId],
+        prefetched: Result<(), TierError>,
+    ) -> Result<(), TierError> {
+        let Err(error) = prefetched else {
+            return Ok(());
+        };
+        if !requested.iter().all(|&id| self.is_resident(id)) {
+            return Err(error);
+        }
+        // Only write-behind asks for host memory.
+        if matches!(error, TierError::HostBudgetExceeded { .. }) {
+            self.stats.write_behind_skipped += 1;
+        } else {
+            self.stats.prefetch_failures += 1;
+            self.trace.instant(EventKind::PrefetchFailed, None, 0);
         }
         Ok(())
     }
@@ -716,6 +787,9 @@ impl Manager {
 
     /// Mutable access to the device tensor for `id`, which must be resident.
     ///
+    /// Returns [`TierError::Device`], changing nothing, if a copy that failed
+    /// still holds the tensor.
+    ///
     /// Marks the tensor dirty: its clean host copy, if any, is freed and the
     /// next eviction copies the contents back to the host. If a copy to the
     /// host is in flight this waits for it first. Replacing the tensor with
@@ -730,14 +804,14 @@ impl Manager {
         }
         self.finish_save(id)?;
         let entry = self.entries.get_mut(&id).unwrap();
-        if entry.clean_copy.take().is_some() {
-            self.stats.host_bytes -= entry.bytes;
-        }
         let Location::Device(t) = &mut entry.location else {
             unreachable!("checked above");
         };
-        Ok(Arc::get_mut(t)
-            .expect("no copy holds the tensor")
+        let tensor = Arc::get_mut(t).ok_or_else(|| held_by_a_copy(id))?;
+        if entry.clean_copy.take().is_some() {
+            self.stats.host_bytes -= entry.bytes;
+        }
+        Ok(tensor
             .downcast_mut::<Tensor<T>>()
             .expect("the type was checked above"))
     }
@@ -772,6 +846,11 @@ impl Manager {
 
     pub fn trace(&self) -> &Trace {
         &self.trace
+    }
+
+    /// Empties the trace and sets [`Trace::dropped`] back to zero.
+    pub fn clear_trace(&mut self) {
+        self.trace.clear();
     }
 
     /// What is resident and where, for explaining a failure.
@@ -1288,7 +1367,23 @@ impl Manager {
                 .map_err(dev)?;
                 (entry.ops.reshape)(loaded, &entry.shape)?
             }
-            (Location::Dropped, ErasedBacking::Reconstruct(rebuild)) => rebuild()?,
+            (Location::Dropped, ErasedBacking::Reconstruct(rebuild)) => {
+                let rebuilt = rebuild()?;
+                // Every byte count the manager keeps is the registered one.
+                let shape = (entry.ops.shape)(&*rebuilt);
+                if !shape
+                    .iter()
+                    .map(|&d| d as usize)
+                    .eq(entry.shape.iter().copied())
+                {
+                    return Err(TierError::InvalidArgument(format!(
+                        "tensor {id:?} was registered with shape {:?}, but was rebuilt with \
+                         shape {shape:?}",
+                        entry.shape
+                    )));
+                }
+                rebuilt
+            }
             (Location::Dropped, ErasedBacking::Spill) => {
                 unreachable!("spilled tensors are kept on the host")
             }
@@ -1347,10 +1442,7 @@ impl Manager {
             }
         }
         if wanted > 0 {
-            match self.write_behind(wanted, &protect, last) {
-                Err(e) if !e.is_recoverable() => return Err(e),
-                _ => {}
-            }
+            self.write_behind(wanted, &protect, last)?;
         }
         Ok(())
     }
@@ -1471,5 +1563,117 @@ impl Manager {
         if self.stats.resident_bytes <= self.config.pressure_rearm_bytes {
             self.pressure_armed = true;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cutile::api;
+
+    const N: usize = 1024;
+    const BYTES: usize = N * size_of::<f32>();
+
+    fn tensor() -> Tensor<f32> {
+        api::full(7.0f32, &[N]).sync().unwrap()
+    }
+
+    fn made_up() -> Result<(), TierError> {
+        Err(dev(DeviceError::Internal("made up".into())))
+    }
+
+    fn prefetch_failed_events(m: &Manager) -> usize {
+        let events = m.trace().events().iter();
+        events
+            .filter(|e| e.kind == EventKind::PrefetchFailed)
+            .count()
+    }
+
+    #[test]
+    fn more_elements_than_a_reload_can_allocate_are_refused() {
+        let most = i32::MAX as usize;
+        assert!(check_element_count(most).is_ok());
+        let err = check_element_count(most + 1).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "invalid argument: data has 2147483648 elements; a tensor holds at most 2147483647"
+        );
+    }
+
+    // What a failed write-back leaves behind: cuda-async keeps the
+    // submission's owners, among them a handle on the tensor.
+    #[test]
+    fn a_tensor_still_held_by_a_copy_is_a_device_error_not_a_panic() {
+        let mut m = Manager::new(Config::new(BYTES, Policy::EvictLru));
+        let a = m.register(tensor(), Hint::Evictable).unwrap();
+        assert_eq!(m.write_back(&[a]).unwrap(), 1);
+        m.expect_accesses(&[a]).unwrap();
+        let Location::Device(held) = &m.entries[&a].location else {
+            unreachable!("just registered");
+        };
+        let held = held.clone();
+
+        let err = m.tensor_mut::<f32>(a).map(|_| ()).unwrap_err();
+        assert!(matches!(err, TierError::Device(_)), "{err}");
+        let err = m.unregister::<f32>(a).map(|_| ()).unwrap_err();
+        assert!(matches!(err, TierError::Device(_)), "{err}");
+        // Neither call changed anything.
+        assert!(m.is_resident(a));
+        assert_eq!(m.expected_accesses(), 1);
+        let s = m.stats();
+        assert_eq!((s.resident_bytes, s.host_bytes), (BYTES, BYTES));
+
+        drop(held);
+        assert!(m.tensor_mut::<f32>(a).is_ok());
+        assert!(m.unregister::<f32>(a).unwrap().is_some());
+        let s = m.stats();
+        assert_eq!((s.resident_bytes, s.host_bytes), (0, 0));
+    }
+
+    #[test]
+    fn a_best_effort_error_is_only_counted_when_the_access_succeeded() {
+        let mut m = Manager::new(Config::new(BYTES, Policy::EvictLru));
+        let a = m.register(tensor(), Hint::Evictable).unwrap();
+        assert!(m.settle_prefetch(&[a], made_up()).is_ok());
+        assert_eq!(m.stats().prefetch_failures, 1);
+        assert_eq!(prefetch_failed_events(&m), 1);
+
+        // A requested tensor is not on the device: the error is the caller's.
+        let b = m
+            .register_host(&[1.0f32; N], &[N], Hint::Evictable)
+            .unwrap();
+        let err = m.settle_prefetch(&[a, b], made_up()).unwrap_err();
+        assert!(matches!(err, TierError::Device(_)), "{err}");
+        assert_eq!(m.stats().prefetch_failures, 1);
+        assert_eq!(prefetch_failed_events(&m), 1);
+
+        // Lack of host memory can only come from write-behind.
+        let no_host = Err(TierError::HostBudgetExceeded {
+            requested_bytes: BYTES,
+            host_bytes: BYTES,
+            host_limit_bytes: BYTES,
+        });
+        assert!(m.settle_prefetch(&[a], no_host).is_ok());
+        let s = m.stats();
+        assert_eq!((s.write_behind_skipped, s.prefetch_failures), (1, 1));
+        assert_eq!(prefetch_failed_events(&m), 1);
+    }
+
+    #[test]
+    fn a_failed_prefetch_does_not_fail_the_access() {
+        let mut m = Manager::new(Config {
+            prefetch_depth: 1,
+            ..Config::new(2 * BYTES, Policy::EvictLru)
+        });
+        let a = m.register(tensor(), Hint::Evictable).unwrap();
+        let b = m.register_host(&[1.0f32], &[1], Hint::Evictable).unwrap();
+        // Four bytes are not a whole `f64`, so the load is refused.
+        m.entries.get_mut(&b).unwrap().ops = ops::<f64>();
+        m.expect_accesses(&[a, b]).unwrap();
+
+        m.ensure_resident(&[a]).unwrap();
+        assert_eq!(m.stats().prefetch_failures, 1);
+        assert_eq!(prefetch_failed_events(&m), 1);
+        assert!(!m.is_resident(b));
     }
 }
