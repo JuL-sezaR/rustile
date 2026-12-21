@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use crate::MAX_HEADER_BYTES;
+use crate::{Element, MAX_HEADER_BYTES};
 
 #[derive(Debug)]
 pub enum LoadError {
@@ -19,6 +19,13 @@ pub enum LoadError {
     /// A tensor has an element type the loader does not handle. Found before
     /// anything is registered.
     Unsupported { name: String, dtype: String },
+    /// A tensor was asked for in a type it cannot be loaded as: only F32 to
+    /// BF16 is supported. Found before anything is registered.
+    Conversion {
+        name: String,
+        from: Element,
+        to: Element,
+    },
     /// The manager refused a tensor. The tensors registered by the same call
     /// were unregistered again.
     Tier {
@@ -42,6 +49,10 @@ impl fmt::Display for LoadError {
             LoadError::Unsupported { name, dtype } => write!(
                 f,
                 "tensor {name} has element type {dtype}, which is not supported"
+            ),
+            LoadError::Conversion { name, from, to } => write!(
+                f,
+                "tensor {name} is {from:?} and cannot be loaded as {to:?}: only F32 to BF16 is supported"
             ),
             LoadError::Tier { name, source } => write!(f, "registering tensor {name}: {source}"),
         }

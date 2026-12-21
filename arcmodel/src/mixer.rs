@@ -14,8 +14,8 @@ use crate::{EPS, ModelError, attention, check_mixer_input, layer_weight, linear_
 /// compare it with the reference's.
 pub type Tap<'a> = &'a mut dyn FnMut(&str, &Tensor<f32>);
 
-/// Whether decoder layer `layer` uses full attention (layers 3, 7 and 11 of
-/// the trunk); the others use linear attention.
+/// Whether decoder layer `layer` uses full attention, as every fourth one does
+/// (3, 7, 11, 15, 19 and 23); the others use linear attention.
 pub fn is_full_attention(layer: usize) -> bool {
     layer % 4 == 3
 }
@@ -74,10 +74,10 @@ mod tests {
 
     #[test]
     fn every_fourth_layer_uses_full_attention() {
-        // `layer_types` of ARC's config.
-        let full: Vec<usize> = (0..crate::LAYERS)
+        // `layer_types` of ARC's config, repeated for the upper twelve.
+        let full: Vec<usize> = (0..crate::DEPTH)
             .filter(|&i| is_full_attention(i))
             .collect();
-        assert_eq!(full, [3, 7, 11]);
+        assert_eq!(full, [3, 7, 11, 15, 19, 23]);
     }
 }

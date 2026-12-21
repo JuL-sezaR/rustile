@@ -9,7 +9,7 @@ use cutile::api;
 use cutile::half::bf16;
 use cutile::prelude::*;
 use tiermem::{Config, Hint, Manager, Policy, TensorId, TierError};
-use weights::{Element, LoadError, load_file};
+use weights::{Element, LoadError, load_file, load_file_as};
 
 fn evictable(_: &str) -> Hint {
     Hint::Evictable
@@ -286,6 +286,111 @@ fn a_missing_file_is_an_io_error() {
     assert!(matches!(err, LoadError::Io(_)), "{err}");
 }
 
+#[test]
+fn f32_tensors_can_be_loaded_rounded_to_bf16() {
+    // Two ties (to even: down, then up), a subnormal, and what has no
+    // finite or ordered value.
+    let values = [
+        1.0f32,
+        -2.5,
+        f32::from_bits(0x3F80_8000),
+        f32::from_bits(0x3F81_8000),
+        f32::from_bits(0x0000_8001),
+        f32::NAN,
+        f32::INFINITY,
+        f32::MAX,
+    ];
+    let spec = |name, shape, values: &[f32]| Spec {
+        name,
+        dtype: "F32",
+        shape,
+        bytes: le(values, f32::to_le_bytes),
+    };
+    let file = safetensors_bytes(
+        &[
+            spec("a.round", &[2, 4], &values),
+            spec("a.kept", &[8], &values),
+            spec("empty.round", &[0], &[]),
+        ],
+        None,
+    );
+    let path = write_file("rounded", &file);
+    let mut m = Manager::new(Config::new(1 << 20, Policy::EvictLru));
+    let element = |name: &str, stored: Element| {
+        if name.ends_with(".round") {
+            Element::BF16
+        } else {
+            stored
+        }
+    };
+    let loaded = load_file_as(&mut m, &path, &evictable, &element).unwrap();
+
+    use Element::*;
+    let elements: Vec<Element> = loaded.iter().map(|t| t.element).collect();
+    assert_eq!(elements, [BF16, F32, BF16]);
+    assert_eq!(loaded[0].shape, [2, 4]);
+    assert!(loaded[2].id.is_none());
+    assert_eq!(m.stats().host_bytes, 8 * 2 + 8 * 4);
+
+    let ids = [loaded[0].id.unwrap(), loaded[1].id.unwrap()];
+    m.ensure_resident(&ids).unwrap();
+    let rounded = read_back::<bf16>(&m, ids[0]);
+    assert!(rounded[5].is_nan());
+    let bits: Vec<u16> = rounded.iter().map(|v| v.to_bits()).collect();
+    assert_eq!(bits[..5], [0x3F80, 0xC020, 0x3F80, 0x3F82, 0x0001]);
+    assert_eq!(bits[6..], [0x7F80, 0x7F80]);
+    let kept: Vec<u32> = read_back::<f32>(&m, ids[1])
+        .iter()
+        .map(|v| v.to_bits())
+        .collect();
+    assert_eq!(kept, values.map(f32::to_bits));
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn any_other_conversion_registers_nothing() {
+    use Element::*;
+    for (dtype, size, from, to) in [
+        ("F32", 4, F32, F64),
+        ("F32", 4, F32, U8),
+        ("BF16", 2, BF16, F32),
+        ("F64", 8, F64, BF16),
+        ("I64", 8, I64, BF16),
+    ] {
+        // The refused tensor comes second: the first must not be registered.
+        let file = safetensors_bytes(
+            &[
+                Spec {
+                    name: "first",
+                    dtype: "F32",
+                    shape: &[2],
+                    bytes: vec![0; 8],
+                },
+                Spec {
+                    name: "second",
+                    dtype,
+                    shape: &[2],
+                    bytes: vec![0; 2 * size],
+                },
+            ],
+            None,
+        );
+        let path = write_file("conversion", &file);
+        let mut m = Manager::new(Config::new(1 << 20, Policy::EvictLru));
+        let element = |name: &str, stored: Element| if name == "second" { to } else { stored };
+        let err = load_file_as(&mut m, &path, &evictable, &element).unwrap_err();
+        assert!(
+            matches!(&err, LoadError::Conversion { name, from: f, to: t }
+                if name == "second" && *f == from && *t == to),
+            "{from:?} to {to:?}: {err}"
+        );
+        assert!(m.snapshot().entries.is_empty());
+        // Nothing was even page-locked and then given back.
+        assert_eq!(m.stats().pin_time, std::time::Duration::ZERO);
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
 // `arc::load` on small files with ARC's names.
 
 /// A directory laid out like ARC's release, holding `model`, `upper` and
@@ -330,6 +435,59 @@ fn arc_layers_are_found_by_their_full_prefix() {
     assert_eq!(hints[&arc.layer(1)[0]], Hint::Hot);
     assert_eq!(hints[&arc.embedding().expect("table")], Hint::Evictable);
     assert_eq!(hints[&arc.layer(12)[0]], Hint::Evictable);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn arc_load_rounds_the_upper_layers_but_not_their_rates_and_mixer_norms() {
+    // 1.1 is not a BF16 value: a rounded tensor shows it.
+    let file = |names: &[&str]| {
+        let specs: Vec<Spec> = names
+            .iter()
+            .map(|&name| Spec {
+                name,
+                dtype: "F32",
+                shape: &[2],
+                bytes: le(&[1.1f32; 2], f32::to_le_bytes),
+            })
+            .collect();
+        safetensors_bytes(&specs, None)
+    };
+    let kept = [
+        "layers.12.linear_attn.A_log",
+        "layers.12.linear_attn.norm.weight",
+    ];
+    let rounded = [
+        "layers.12.input_layernorm.weight",
+        "layers.12.linear_attn.out_proj.weight",
+        "layers.15.self_attn.q_norm.weight",
+    ];
+    let model = file(&[
+        "model.language_model.layers.0.linear_attn.out_proj.weight",
+        weights::arc::EMBEDDING,
+    ]);
+    let upper = file(&[kept.as_slice(), &rounded].concat());
+    let pointer = file(&["q.weight"]);
+    let dir = arc_dir("rounding", &model, &upper, &pointer);
+    let mut m = Manager::new(Config::new(1 << 20, Policy::EvictLru));
+    let arc = weights::arc::load(&mut m, &dir).unwrap();
+
+    for t in arc.model.iter().chain(&arc.pointer) {
+        assert_eq!(t.element, Element::F32, "{}", t.name);
+    }
+    for name in kept {
+        let t = arc.find(weights::arc::UPPER, name).unwrap();
+        assert_eq!(t.element, Element::F32, "{name}");
+        m.ensure_resident(&[t.id.unwrap()]).unwrap();
+        assert_eq!(read_back::<f32>(&m, t.id.unwrap()), [1.1, 1.1], "{name}");
+    }
+    for name in rounded {
+        let t = arc.find(weights::arc::UPPER, name).unwrap();
+        assert_eq!(t.element, Element::BF16, "{name}");
+        m.ensure_resident(&[t.id.unwrap()]).unwrap();
+        let got = read_back::<bf16>(&m, t.id.unwrap());
+        assert_eq!(got, [bf16::from_bits(0x3F8D); 2], "{name}");
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }
 

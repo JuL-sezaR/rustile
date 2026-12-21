@@ -14,7 +14,8 @@ mod common;
 
 use arcmodel::rope::cos_sin;
 use arcmodel::{
-    EPS, HIDDEN, LAYERS, MAX_TOKENS, ModelError, embed, layer, mixer, mixer_tapped, mlp, trunk,
+    EPS, Embedding, HIDDEN, LAYERS, MAX_TOKENS, ModelError, embed, layer, mixer, mixer_tapped, mlp,
+    trunk, trunk_with,
 };
 use common::{EVERYTHING, IDS, Reference, compare, host, ids_repeated, load_arc};
 use cutile::half::bf16;
@@ -238,6 +239,54 @@ fn a_tight_budget_gives_the_same_bits_as_room_for_everything() {
 #[ignore = "needs ARC 1.0's files; set ARC_DIR"]
 fn a_tight_budget_gives_the_same_bits_at_512_tokens() {
     check_tight_budget(&ids_repeated(512));
+}
+
+/// A budget above the largest layer (41.1 MiB) and far below the embedding
+/// table (485 MiB).
+const HOST_ROWS_BUDGET: usize = 64 << 20;
+
+#[test]
+#[ignore = "needs ARC 1.0's files; set ARC_DIR"]
+fn host_rows_give_the_bits_of_the_device_table_and_never_make_it_resident() {
+    for ids in [IDS.to_vec(), ids_repeated(321)] {
+        let (mut roomy, arc) = load_arc(EVERYTHING);
+        let want = bits(&host(&trunk(&mut roomy, &arc, &ids).expect("trunk")));
+        drop(roomy);
+
+        let (mut m, arc) = load_arc(HOST_ROWS_BUDGET);
+        let table = arc.embedding().expect("the table");
+        // Twice: the second request must not find the table either.
+        for request in 1..=2 {
+            let out = trunk_with(&mut m, &arc, &ids, Embedding::HostRows).expect("trunk_with");
+            assert!(
+                bits(&host(&out)) == want,
+                "{} tokens, request {request}: differs from the device table",
+                ids.len()
+            );
+            assert!(!m.is_resident(table), "the table was made resident");
+            assert_eq!(m.expected_accesses(), 0, "a pass left its plan");
+        }
+        let peak = m.stats().peak_resident_bytes;
+        println!("{} tokens: peak resident {peak} bytes", ids.len());
+        assert!(peak <= HOST_ROWS_BUDGET, "{peak}");
+    }
+}
+
+#[test]
+#[ignore = "needs ARC 1.0's files; set ARC_DIR"]
+fn host_rows_without_a_host_copy_is_an_error_not_a_fallback() {
+    let (mut m, arc) = load_arc(EVERYTHING);
+    let table = arc.embedding().expect("the table");
+    // Writing to the table drops its host copy.
+    m.ensure_resident(&[table]).unwrap();
+    m.tensor_mut::<bf16>(table).unwrap();
+    match trunk_with(&mut m, &arc, &IDS, Embedding::HostRows) {
+        Err(ModelError::Input(why)) => assert!(why.contains("Embedding::Device"), "{why}"),
+        other => panic!("expected ModelError::Input, got {:?}", other.map(|_| ())),
+    }
+    assert_eq!(m.expected_accesses(), 0);
+    // The device way still works.
+    trunk_with(&mut m, &arc, &IDS, Embedding::Device).expect("device");
 }
 
 #[test]

@@ -42,10 +42,27 @@ fn device_bytes(m: &Manager, t: &LoadedTensor) -> Vec<u8> {
     }
 }
 
+/// The F32 values in `bytes` as BF16's bytes, rounded to nearest with ties to
+/// even by integer arithmetic, so that it shares nothing with the loader. Says
+/// nothing about NaN. The reference script checks `torch`'s rounding of every
+/// rounded upper weight against the same formula.
+fn round_to_bf16(bytes: &[u8]) -> Vec<u8> {
+    let (values, rest) = bytes.as_chunks::<4>();
+    assert!(rest.is_empty());
+    values
+        .iter()
+        .flat_map(|&v| {
+            let x = u32::from_le_bytes(v);
+            let rounded = x.wrapping_add(0x7FFF + ((x >> 16) & 1)) >> 16;
+            (rounded as u16).to_le_bytes()
+        })
+        .collect()
+}
+
 /// Reads tensors' bytes straight from the file, by name.
 struct FileBytes {
     file: File,
-    spans: HashMap<String, (u64, usize)>,
+    spans: HashMap<String, (Element, u64, usize)>,
 }
 
 impl FileBytes {
@@ -55,13 +72,18 @@ impl FileBytes {
         let spans = read_header(&mut file, len)
             .unwrap()
             .into_iter()
-            .map(|t| (t.name, (t.start, t.bytes)))
+            .map(|t| (t.name, (t.element, t.start, t.bytes)))
             .collect();
         FileBytes { file, spans }
     }
 
+    /// The element type the file holds `name` as.
+    fn element(&self, name: &str) -> Element {
+        self.spans[name].0
+    }
+
     fn read(&mut self, name: &str) -> Vec<u8> {
-        let (start, bytes) = self.spans[name];
+        let (_, start, bytes) = self.spans[name];
         self.file.seek(SeekFrom::Start(start)).unwrap();
         let mut out = vec![0u8; bytes];
         self.file.read_exact(&mut out).unwrap();
@@ -69,12 +91,16 @@ impl FileBytes {
     }
 }
 
-/// Makes `group` resident, then checks each of its tensors byte for byte.
+/// Makes `group` resident, then checks each of its tensors byte for byte: the
+/// file's bytes, rounded first if the tensor was loaded as BF16 from F32.
 fn check_group(m: &mut Manager, file: &mut FileBytes, group: &[&LoadedTensor]) {
     let ids: Vec<TensorId> = group.iter().map(|t| t.id.unwrap()).collect();
     m.ensure_resident(&ids).unwrap();
     for t in group {
-        let want = file.read(&t.name);
+        let mut want = file.read(&t.name);
+        if (file.element(&t.name), t.element) == (Element::F32, Element::BF16) {
+            want = round_to_bf16(&want);
+        }
         let got = device_bytes(m, t);
         assert_eq!(got.len(), want.len(), "{}: length", t.name);
         if let Some(i) = got.iter().zip(&want).position(|(a, b)| a != b) {
@@ -129,14 +155,41 @@ fn arc_weights_round_trip_under_a_budget() {
         arc.find(POINTER, "log_scale").unwrap().shape,
         [] as [usize; 0]
     );
+    // The upper layers are BF16, all but their linear attention rates and
+    // mixer norms; the pointer stays F32.
+    let f32_upper: Vec<&LoadedTensor> = arc
+        .upper
+        .iter()
+        .filter(|t| t.element == Element::F32)
+        .collect();
+    assert_eq!(f32_upper.len(), 18);
+    assert!(f32_upper.iter().all(|t| {
+        t.name.ends_with("linear_attn.A_log") || t.name.ends_with("linear_attn.norm.weight")
+    }));
+    assert_eq!(
+        arc.upper
+            .iter()
+            .filter(|t| t.element == Element::BF16)
+            .count(),
+        141
+    );
+    assert!(arc.pointer.iter().all(|t| t.element == Element::F32));
+    let bytes = |tensors: &[&LoadedTensor]| -> usize {
+        tensors
+            .iter()
+            .map(|t| t.shape.iter().product::<usize>() * t.element.size())
+            .sum()
+    };
+    assert_eq!(bytes(&f32_upper), 5_184);
+    assert_eq!(bytes(&arc.upper.iter().collect::<Vec<_>>()), 498_114_912);
     for i in 0..24 {
         let want = if i % 4 == 3 { 11 } else { 14 };
         assert_eq!(arc.layer(i).len(), want, "layer {i}");
     }
     let s = m.stats();
     assert_eq!(s.resident_bytes, 0);
-    assert_eq!(s.spilled_bytes, 2_290_897_572);
-    assert_eq!(s.host_bytes, 2_290_897_572);
+    assert_eq!(s.spilled_bytes, 1_792_787_844);
+    assert_eq!(s.host_bytes, 1_792_787_844);
     let hot: Vec<_> = m
         .snapshot()
         .entries
@@ -187,7 +240,7 @@ fn arc_weights_round_trip_under_a_budget() {
     assert_eq!(s.bytes_to_host, 0, "every eviction reused the host copy");
     // Every registered tensor was copied to the device exactly once.
     assert_eq!(s.reloads, 581);
-    assert_eq!(s.bytes_to_device, 2_290_897_572);
+    assert_eq!(s.bytes_to_device, 1_792_787_844);
     assert!(s.peak_resident_bytes <= BUDGET, "{}", s.peak_resident_bytes);
     println!("pinned_bytes        {}", s.pinned_bytes);
     println!("pin_time            {:?}", s.pin_time);
