@@ -434,6 +434,11 @@ input[type="range"]::-moz-range-thumb { inline-size: 1.25rem; block-size: 1.5rem
 .not-shown { margin-top: var(--s-300); padding: var(--s-400) var(--s-300); background: var(--bg); color: var(--fg); }
 .not-shown .h3 { color: var(--accent); font-size: clamp(var(--t-4xl), 1rem + 2.4vw, var(--t-5xl)); line-height: 1; }
 .not-shown ::selection { background: var(--rust-hot); color: var(--formwork); }
+
+/* Text sitting on rust-hot needs the reverse highlight, or a selection cannot be seen. */
+.result-head::selection, .result-head ::selection,
+.btn--primary::selection, .btn--primary ::selection,
+.step::selection { background: var(--formwork); color: var(--concrete); }
 .not-shown .ticks li { font-size: var(--t-base); max-width: 40ch; }
 @media (min-width: 64rem) { .not-shown .ticks { grid-template-columns: repeat(3, 1fr); gap: var(--s-400); } }
 
@@ -455,7 +460,7 @@ input[type="range"]::-moz-range-thumb { inline-size: 1.25rem; block-size: 1.5rem
 .limits > * { grid-column: auto; }
 @media (min-width: 64rem) {
   .limits { grid-template-columns: repeat(12, minmax(0, 1fr)); column-gap: var(--s-300); }
-  .limits > .title { grid-column: 1 / 6; }
+  .limits > h3 { grid-column: 1 / 6; }
   .limits > .ticks, .limits > .fine { grid-column: 7 / 13; }
 }
 
