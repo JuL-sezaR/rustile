@@ -1,0 +1,40 @@
+What: output of questionbench, one process (run 2).
+When: 2026-12-24 01:02, commit e636548.
+Command: cargo run --release -q -p arcmodel --example questionbench -- --embedding host-rows --tokens 512
+GPU: NVIDIA GeForce RTX 5080 Laptop GPU, 621.47, 2701 MiB (memory in use before the run), WSL2.
+The program's own "GPU / Date / Commit" line below is a placeholder.
+
+SCOPE: whole question path (embedding rows read on the host, layers 0-23, norm, pointer)
+- Timed: one `arcmodel::question_with` call per request: the embedding rows read from the table's copy in host memory and uploaded (inside the time; the 485 MiB table is never in the budget), layers 0 to 23, the final norm and the pointer head (about 952 MiB of weights), on 512 token ids (the tests' 23, repeated) as a choice question with 3 options. The upload of the ids and the option offsets, the read-back of the pointer's results, and the dot products and softmax on the host are inside the time. Every kernel is waited for, so the timer stops when the call returns.
+- Not timed: loading and page-locking the weights, compiling the kernels, the 3 warmup requests, and comparing the answers (3 logits, then 3 probabilities, bit for bit).
+- Each configuration is a new manager: 3 warmup requests, then 20 timed ones in the same manager.
+- `arcmodel::question_with` declares its own order of accesses, without the table, and clears it on entry and on exit, so the order is not declared across requests. 1024 MiB holds everything, 480 MiB is about half of it and 240 MiB about a quarter.
+- Reloads, MiB moved and prefetches are per timed request. Stall is the sum of the durations of the `Reload` events per request: for a prefetched tensor, only what was left of the wait. Peak resident is over the whole run.
+- Evicting and Starting prefetches are the sums of the durations of the `Evict` and `Prefetch` events per request, measured on the host like the stall: the time spent evicting tensors once chosen, with any wait for a copy that an eviction needed, and the time spent starting the prefetches' copies. Neither is part of the stall, and in these runs the three never overlap, so they can be added. What is still left over is not in any column: for example the manager's own work outside those events (choosing what to evict and what to prefetch), and kernels slowed down by a copy.
+- Hidden = (lookahead - prefetch) / (lookahead - fits) from the medians, the measure of "Overhead hidden" in the README; "none" below 10%.
+- This is the whole question path, not the whole model: the signal heads, the routing heads and the vision tower do not run. Do not set these numbers beside `trunkbench`'s, which are of the trunk alone.
+[question] 1024 MiB, fits
+[question] 480 MiB, LRU
+[question] 480 MiB, lookahead
+[question] 480 MiB, lookahead, prefetch 14
+[question] 480 MiB, lookahead, prefetch 28
+[question] 240 MiB, LRU
+[question] 240 MiB, lookahead
+[question] 240 MiB, lookahead, prefetch 14
+[question] 240 MiB, lookahead, prefetch 28
+
+GPU: (fill in)   Date: (fill in)   Commit: (fill in)   Flags: --tokens 512 --runs 20 --warmup 3
+
+| Budget (MiB) | Configuration | Per request, ms: median (min to max) | Reloads | To device (MiB) | To host (MiB) | Prefetches (cancelled) | Stall (ms) | Hidden | Peak resident (MiB) | Evicting (ms) | Starting prefetches (ms) |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1024 | fits | 371.0 (358.2 to 405.4) | 0 | 0.0 | 0.0 | 0 (0) | 0.0 | — | 952 | 0.0 | 0.0 |
+| 480 | LRU | 401.1 (387.0 to 423.0) | 176 | 518.2 | 0.0 | 0 (0) | 29.9 | — | 479 | 0.4 | 0.0 |
+| 480 | lookahead | 395.2 (383.4 to 413.9) | 175 | 518.2 | 0.0 | 0 (0) | 29.8 | — | 479 | 0.4 | 0.0 |
+| 480 | lookahead, prefetch 14 | 366.9 (362.4 to 376.4) | 189 | 559.3 | 0.0 | 175 (0) | 2.6 | 117% | 479 | 0.4 | 6.3 |
+| 480 | lookahead, prefetch 28 | 364.9 (359.6 to 411.0) | 203 | 600.4 | 0.0 | 189 (0) | 2.6 | 125% | 479 | 0.5 | 7.5 |
+| 240 | LRU | 422.6 (402.2 to 482.7) | 322 | 952.1 | 0.0 | 0 (0) | 51.0 | — | 239 | 0.9 | 0.0 |
+| 240 | lookahead | 399.5 (389.7 to 425.3) | 256 | 758.7 | 0.0 | 0 (0) | 39.9 | — | 239 | 0.6 | 0.0 |
+| 240 | lookahead, prefetch 14 | 405.0 (385.0 to 431.4) | 276 | 805.8 | 0.0 | 262 (0) | 2.8 | none | 239 | 0.6 | 10.9 |
+| 240 | lookahead, prefetch 28 | 417.1 (393.2 to 443.4) | 290 | 847.0 | 0.0 | 276 (0) | 3.0 | none | 239 | 0.7 | 12.0 |
+
+Every timed request had the bits of the run that fits (20 requests per configuration).
