@@ -323,10 +323,11 @@ pub fn notes(
          left of the wait. Peak resident is over the whole run.\n\
          - Evicting and Starting prefetches are the sums of the durations of the `Evict` and \
          `Prefetch` events per request, measured on the host like the stall: the time spent \
-         evicting tensors, with any wait for a copy that an eviction needed, and the time spent \
-         starting the prefetches' copies. Neither is part of the stall, and in these runs the \
-         three never overlap, so they can be added. What is still left over (kernels slowed \
-         down by a copy, for example) is not in any column.\n\
+         evicting tensors once chosen, with any wait for a copy that an eviction needed, and the \
+         time spent starting the prefetches' copies. Neither is part of the stall, and in these \
+         runs the three never overlap, so they can be added. What is still left over is not in \
+         any column: for example the manager's own work outside those events (choosing what to \
+         evict and what to prefetch), and kernels slowed down by a copy.\n\
          - Hidden = (lookahead - prefetch) / (lookahead - fits) from the medians, the measure of \
          \"Overhead hidden\" in the README; \"none\" below 10%.\n\
          - {scope}",
@@ -495,7 +496,9 @@ pub fn stall(events: &[Event]) -> Duration {
 /// The sum of the durations of the `Evict` events: the time on the host that
 /// evictions took, any copy to the host that one waited for included. An
 /// evicted tensor whose prefetch was cancelled waits for that prefetch's copy
-/// inside its `Evict` event too.
+/// inside its `Evict` event too. Choosing the victim happens before the
+/// event's clock starts, and planning the prefetches is in no event, so neither
+/// is in any of the three.
 ///
 /// Room is made before the clock of a `Reload` or `Prefetch` event starts, so
 /// this time is in neither [`stall`] nor [`starting`]. That holds for a
