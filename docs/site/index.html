@@ -357,7 +357,7 @@
             </tbody>
           </table>
         </div>
-        <p class="fine">RTX 5080 Laptop, WSL2, <span class="nb">2026-12-24</span>, 3 processes, 64 tokens. <a href="https://github.com/JuL-sezaR/rustile#arcs-trunk-under-a-budget-trunk-only">Full numbers in the README</a>.</p>
+        <p class="fine">RTX 5080 Laptop, WSL2, <span class="nb">2026-12-24</span>, medians of 3 processes, 64 tokens. <a href="https://github.com/JuL-sezaR/rustile#arcs-trunk-under-a-budget-trunk-only">Full numbers in the README</a>.</p>
       </figure>
 
       <figure class="result plate--dark">
@@ -385,7 +385,7 @@
             </tbody>
           </table>
         </div>
-        <p class="fine">RTX 5080 Laptop, WSL2, <span class="nb">2026-12-24</span>, 3 processes, 64 tokens. <a href="https://github.com/JuL-sezaR/rustile#trunkbench---series-trunk---embedding-host-rows">Full numbers and ranges in the README</a>.</p>
+        <p class="fine">RTX 5080 Laptop, WSL2, <span class="nb">2026-12-24</span>, medians of 3 processes, 64 tokens. <a href="https://github.com/JuL-sezaR/rustile#trunkbench---series-trunk---embedding-host-rows">Full numbers and ranges in the README</a>.</p>
       </figure>
 
       <figure class="result plate--dark">
@@ -413,7 +413,7 @@
             </tbody>
           </table>
         </div>
-        <p class="fine">RTX 5080 Laptop, WSL2, <span class="nb">2026-12-24</span>, 3 processes, 64 tokens. <a href="https://github.com/JuL-sezaR/rustile#arcs-question-path-under-a-budget-whole-question-path">Full numbers and ranges in the README</a>.</p>
+        <p class="fine">RTX 5080 Laptop, WSL2, <span class="nb">2026-12-24</span>, medians of 3 processes, 64 tokens. <a href="https://github.com/JuL-sezaR/rustile#arcs-question-path-under-a-budget-whole-question-path">Full numbers and ranges in the README</a>.</p>
       </figure>
 
       <figure class="result plate--dark">
@@ -441,15 +441,15 @@
             </tbody>
           </table>
         </div>
-        <p class="fine">RTX 5080 Laptop, WSL2, <span class="nb">2026-12-24</span>, 3 processes, 64 tokens. <a href="https://github.com/JuL-sezaR/rustile#questionbench---embedding-host-rows">Full numbers and ranges in the README</a>.</p>
+        <p class="fine">RTX 5080 Laptop, WSL2, <span class="nb">2026-12-24</span>, medians of 3 processes, 64 tokens. <a href="https://github.com/JuL-sezaR/rustile#questionbench---embedding-host-rows">Full numbers and ranges in the README</a>.</p>
       </figure>
 
       <div class="findings">
         <h3 class="h2">What the tables show</h3>
         <ul>
           <li><h4 class="h3">Same bits, every time</h4><p>Evicting changed no answer, in any row of any table.</p></li>
-          <li><h4 class="h3">Waiting is the cost</h4><p>At 768 MiB a question takes 150 to 170 ms instead of 98 to 111. About 53 ms of that is waiting on copies.</p></li>
-          <li><h4 class="h3">Prefetch cuts the wait</h4><p>From about 53 ms to 18 ms at 768 MiB, and to about 2 ms with the rows read on the host. It wins back only part of the cost.</p></li>
+          <li><h4 class="h3">Waiting is the cost</h4><p>Without prefetch, a question at 768 MiB takes 150 to 170 ms instead of 98 to 111. About 53 ms of that is waiting on copies.</p></li>
+          <li><h4 class="h3">Prefetch cuts the wait</h4><p>At 768 MiB a question waits 18 ms instead of about 53. With the rows read on the host, about 2 ms of waiting is left. Prefetch wins back only part of the lost time.</p></li>
           <li><h4 class="h3">A quarter budget runs</h4><p>With the embedding table on the host, the question path runs in 240 MiB and the trunk in 120 MiB.</p></li>
           <li><h4 class="h3">512 tokens, same wait</h4><p>The wait for copies is about what it is at 64, and the request is two to four times as long. Some question runs there wait less with prefetch but finish no clearly sooner. Why is not known.</p></li>
         </ul>
