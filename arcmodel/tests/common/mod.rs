@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use cutile::api;
 use cutile::prelude::*;
-use tiermem::{Config, Manager, Policy};
+use tiermem::{Config, EventKind, Manager, Policy, TensorId};
 use weights::arc::{self, ArcWeights};
 use weights::{Element, HeaderTensor, read_header};
 
@@ -39,10 +39,63 @@ fn env_path(name: &str, what: &str) -> PathBuf {
 }
 
 pub fn load_arc(budget: usize) -> (Manager, ArcWeights) {
+    load_arc_with(Config::new(budget, Policy::EvictLookahead))
+}
+
+/// ARC's weights in a new manager with `config`: every one on the host,
+/// nothing on the device.
+pub fn load_arc_with(config: Config) -> (Manager, ArcWeights) {
     let dir = env_path("ARC_DIR", "the directory holding ARC 1.0's files");
-    let mut m = Manager::new(Config::new(budget, Policy::EvictLookahead));
+    let mut m = Manager::new(config);
     let arc = arc::load(&mut m, &dir).expect("load ARC");
     (m, arc)
+}
+
+/// A prefetch depth of two layers: a layer has at most 14 tensors, so every
+/// tensor of a pass comes into the window before the pass asks for it.
+pub const PREFETCH_DEPTH: usize = 28;
+
+/// Checks a pass's trace against `order`, the order it should have declared its
+/// weights in. The pass must be the only one `m` has run, with room for all of
+/// it and a depth of [`PREFETCH_DEPTH`]. Its first stage, `order[..first_stage]`,
+/// is asked for before anything can be prefetched; every later tensor has to be
+/// prefetched once, in order, and nothing else may be brought to the device.
+pub fn assert_plan_followed(m: &Manager, order: &[TensorId], first_stage: usize) {
+    let trace = m.trace();
+    assert_eq!(trace.dropped(), 0, "the trace is incomplete");
+    let prefetched: Vec<TensorId> = trace
+        .events()
+        .iter()
+        .filter(|e| e.kind == EventKind::Prefetch)
+        .map(|e| e.id.expect("a prefetch names its tensor"))
+        .collect();
+    let later = &order[first_stage..];
+    for (n, (got, want)) in prefetched.iter().zip(later).enumerate() {
+        assert_eq!(
+            got,
+            want,
+            "prefetch {n} is not the tensor at position {} of the order",
+            first_stage + n
+        );
+    }
+    assert_eq!(prefetched.len(), later.len(), "number of prefetches");
+
+    let mut declared = order[..first_stage].to_vec();
+    for event in trace.events() {
+        match event.kind {
+            EventKind::Prefetch => declared.extend(event.id),
+            EventKind::Reload => {
+                let id = event.id.expect("a reload names its tensor");
+                assert!(
+                    declared.contains(&id),
+                    "{id:?} was reloaded with no prefetch before it (position in the order: {:?})",
+                    order.iter().position(|&o| o == id)
+                );
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(m.stats().prefetches_cancelled, 0, "cancelled prefetches");
 }
 
 pub struct Reference {

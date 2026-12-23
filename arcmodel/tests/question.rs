@@ -14,9 +14,11 @@ mod common;
 use arcmodel::{
     Answer, DEPTH, Embedding, LAYERS, Question, QuestionKind, embed, layer, question, question_with,
 };
-use common::{EVERYTHING, Reference, load_arc};
-use tiermem::Manager;
-use weights::arc::ArcWeights;
+use common::{
+    EVERYTHING, PREFETCH_DEPTH, Reference, assert_plan_followed, load_arc, load_arc_with,
+};
+use tiermem::{Config, Manager, Policy, TensorId};
+use weights::arc::{ArcWeights, MODEL, NORM, POINTER};
 
 /// The row of the reference whose upper layers are saved.
 const ROW: &str = "row1";
@@ -275,4 +277,25 @@ fn host_rows_give_the_bits_of_the_device_table_for_a_question() {
     let peak = m.stats().peak_resident_bytes;
     println!("peak resident {peak} bytes");
     assert!(peak <= budget, "{peak}");
+}
+
+#[test]
+#[ignore = "needs ARC 1.0's files and the question reference; set ARC_DIR and ARC_QUESTION"]
+fn the_question_prefetches_its_weights_in_the_order_it_uses_them() {
+    let rows = rows(&mut reference());
+    let (mut m, arc) = load_arc_with(Config {
+        prefetch_depth: PREFETCH_DEPTH,
+        ..Config::new(EVERYTHING, Policy::EvictLookahead)
+    });
+    ask(&mut m, &arc, &rows[1]);
+    let named = |file: &str, name: &str| -> TensorId {
+        arc.find(file, name)
+            .and_then(|t| t.id)
+            .unwrap_or_else(|| panic!("no tensor {name}"))
+    };
+    let mut order = vec![arc.embedding().expect("the table")];
+    order.extend((0..DEPTH).flat_map(|i| arc.layer(i)));
+    order.push(named(MODEL, NORM));
+    order.extend(["q.weight", "k.weight", "log_scale"].map(|name| named(POINTER, name)));
+    assert_plan_followed(&m, &order, 1);
 }
