@@ -15,7 +15,7 @@ this file cannot go out of date.
   tower, routing heads).
 - [x] `index.html` Limitations, "Tensors move whole ...": now says it is true for
   `Embedding::Device`, and that `Embedding::HostRows` is checked bit for bit and timed
-  in one process on the question path only (the old "not timed" is no longer true).
+  in one process each on the question path and, since 2026-12-23, the trunk.
 - [x] `index.html` crate line for `arcmodel`: trunk, signal heads and question head.
 - [x] `index.html` timeline item "the rest of ARC, then its benchmark": split in two,
   "ARC's signal heads and question head" (Done, with the README's checked numbers and
@@ -43,8 +43,7 @@ moves whole" lines; those are fixed (commit `9c593b9`).
   beside the second.
 - [x] The README's rule holds on the page: hardware, date and source under each table;
   nothing claims host-rows is faster or slower than device.
-- [ ] No trunk host-rows table: that run was never done (the command was mistyped).
-  Run `trunkbench --series trunk --embedding host-rows`, then add a fourth table.
+- [x] Trunk host-rows run done on 2026-12-23 and added as a fourth table (one process).
 - [x] Redesigned after review: each table is a dark slab with a bar per row (rust-hot is
   time waiting on copies), findings as large headlines, shorter Milestone 2 copy. Checked
   in headless Edge at desktop width and in a 390 px frame.
