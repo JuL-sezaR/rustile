@@ -1,5 +1,18 @@
 # Milestone 2 feasibility: ARC 1.0 through tiermem
 
+**Note, 2026-12-24: how it ended.** ARC 1.0's text path runs through tiermem,
+on cuTile kernels written for it. The report below is kept as it was written.
+
+- Done: the [trunk and signal heads](../README.md#running-arc-10s-trunk) and the
+  [question head](../README.md#the-question-head), from token ids, 1 to 512
+  tokens. Timed under a budget: the
+  [trunk](../README.md#arcs-trunk-under-a-budget-trunk-only), the
+  [question path](../README.md#arcs-question-path-under-a-budget-whole-question-path)
+  and both with the [embedding rows read on the host](../README.md#embedding-rows-read-on-the-host).
+- Not done: the vision tower, the routing heads, a tokenizer, sequences over 512
+  tokens ([#34](https://github.com/JuL-sezaR/rustile/issues/34)), batching and a
+  KV cache. See [Limitations](../README.md#limitations).
+
 Written 2026-11-12, as step a of Milestone 2 ("a real model through
 tiermem"). It is a findings report, not a result: nothing here was run
 through tiermem. What is implemented and measured is in the
