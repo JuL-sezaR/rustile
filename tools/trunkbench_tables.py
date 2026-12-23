@@ -9,8 +9,8 @@ given as the lowest to the highest value over the processes; the counters
 (reloads, MiB moved, prefetches, peak resident) were the same in every
 process and the script says so if they were not. A row has 12 cells, or 10
 in outputs saved before the eviction and prefetch times were added; those two
-are given over the processes that have them, "—" if none does. Standard
-library only.
+are given over the processes that have them, "—" if none does, and the script
+says how many those are if not all of them do. Standard library only.
 """
 import sys
 
@@ -46,7 +46,11 @@ def span(values, fmt):
 def main(series, paths):
     runs = [parse(p) for p in paths]
     assert all(len(r) == len(runs[0]) for r in runs), "the files have different tables"
-    print(f"series {series}, {len(runs)} processes: {', '.join(paths)}\n")
+    print(f"series {series}, {len(runs)} processes: {', '.join(paths)}")
+    have = sum(any(len(c) > OLD_COLUMNS for c in r) for r in runs)
+    if 0 < have < len(runs):
+        print(f"Evicting and Starting prefetches are from {have} of the {len(runs)} processes.")
+    print()
     print("| Budget (MiB) | Configuration | Median per request (ms), over the processes | Reloads | To device (MiB) | Prefetches (cancelled) | Stall (ms) | Hidden (share of the overhead), over the processes | Peak resident (MiB) | Evicting (ms) | Starting prefetches (ms) |")
     print("|---|---|---|---|---|---|---|---|---|---|---|")
     for i, first in enumerate(runs[0]):
