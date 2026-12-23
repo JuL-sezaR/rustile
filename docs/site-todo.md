@@ -22,9 +22,9 @@ this file cannot go out of date.
   the two things not established) and "ARC under a budget, timed" (state "Timed in
   part", with what is not done).
 - [x] `PRODUCT.md` lines 36 and 41: updated against the README.
-- [ ] `index.html` heading "Milestone 1 is done. Milestone 2 is under way.": change only
-  when you decide Milestone 2 is finished. The benchmarks have been run and their
-  numbers are in the README and on the page, so what is left is your decision.
+- [x] `index.html` heading: now "Milestones 1 and 2 are done." (2026-12-24). The four
+  tables took that day's 64-token numbers (3 processes), and a finding on 512 tokens
+  was added.
 
 Also changed, not on the list: the timeline item "ARC's shared trunk runs on managed
 weights" said "one 23 token input; not timed" and "matches transformers". It now
@@ -48,8 +48,7 @@ moves whole" lines; those are fixed (commit `9c593b9`).
   time waiting on copies), findings as large headlines, shorter Milestone 2 copy. Checked
   in headless Edge at desktop width and in a 390 px frame.
 - [ ] Left out of the page on purpose, all still in the README: the "Hidden" column, the
-  prefetch depth 28 rows (no better than 14), the per-row ranges of the question runs,
-  the 2026-12-22 trunk re-run and the `layers` series.
+  prefetch depth 28 rows, the 512-token tables and the `layers` series.
 - [ ] The links under the tables point at README headings that exist on `main` only
   after `arc-host-embedding` is merged. Check them once it is.
 
