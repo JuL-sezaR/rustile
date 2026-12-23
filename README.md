@@ -1394,6 +1394,46 @@ runs that fit differ (95.4 ms against 88.6) but their ranges overlap (89.1 to
 The "hidden" shares (44% to 54%) come from medians that differ by a few
 milliseconds in one process and are not a reliable figure.
 
+#### `trunkbench --series trunk --embedding host-rows`
+
+**Scope: the trunk alone, with the embedding rows read on the host.** Its working
+set is 475 MiB (the table is not in it), so its budgets are 512, 240 and 120 MiB.
+64 tokens, 3 warmup and 20 timed requests per configuration. RTX 5080 Laptop,
+WSL2, 2026-12-23, commit `19b4f15`, run by the user in one process; other
+programs' use of the GPU was not checked. Raw output:
+[docs/benchmarks/2026-12-23-trunkbench-trunk-host-rows-run1.txt](docs/benchmarks/2026-12-23-trunkbench-trunk-host-rows-run1.txt).
+
+| Budget (MiB) | Configuration | Per request, ms: median (min to max) | Reloads | To device (MiB) | Prefetches (cancelled) | Stall (ms) | Hidden | Peak resident (MiB) |
+|---|---|---|---|---|---|---|---|---|
+| 512 | fits | 39.6 (35.4 to 42.7) | 0 | 0.0 | 0 (0) | 0.0 | — | 475 |
+| 240 | LRU | 62.4 (58.9 to 66.9) | 160 | 475.0 | 0 (0) | 21.6 | — | 239 |
+| 240 | lookahead | 56.6 (49.0 to 60.2) | 94 | 282.6 | 0 (0) | 13.8 | — | 239 |
+| 240 | lookahead, prefetch 14 | 51.3 (47.7 to 54.4) | 108 | 323.7 | 94 (0) | 2.1 | 31% | 239 |
+| 240 | lookahead, prefetch 28 | 51.1 (48.0 to 54.3) | 122 | 364.8 | 108 (0) | 2.1 | 32% | 239 |
+| 120 | LRU | 67.8 (62.6 to 71.1) | 160 | 475.0 | 0 (0) | 23.2 | — | 119 |
+| 120 | lookahead | 63.0 (56.1 to 67.6) | 133 | 399.8 | 0 (0) | 19.1 | — | 119 |
+| 120 | lookahead, prefetch 14 | 50.1 (48.2 to 54.9) | 147 | 440.9 | 133 (0) | 2.0 | 55% | 119 |
+| 120 | lookahead, prefetch 28 | 51.1 (48.6 to 55.2) | 152 | 474.9 | 138 (0) | 2.0 | 51% | 119 |
+
+Every timed output had the bits of the run that fits. Nothing was copied to the
+host.
+
+What this shows, from one process:
+
+- **With prefetch the stall is about 2 ms**, from 13.8 ms (lookahead) at 240 MiB
+  and 19.1 ms at 120. The `trunk` run with the table in the budget kept 17.7 to
+  18.8 ms with prefetch (2026-12-22), which fits the 485 MiB table's copy being
+  most of that remainder. The budgets and working sets differ, so it is not
+  isolated.
+- **A 120 MiB budget runs**, about a quarter of the 475 MiB.
+- **Lookahead reloads fewer tensors than LRU** (94 against 160 at 240 MiB, 133
+  against 160 at 120), with the order declared only inside each call. The time
+  ranges overlap.
+
+What this does not show: that `host-rows` is faster or slower than `device`. The
+weights in the budget differ, and each side here is one process or from another
+day.
+
 ## Limitations
 
 - The budget is the manager's own accounting, not the driver's free-memory
@@ -1420,8 +1460,7 @@ milliseconds in one process and are not a reliable figure.
 - With `Embedding::Device` (the default), ARC's embedding table (485 MiB) moves
   as a whole, although a request reads a few of its rows. `Embedding::HostRows`
   avoids that (see "Embedding rows read on the host"); it is checked bit for bit
-  on the trunk and the question path, and timed only on the question path, in one
-  process.
+  on the trunk and the question path, and timed on both, in one process each.
 - The places where the trunk, the signal heads and the question head depart
   from what Rayline publishes, or assume what it does not say (F32 activations,
   token ids instead of requests, the 512-token limit, the inferred activation,
@@ -1540,8 +1579,10 @@ milliseconds in one process and are not a reliable figure.
   before the kernel and pass changes of 2026-12-19) and once more in one process
   on 2026-12-22, and the question path in one process on 2026-12-21, with both
   embedding paths (see "ARC's trunk under a budget" and "ARC's question path under
-  a budget"). There is no whole-model number, no trunk run with
-  `Embedding::HostRows`, and no spread between processes for the question path. A
+  a budget"). The trunk with
+  `Embedding::HostRows` was timed in one process on 2026-12-23. There is no
+  whole-model number, and no spread between processes for the question path or
+  the host-rows runs. A
   pass launches one kernel per step and waits for each, and has not been tuned.
 
 ## Building
