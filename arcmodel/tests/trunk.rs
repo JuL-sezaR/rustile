@@ -337,8 +337,8 @@ fn the_trunk_prefetches_its_weights_in_the_order_it_uses_them() {
     assert_plan_followed(&m, &order, 1);
 }
 
-/// Whether the table was declared does not show here: a declaration ahead of
-/// layer 0's is dropped, unprefetched, when layer 0 is asked for.
+/// A table declared ahead of layer 0 would not show here: that declaration is
+/// dropped, unprefetched, when layer 0 is asked for.
 #[test]
 #[ignore = "needs ARC 1.0's files; set ARC_DIR"]
 fn the_trunk_with_host_rows_prefetches_its_layers_and_never_the_table() {

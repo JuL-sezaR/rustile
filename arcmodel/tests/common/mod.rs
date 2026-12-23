@@ -52,7 +52,8 @@ pub fn load_arc_with(config: Config) -> (Manager, ArcWeights) {
 }
 
 /// A prefetch depth of two layers: a layer has at most 14 tensors, so every
-/// tensor of a pass comes into the window before the pass asks for it.
+/// tensor after a pass's first stage comes into the window before the pass asks
+/// for it.
 pub const PREFETCH_DEPTH: usize = 28;
 
 /// Checks a pass's trace against `order`, the order it should have declared its
@@ -60,6 +61,11 @@ pub const PREFETCH_DEPTH: usize = 28;
 /// it and a depth of [`PREFETCH_DEPTH`]. Its first stage, `order[..first_stage]`,
 /// is asked for before anything can be prefetched; every later tensor has to be
 /// prefetched once, in order, and nothing else may be brought to the device.
+///
+/// It sees what was prefetched, which follows the declared list, and what was
+/// reloaded. It does not see whether the first stage was declared, a second
+/// declaration of a tensor already on the device, or two neighbouring later
+/// stages asked for the other way round (the window holds both).
 pub fn assert_plan_followed(m: &Manager, order: &[TensorId], first_stage: usize) {
     let trace = m.trace();
     assert_eq!(trace.dropped(), 0, "the trace is incomplete");
