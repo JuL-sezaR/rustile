@@ -297,7 +297,7 @@
         <span class="mark mark--done" aria-hidden="true"></span>
         <div>
           <h3 class="title">Milestone 2: ARC under a budget</h3>
-          <p>The trunk and the question path are timed, and every timed output matched the run that fits. Still to do: a host rows run of the trunk, repeat runs of the question path and longer sequences.</p>
+          <p>The trunk and the question path are timed, and every timed output matched the run that fits. Still to do: repeat runs and longer sequences.</p>
         </div>
         <p class="state">Timed in part</p>
       </li>
@@ -323,7 +323,7 @@
       <div class="grid intro">
         <h3 class="h2">ARC 1.0 under a budget</h3>
         <div class="intro-copy">
-          <p>Three separate measurements, each on its own scale. Shorter bars are faster.</p>
+          <p>Four separate measurements, each on its own scale. Shorter bars are faster.</p>
           <ul class="bar-key plate--dark">
             <li><i class="key key--wait" aria-hidden="true"></i>Waiting on copies</li>
             <li><i class="key key--rest" aria-hidden="true"></i>Everything else</li>
@@ -358,6 +358,34 @@
           </table>
         </div>
         <p class="fine">RTX 5080 Laptop, WSL2, <span class="nb">2026-12-15</span>, 4 processes, 64 tokens, before the later kernel changes. <a href="https://github.com/JuL-sezaR/rustile#arcs-trunk-under-a-budget-trunk-only">Full numbers in the README</a>.</p>
+      </figure>
+
+      <figure class="result plate--dark">
+        <figcaption class="result-head"><h4 class="h3">The trunk alone, host rows</h4><p>The embedding rows are read on the host. Not comparable with the table above: different weights, day and code.</p></figcaption>
+        <div class="result-scroll" role="region" aria-label="The trunk alone, host rows: results by budget" tabindex="0">
+          <table class="data results" style="--max:68">
+            <thead>
+              <tr><th scope="col">Setting</th><th scope="col">Time per request, ms</th><th scope="col" class="num">Waiting, ms</th><th scope="col" class="num reloads">Reloads</th></tr>
+            </thead>
+            <tbody>
+              <tr><th scope="rowgroup" colspan="4">512 MiB, everything fits</th></tr>
+              <tr><th scope="row">Fits</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:39.6;--w:0"><i></i><s></s></span><b>39.6</b></span></td><td class="num">0.0</td><td class="num reloads">0</td></tr>
+            </tbody>
+            <tbody>
+              <tr><th scope="rowgroup" colspan="4">240 MiB</th></tr>
+              <tr><th scope="row">LRU</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:62.4;--w:21.6"><i></i><s></s></span><b>62.4</b></span></td><td class="num">21.6</td><td class="num reloads">160</td></tr>
+              <tr><th scope="row">Lookahead</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:56.6;--w:13.8"><i></i><s></s></span><b>56.6</b></span></td><td class="num">13.8</td><td class="num reloads">94</td></tr>
+              <tr><th scope="row">Lookahead + prefetch</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:51.3;--w:2.1"><i></i><s></s></span><b>51.3</b></span></td><td class="num">2.1</td><td class="num reloads">108</td></tr>
+            </tbody>
+            <tbody>
+              <tr><th scope="rowgroup" colspan="4">120 MiB</th></tr>
+              <tr><th scope="row">LRU</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:67.8;--w:23.2"><i></i><s></s></span><b>67.8</b></span></td><td class="num">23.2</td><td class="num reloads">160</td></tr>
+              <tr><th scope="row">Lookahead</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:63.0;--w:19.1"><i></i><s></s></span><b>63.0</b></span></td><td class="num">19.1</td><td class="num reloads">133</td></tr>
+              <tr><th scope="row">Lookahead + prefetch</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:50.1;--w:2.0"><i></i><s></s></span><b>50.1</b></span></td><td class="num">2.0</td><td class="num reloads">147</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="fine">RTX 5080 Laptop, WSL2, <span class="nb">2026-12-23</span>, one process, median of 20. <a href="https://github.com/JuL-sezaR/rustile#trunkbench---series-trunk---embedding-host-rows">Full numbers and ranges in the README</a>.</p>
       </figure>
 
       <figure class="result plate--dark">
@@ -422,7 +450,7 @@
           <li><h4 class="h3">Same bits, every time</h4><p>Evicting changed no answer, in any row of any table.</p></li>
           <li><h4 class="h3">Waiting is the cost</h4><p>At 768 MiB the question path goes from 88.6 ms to about 142 to 149 ms, and most of the extra time is waiting on copies.</p></li>
           <li><h4 class="h3">Prefetch cuts the wait</h4><p>From 51 ms to 18 ms at 768 MiB, and down to about 2 ms with the rows read on the host.</p></li>
-          <li><h4 class="h3">A quarter budget runs</h4><p>240 MiB works once the embedding table stays on the host.</p></li>
+          <li><h4 class="h3">A quarter budget runs</h4><p>With the embedding table on the host, the question path runs in 240 MiB and the trunk in 120 MiB.</p></li>
         </ul>
       </div>
 
@@ -430,8 +458,8 @@
         <h3 class="h3">What they don't show</h3>
         <ul class="ticks">
           <li>A whole model number. This is one laptop at 64 tokens.</li>
-          <li>That host rows are faster or slower. The ranges overlap and each is one process.</li>
-          <li>A lookahead win in the first two tables. The order is only declared inside each call.</li>
+          <li>That host rows are faster or slower. The weights differ, and one process is not enough.</li>
+          <li>A lookahead win with the table in the budget. The order is only declared inside each call.</li>
         </ul>
       </div>
     </div>
