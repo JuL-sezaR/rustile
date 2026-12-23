@@ -50,7 +50,7 @@ moves whole" lines; those are fixed (commit `9c593b9`).
 - [ ] Left out of the page on purpose, all still in the README: the "Hidden" column, the
   prefetch depth 28 rows, the 512-token tables and the `layers` series.
 - [ ] The links under the tables point at README headings that exist on `main` only
-  after `arc-host-embedding` is merged. Check them once it is.
+  after `m2-finish` is merged. Check them once it is.
 
 ## Skills download (planned, not on the site)
 
