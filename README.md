@@ -1062,7 +1062,7 @@ cargo run --release -p arcmodel --example trunkbench -- --series layers
 ```
 
 RTX 5080 Laptop (driver 621.47), WSL2, 2026-12-24, commit `e636548`, run by the
-user, the configurations taking turns, with 2.4 to 3.0 GiB of the GPU in use by
+user, the nine commands taking turns, with 2.4 to 3.0 GiB of the GPU in use by
 other programs before each run. 3 processes per table at 64 tokens, except 2 for
 `layers`; 2 at 512 tokens. Times are each process's median request, lowest to
 highest; [the script](tools/trunkbench_tables.py) makes the tables from the raw
@@ -1135,19 +1135,26 @@ What this shows:
   bits of the run that fits, and the counters are the same in every process.
 - **The stall is the steady number.** A row's stall differs by at most 1.6 ms
   between processes, its median by up to 14 ms.
+- **Not fitting costs time, and prefetch wins back only part of it.** The trunk
+  takes 44 to 55 ms when it fits; under LRU or lookahead 75 to 85 at 768 MiB and
+  89 to 100 at 512, with prefetch 70 to 80 and 76 to 88. At 512 tokens: 177 to
+  189, then 202 to 212 and 226 to 239, with prefetch 194 to 205 and 207 to 211.
+  `layers` takes 47; at 240 MiB 58 to 74 without prefetch and 51 to 54 with, at
+  120 64 to 74 and 52 to 58. Every budgeted row is slower than the run that
+  fits, ranges apart.
 - **Prefetch shortens the wait**: from about 28 to 18 ms at 768 MiB and 42 to
-  19 ms at 512 in `trunk`, and from 12 to 19 ms down to 0.1 in `layers`. The
-  request time ranges are apart at 512 MiB and in `layers`, not at 768 MiB. A
-  depth of 28 is no better than 14.
+  19 ms at 512 in `trunk`, and from 12 to 19 ms down to 0.1 in `layers`. A depth
+  of 28 is no better than 14.
 - **Prefetch has a cost the stall does not count**: starting the copies takes 2
   to 6 ms per request, about 40 microseconds each, on the thread that launches
   the kernels. (Without prefetch that is inside the stall.) Evicting takes at
   most 0.4 ms.
-- **Lookahead beats LRU when the order is declared across requests**, as in
-  `layers` (53 reloads against 159 at 240 MiB, 78 against 159 at 120, faster at
-  both). `trunk` declares it inside each call only and reloads one tensor fewer.
+- **Lookahead beats LRU in `layers`**, where the order is declared across
+  requests: 53 reloads against 159 at 240 MiB, 78 against 159 at 120, and faster
+  at both. In `trunk` it reloads one tensor fewer.
 - **512 tokens do not hide more of the copy time than 64.** The stall is the
-  same to within about 1 ms while a request takes 3 to 4 times as long.
+  same to within about 1.5 ms, while a request under a budget takes 2.2 to 2.9
+  times as long.
 - **With the table in the budget, 18 to 19 ms of stall stay with prefetch**, and
   2 to 3 ms with the rows read on the host
   ([below](#trunkbench---series-trunk---embedding-host-rows)). The table is never
@@ -1312,24 +1319,28 @@ Raw: [1](docs/benchmarks/2026-12-24-m2-e636548-questionbench-device-64-run1.txt)
 
 Raw: [1](docs/benchmarks/2026-12-24-m2-e636548-questionbench-device-512-run1.txt), [2](docs/benchmarks/2026-12-24-m2-e636548-questionbench-device-512-run2.txt).
 
-The table these replace is one process from 2026-12-21, commit `9c35ae1`
+Replaced: one process, 2026-12-21, `9c35ae1`
 ([raw](docs/benchmarks/2026-12-21-questionbench-device-run1.txt)).
 
 What this shows:
 
 - **Every timed answer had the bits of the run that fits**, in all 45
   configuration runs.
+- **Not fitting costs time, and prefetch wins back only part of it.** A question
+  takes 98 to 111 ms when it fits; without prefetch 150 to 170 at 768 MiB and 160
+  to 185 at 512, with prefetch 129 to 152 and 133 to 164. At 512 tokens: 362 to
+  364; then 419 to 433 and 424 to 464, with prefetch 393 to 410 and 401 to 477.
 - **Prefetch cuts the stall to about a third**: from 52 to 54 ms to 18 to 19 at
   768 MiB, and from 65 to 70 ms to 20 at 512, at either length. Starting the
   copies costs 7 to 15 ms per question, evicting at most 1 ms.
-- **The request time does not always follow.** At 512 tokens it falls at 768 MiB
-  (419 to 433 ms to 393 to 410); at 512 MiB it is 401 to 477 ms with prefetch
-  and 424 to 464 without, which is no gain. At 64 tokens it falls at both, with
-  ranges that just overlap (150 to 170 ms to 129 to 152, and 160 to 185 to 133
-  to 164).
+- **The gain in request time is not always clear.** With and without prefetch,
+  the ranges are apart at 768 MiB with 512 tokens and just overlap with 64. At
+  512 MiB with 512 tokens one process gained and the other did not.
 - **Lookahead reloads about as many tensors as LRU** (227 against 228, 319
-  against 315): the order is declared inside each call only. A depth of 28 is no
-  better than 14.
+  against 315), yet at 512 tokens it is slower in both processes: 423 to 433 ms
+  against 419 to 421 at 768 MiB, 463 to 464 against 424 to 444 at 512. At 64
+  tokens it is faster at 768 MiB (150 to 153 against 159 to 170) and not clearly
+  different at 512 MiB. Why is not known. A depth of 28 is no better than 14.
 
 What this does not show:
 
@@ -1411,27 +1422,32 @@ Raw: [1](docs/benchmarks/2026-12-24-m2-e636548-questionbench-host-rows-64-run1.t
 
 Raw: [1](docs/benchmarks/2026-12-24-m2-e636548-questionbench-host-rows-512-run1.txt), [2](docs/benchmarks/2026-12-24-m2-e636548-questionbench-host-rows-512-run2.txt).
 
-The table these replace is one process from 2026-12-21, commit `9c35ae1`
+Replaced: one process, 2026-12-21, `9c35ae1`
 ([raw](docs/benchmarks/2026-12-21-questionbench-host-rows-run1.txt)).
 
 What this shows:
 
 - **Every timed answer had the bits of the run that fits**, in all 45
   configuration runs.
+- **Not fitting costs time.** A question takes 91 to 109 ms when it fits and,
+  without prefetch, 126 to 139 at 480 MiB and 136 to 152 at 240; at 512 tokens
+  348 to 371, then 387 to 401 and 400 to 423. With prefetch 240 MiB stays slower
+  than fitting (110 to 120; 394 to 417), and the ranges at 480 MiB reach the run
+  that fits (107 to 134; 365 to 370).
 - **With prefetch the stall is 2 to 3 ms**, from 27 to 30 ms without it at
   480 MiB and 39 to 51 ms at 240. Starting the copies costs 6 to 12 ms per
   question, evicting at most 0.9 ms.
-- **The request time follows in two of four cases.** It falls at 240 MiB with 64
-  tokens (136 to 152 ms to 110 to 120) and at 480 MiB with 512 (387 to 401 ms to
-  365 to 370). In the other two the ranges overlap.
+- **Prefetch clearly shortens the request in two of four cases**, ranges apart:
+  240 MiB with 64 tokens and 480 MiB with 512. At 480 MiB with 64 only depth 28
+  is apart (107 to 117 against 126 to 139); at 240 MiB with 512 none is.
 - **Lookahead reloads fewer tensors than LRU at 240 MiB** (256 against 322), not
   at 480 (175 against 176).
 
 What this does not show:
 
-- **Why prefetch saves no time at 512 tokens and 240 MiB.** After stall, evicting
-  and starting prefetches, 20 to 35 ms are left in every prefetch run there. The
-  cause is not known. In the other rows -17 to 34 ms is left and changes sign.
+- **Why prefetch saves no clear time at 512 tokens and 240 MiB.** After stall,
+  evicting and starting prefetches, 20 to 35 ms are left in every prefetch run
+  there. The cause is not known. In the other rows -17 to 34 ms is left and changes sign.
 - **That `host-rows` is faster or slower than `device`.** The runs that fit
   overlap, and no budget is in both sets of tables.
 - **A reliable "hidden" figure**: none to 125%.
@@ -1481,17 +1497,21 @@ Raw: [1](docs/benchmarks/2026-12-24-m2-e636548-trunkbench-trunk-host-rows-64-run
 
 Raw: [1](docs/benchmarks/2026-12-24-m2-e636548-trunkbench-trunk-host-rows-512-run1.txt), [2](docs/benchmarks/2026-12-24-m2-e636548-trunkbench-trunk-host-rows-512-run2.txt).
 
-The table these replace is one process from 2026-12-23, commit `19b4f15`
+Replaced: one process, 2026-12-23, `19b4f15`
 ([raw](docs/benchmarks/2026-12-23-trunkbench-trunk-host-rows-run1.txt)).
 
 What this shows:
 
 - **Every timed output had the bits of the run that fits**, in all 45
   configuration runs.
+- **Not fitting costs time, and prefetch wins back only part of it.** The trunk
+  takes 46 to 51 ms when it fits and, without prefetch, 61 to 81 at 240 MiB and
+  66 to 79 at 120; at 512 tokens 174 to 184, then 191 to 211 and 197 to 213.
+  With prefetch: 54 to 59 and 56 to 62, then 184 to 196 and 184 to 195, still
+  slower than the run that fits in every process.
 - **With prefetch the stall is 2 to 3 ms**, from 14 to 26 ms without it. Starting
-  the copies costs 3 to 6 ms per request. At 64 tokens the request time falls
-  from lookahead's (240 MiB: 61 to 65 ms to 54 to 59; 120 MiB: 66 to 74 to 56 to
-  62); at 512 tokens and 240 MiB the two overlap.
+  the copies costs 3 to 6 ms per request. Against lookahead the request time
+  ranges are apart, except at 240 MiB with 512 tokens.
 - **Lookahead reloads fewer tensors than LRU** (94 against 160 at 240 MiB, 133
   against 160 at 120).
 - **At 512 MiB this fits and the `device` path does not**: 46 to 51 ms against 76
