@@ -418,7 +418,7 @@ resident 803,932,736. All `tilekernels` tests pass (debug build).
 
 Not done, and still open in #26: sequences over 64 tokens, and the two
 performance items (a bias-free linear entry, the rotary tables built once per
-pass), which wait for a timed trunk.
+pass), which wait for a timed trunk. (Done since, see "Long sequences".)
 
 ## Rotary range (2026-12-15)
 
@@ -780,9 +780,8 @@ only checked to be accepted). The manifest's `base_model.trunk_lower_digest`,
 which covers the embedding table, layers 0 to 11 and the final norm, could not
 be reproduced (the manifest names a `lower_digest` but does not say how it
 computes), so whether the release's trunk is the one the head was trained on is
-unchecked. Timing: `arcmodel/examples/questionbench.rs` was run once, in one
-process, on 2026-12-21 (see the README); it is one sample, with no spread between
-processes.
+unchecked. Timing: `arcmodel/examples/questionbench.rs`, run on 2026-12-24 in 3
+processes at 64 tokens and 2 at 512 (see the README).
 
 ## Recheck on the merged code (2026-12-23)
 
