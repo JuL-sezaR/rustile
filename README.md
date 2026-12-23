@@ -12,8 +12,9 @@ kernel, through cgroups, eBPF or HMM, and only once the API has been proven
 here.
 
 Ideas that are not implemented or not measured are in
-[NOVELTIES.md](NOVELTIES.md). The feasibility report for the next milestone
-is in [docs/milestone-2-feasibility.md](docs/milestone-2-feasibility.md), and
+[NOVELTIES.md](NOVELTIES.md). The feasibility report for Milestone 2, with a
+note on how it ended, is in
+[docs/milestone-2-feasibility.md](docs/milestone-2-feasibility.md), and
 the design for the tile kernels and the manager changes they need is in
 [docs/design/kernels.md](docs/design/kernels.md), and the follow-ups to the
 manager are in
@@ -1144,7 +1145,8 @@ What this shows:
   fits, ranges apart.
 - **Prefetch shortens the wait**: from about 28 to 18 ms at 768 MiB and 42 to
   19 ms at 512 in `trunk`, and from 12 to 19 ms down to 0.1 in `layers`. A depth
-  of 28 is no better than 14.
+  of 28 is no better than 14. At 768 MiB the request time ranges with and
+  without prefetch overlap.
 - **Prefetch has a cost the stall does not count**: starting the copies takes 2
   to 6 ms per request, about 40 microseconds each, on the thread that launches
   the kernels. (Without prefetch that is inside the stall.) Evicting takes at
@@ -1334,8 +1336,9 @@ What this shows:
   768 MiB, and from 65 to 70 ms to 20 at 512, at either length. Starting the
   copies costs 7 to 15 ms per question, evicting at most 1 ms.
 - **The gain in request time is not always clear.** With and without prefetch,
-  the ranges are apart at 768 MiB with 512 tokens and just overlap with 64. At
-  512 MiB with 512 tokens one process gained and the other did not.
+  the ranges are apart at 768 MiB with 512 tokens and just overlap with 64
+  tokens at both budgets. At 512 MiB with 512 tokens one process gained and the
+  other did not.
 - **Lookahead reloads about as many tensors as LRU** (227 against 228, 319
   against 315), yet at 512 tokens it is slower in both processes: 423 to 433 ms
   against 419 to 421 at 768 MiB, 463 to 464 against 424 to 444 at 512. At 64
