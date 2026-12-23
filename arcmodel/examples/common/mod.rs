@@ -1,9 +1,9 @@
 //! What the benchmark programs of this crate share: the token ids, the
 //! configurations and the order they run in, the timed loop with its warmup and
 //! bit check, the median, minimum and maximum of a set of timings, a run's
-//! counters per request, the stall read from the manager's trace, the
-//! "overhead hidden" measure of the README, and everything printed around the
-//! table of results.
+//! counters per request, the stall and the eviction and prefetch times read
+//! from the manager's trace, the "overhead hidden" measure of the README, and
+//! everything printed around the table of results.
 //!
 //! `trunkbench` (the trunk alone) and `questionbench` (the whole question
 //! path) use it. It holds no model code: a program passes its request in as a
@@ -156,6 +156,12 @@ pub struct Measured<T = f32> {
     pub counters: Counters,
     /// Per timed request: the sum of the durations of the `Reload` events.
     pub stall: Duration,
+    /// Per timed request: the sum of the durations of the `Evict` events. See
+    /// [`evicting`].
+    pub evicting: Duration,
+    /// Per timed request: the sum of the durations of the `Prefetch` events.
+    /// See [`starting`].
+    pub starting: Duration,
     /// Over the whole run, warmup included.
     pub peak_resident_bytes: usize,
     /// All the warmup requests together. Only the real-file tests read it: the
@@ -218,13 +224,16 @@ pub fn measure<O, T: Bits>(
         }
     }
     let after = mgr.stats();
-    let stall_total = timed_stall(mgr, events_before)?;
+    let events = timed_events(mgr, events_before)?;
+    let per_request = |sum: fn(&[Event]) -> Duration| sum(events) / runs as u32;
     Ok(Measured {
         budget_mib,
         setup,
         times,
         counters: Counters::per_request(&before, &after, runs),
-        stall: stall_total / runs as u32,
+        stall: per_request(stall),
+        evicting: per_request(evicting),
+        starting: per_request(starting),
         peak_resident_bytes: after.peak_resident_bytes,
         warmup_reloads: before.reloads - loaded.reloads,
         first_output: first_output.ok_or("no timed request")?,
@@ -232,7 +241,7 @@ pub fn measure<O, T: Bits>(
     })
 }
 
-pub const HEADER: [&str; 10] = [
+pub const HEADER: [&str; 12] = [
     "Budget (MiB)",
     "Configuration",
     "Per request, ms: median (min to max)",
@@ -243,6 +252,8 @@ pub const HEADER: [&str; 10] = [
     "Stall (ms)",
     "Hidden",
     "Peak resident (MiB)",
+    "Evicting (ms)",
+    "Starting prefetches (ms)",
 ];
 
 /// The table's rows, in the order of `results`. "Hidden" is for the
@@ -254,6 +265,7 @@ pub fn rows<T>(results: &[Measured<T>]) -> Vec<Vec<String>> {
         .iter()
         .map(|m| {
             let c = &m.counters;
+            let ms = |d: Duration| format!("{:.1}", d.as_secs_f64() * 1000.0);
             let hidden_cell = if m.setup.prefetch_depth == 0 {
                 "—".to_string()
             } else {
@@ -278,9 +290,11 @@ pub fn rows<T>(results: &[Measured<T>]) -> Vec<Vec<String>> {
                     count(c.prefetches),
                     count(c.prefetches_cancelled)
                 ),
-                format!("{:.1}", m.stall.as_secs_f64() * 1000.0),
+                ms(m.stall),
                 hidden_cell,
                 (m.peak_resident_bytes / MIB).to_string(),
+                ms(m.evicting),
+                ms(m.starting),
             ]
         })
         .collect()
@@ -307,6 +321,12 @@ pub fn notes(
          - Reloads, MiB moved and prefetches are per timed request. Stall is the sum of the \
          durations of the `Reload` events per request: for a prefetched tensor, only what was \
          left of the wait. Peak resident is over the whole run.\n\
+         - Evicting and Starting prefetches are the sums of the durations of the `Evict` and \
+         `Prefetch` events per request, measured on the host like the stall: the time spent \
+         evicting tensors, with any wait for a copy that an eviction needed, and the time spent \
+         starting the prefetches' copies. Neither is part of the stall, and in these runs the \
+         three never overlap, so they can be added. What is still left over (kernels slowed \
+         down by a copy, for example) is not in any column.\n\
          - Hidden = (lookahead - prefetch) / (lookahead - fits) from the medians, the measure of \
          \"Overhead hidden\" in the README; \"none\" below 10%.\n\
          - {scope}",
@@ -447,19 +467,21 @@ impl Counters {
     }
 }
 
-/// The stall of the events from position `events_before` of `mgr`'s trace on.
-/// A full trace stores no later event, so the sum would be too low: that is an
-/// error, not a number. It stays full once it is, so events dropped during the
-/// warmup mean that those of the timed requests were dropped too.
-pub fn timed_stall(mgr: &Manager, events_before: usize) -> Result<Duration, String> {
+/// The events from position `events_before` of `mgr`'s trace on, to sum
+/// durations from. A full trace stores no later event, so a sum would be too
+/// low: that is an error, not a number. It stays full once it is, so events
+/// dropped during the warmup mean that those of the timed requests were
+/// dropped too.
+pub fn timed_events(mgr: &Manager, events_before: usize) -> Result<&[Event], String> {
     let dropped = mgr.trace().dropped();
     if dropped > 0 {
         return Err(format!(
-            "the manager's trace dropped {dropped} events, so the stall cannot be summed: \
-             use fewer --runs or --warmup, or raise Config::trace_capacity"
+            "the manager's trace dropped {dropped} events, so the stall, eviction and prefetch \
+             times cannot be summed: use fewer --runs or --warmup, or raise \
+             Config::trace_capacity"
         ));
     }
-    Ok(stall(&mgr.trace().events()[events_before..]))
+    Ok(&mgr.trace().events()[events_before..])
 }
 
 /// The sum of the durations of the `Reload` events. For a tensor that was
@@ -467,9 +489,35 @@ pub fn timed_stall(mgr: &Manager, events_before: usize) -> Result<Duration, Stri
 /// tensor was needed, so this is the time a request spent waiting for the
 /// copy engine, not the time the copies took.
 pub fn stall(events: &[Event]) -> Duration {
+    total(events, |kind| kind == EventKind::Reload)
+}
+
+/// The sum of the durations of the `Evict` events: the time on the host that
+/// evictions took, any copy to the host that one waited for included. An
+/// evicted tensor whose prefetch was cancelled waits for that prefetch's copy
+/// inside its `Evict` event too.
+///
+/// Room is made before the clock of a `Reload` or `Prefetch` event starts, so
+/// this time is in neither [`stall`] nor [`starting`]. That holds for a
+/// manager with no `Config::host_limit_bytes`, as the benchmarks' are: under
+/// a limit, an eviction that has to compact the host arena waits for the
+/// prefetches in flight, and their `Reload` events fall inside its own.
+pub fn evicting(events: &[Event]) -> Duration {
+    total(events, |kind| matches!(kind, EventKind::Evict { .. }))
+}
+
+/// The sum of the durations of the `Prefetch` events: the time on the host that
+/// starting the prefetches' copies took, not the time the copies took, and
+/// not the evictions that made room for them.
+pub fn starting(events: &[Event]) -> Duration {
+    total(events, |kind| kind == EventKind::Prefetch)
+}
+
+/// The sum of the durations of the events whose kind `counted` accepts.
+fn total(events: &[Event], counted: impl Fn(EventKind) -> bool) -> Duration {
     events
         .iter()
-        .filter(|e| e.kind == EventKind::Reload)
+        .filter(|e| counted(e.kind))
         .map(|e| Duration::from_micros(e.duration_us))
         .sum()
 }
@@ -615,10 +663,10 @@ mod tests {
             ..Config::new(MIB, Policy::EvictLru)
         });
         let a = mgr.register_host(&[1.0f32], &[1], Hint::Evictable).unwrap();
-        assert_eq!(timed_stall(&mgr, 0), Ok(Duration::ZERO));
+        assert_eq!(timed_events(&mgr, 0).map(stall), Ok(Duration::ZERO));
 
         mgr.ensure_resident(&[a]).unwrap(); // the reload is not stored
-        let why = timed_stall(&mgr, 1).unwrap_err();
+        let why = timed_events(&mgr, 1).unwrap_err();
         assert!(why.contains("dropped"), "{why}");
     }
 
@@ -639,6 +687,70 @@ mod tests {
         ];
         assert_eq!(stall(&events), Duration::from_micros(2000));
         assert_eq!(stall(&[]), Duration::ZERO);
+    }
+
+    #[test]
+    fn evicting_and_starting_add_their_own_events_and_nothing_else() {
+        let evict = |copied| EventKind::Evict {
+            spilled: true,
+            copied,
+        };
+        let events = [
+            event(EventKind::Reload, 1500),
+            event(EventKind::Prefetch, 9000),
+            event(EventKind::Prefetch, 250),
+            event(evict(false), 40),
+            event(evict(true), 60),
+        ];
+        assert_eq!(evicting(&events), Duration::from_micros(100));
+        assert_eq!(starting(&events), Duration::from_micros(9250));
+        assert_eq!(stall(&events), Duration::from_micros(1500));
+    }
+
+    #[test]
+    fn a_measurement_takes_its_three_times_from_the_timed_requests_events() {
+        // Room for two of three tensors, so every request evicts, prefetches
+        // and reloads.
+        let mut mgr = Manager::new(Config::new(2 * size_of::<f32>(), Policy::EvictLru));
+        let [a, b, c] =
+            [(); 3].map(|()| mgr.register_host(&[1.0f32], &[1], Hint::Evictable).unwrap());
+        let (warmup, runs) = (2, 5);
+        let (mut calls, mut timed_from) = (0, 0);
+        let m = measure(
+            &mut mgr,
+            (768, LOOKAHEAD),
+            warmup,
+            runs,
+            None,
+            |mgr| {
+                if calls == warmup {
+                    timed_from = mgr.trace().events().len();
+                }
+                calls += 1;
+                mgr.ensure_resident(&[a])?;
+                mgr.prefetch(&[b])?;
+                mgr.ensure_resident(&[b])?;
+                mgr.ensure_resident(&[c])?;
+                Ok(())
+            },
+            |()| Ok(vec![0.0f32]),
+        )
+        .unwrap();
+
+        let events = &mgr.trace().events()[timed_from..];
+        for kind in [EventKind::Reload, EventKind::Prefetch] {
+            assert!(events.iter().any(|e| e.kind == kind), "no {kind:?}");
+        }
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e.kind, EventKind::Evict { .. })),
+            "nothing was evicted"
+        );
+        let per_request = |total: Duration| total / runs as u32;
+        assert_eq!(m.stall, per_request(stall(events)));
+        assert_eq!(m.evicting, per_request(evicting(events)));
+        assert_eq!(m.starting, per_request(starting(events)));
     }
 
     fn secs(s: f64) -> Duration {
@@ -714,6 +826,8 @@ mod tests {
                 prefetches_cancelled: 0.0,
             },
             stall: Duration::ZERO,
+            evicting: Duration::ZERO,
+            starting: Duration::ZERO,
             peak_resident_bytes: MIB,
             warmup_reloads: 0,
             first_output: vec![],

@@ -551,6 +551,8 @@ mod tests {
                 prefetches_cancelled: 0.04,
             },
             stall: Duration::from_micros(12_340),
+            evicting: Duration::from_micros(4_560),
+            starting: Duration::from_micros(780),
             peak_resident_bytes: 803_932_736,
             warmup_reloads: 161,
             first_output: vec![],
@@ -574,7 +576,9 @@ mod tests {
                 "20 (0.04)",
                 "12.3",
                 "—",
-                "766"
+                "766",
+                "4.6",
+                "0.8"
             ]
         );
     }
