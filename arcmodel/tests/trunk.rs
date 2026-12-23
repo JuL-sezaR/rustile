@@ -337,12 +337,11 @@ fn the_trunk_prefetches_its_weights_in_the_order_it_uses_them() {
     assert_plan_followed(&m, &order, 1);
 }
 
-/// What the trace can show is that the table is neither prefetched nor brought
-/// to the device. A table declared ahead of layer 0 would not show: asking for
-/// layer 0 drops the declarations before it.
+/// Whether the table was declared does not show here: a declaration ahead of
+/// layer 0's is dropped, unprefetched, when layer 0 is asked for.
 #[test]
 #[ignore = "needs ARC 1.0's files; set ARC_DIR"]
-fn the_trunk_with_host_rows_never_declares_the_table() {
+fn the_trunk_with_host_rows_prefetches_its_layers_and_never_the_table() {
     let (mut m, arc) = load_arc_prefetching();
     trunk_with(&mut m, &arc, &IDS, Embedding::HostRows).expect("trunk_with");
     let mut order: Vec<TensorId> = (0..LAYERS).flat_map(|i| arc.layer(i)).collect();
