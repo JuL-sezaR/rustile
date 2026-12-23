@@ -34,7 +34,7 @@
 //! state of a server. The output of every timed request is compared bit for bit
 //! with the run that fits, outside the timer; any difference is printed and the
 //! exit status is 1. It is also 1, with no table, if the manager's trace drops
-//! an event: the stall is summed from it.
+//! an event: the stall, eviction and prefetch times are summed from it.
 //!
 //! Needs a GPU, the three weight files of release `20261111` in `ARC_DIR`, and
 //! about 2 GiB of page-locked host memory.
@@ -551,6 +551,8 @@ mod tests {
                 prefetches_cancelled: 0.04,
             },
             stall: Duration::from_micros(12_340),
+            evicting: Duration::from_micros(4_560),
+            starting: Duration::from_micros(780),
             peak_resident_bytes: 803_932_736,
             warmup_reloads: 161,
             first_output: vec![],
@@ -574,7 +576,9 @@ mod tests {
                 "20 (0.04)",
                 "12.3",
                 "—",
-                "766"
+                "766",
+                "4.6",
+                "0.8"
             ]
         );
     }

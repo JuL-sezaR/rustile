@@ -15,16 +15,16 @@ this file cannot go out of date.
   tower, routing heads).
 - [x] `index.html` Limitations, "Tensors move whole ...": now says it is true for
   `Embedding::Device`, and that `Embedding::HostRows` is checked bit for bit and timed
-  in one process on the question path only (the old "not timed" is no longer true).
+  in one process each on the question path and, since 2026-12-23, the trunk.
 - [x] `index.html` crate line for `arcmodel`: trunk, signal heads and question head.
 - [x] `index.html` timeline item "the rest of ARC, then its benchmark": split in two,
   "ARC's signal heads and question head" (Done, with the README's checked numbers and
   the two things not established) and "ARC under a budget, timed" (state "Timed in
   part", with what is not done).
 - [x] `PRODUCT.md` lines 36 and 41: updated against the README.
-- [ ] `index.html` heading "Milestone 1 is done. Milestone 2 is under way.": change only
-  when you decide Milestone 2 is finished. The benchmarks have been run and their
-  numbers are in the README and on the page, so what is left is your decision.
+- [x] `index.html` heading: now "Milestones 1 and 2 are done." (2026-12-24). The four
+  tables took that day's 64-token numbers (3 processes), and a finding on 512 tokens
+  was added.
 
 Also changed, not on the list: the timeline item "ARC's shared trunk runs on managed
 weights" said "one 23 token input; not timed" and "matches transformers". It now
@@ -43,16 +43,14 @@ moves whole" lines; those are fixed (commit `9c593b9`).
   beside the second.
 - [x] The README's rule holds on the page: hardware, date and source under each table;
   nothing claims host-rows is faster or slower than device.
-- [ ] No trunk host-rows table: that run was never done (the command was mistyped).
-  Run `trunkbench --series trunk --embedding host-rows`, then add a fourth table.
+- [x] Trunk host-rows run done on 2026-12-23 and added as a fourth table (one process).
 - [x] Redesigned after review: each table is a dark slab with a bar per row (rust-hot is
   time waiting on copies), findings as large headlines, shorter Milestone 2 copy. Checked
   in headless Edge at desktop width and in a 390 px frame.
 - [ ] Left out of the page on purpose, all still in the README: the "Hidden" column, the
-  prefetch depth 28 rows (no better than 14), the per-row ranges of the question runs,
-  the 2026-12-22 trunk re-run and the `layers` series.
+  prefetch depth 28 rows, the 512-token tables and the `layers` series.
 - [ ] The links under the tables point at README headings that exist on `main` only
-  after `arc-host-embedding` is merged. Check them once it is.
+  after `m2-finish` is merged. Check them once it is.
 
 ## Skills download (planned, not on the site)
 

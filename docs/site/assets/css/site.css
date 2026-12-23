@@ -430,7 +430,11 @@ input[type="range"]::-moz-range-thumb { inline-size: 1.25rem; block-size: 1.5rem
 .findings li { border-top: 2px solid var(--fg); padding: var(--s-300) 0 var(--s-400); }
 .findings li .h3 { color: var(--accent); font-size: clamp(var(--t-4xl), 1rem + 2.4vw, var(--t-5xl)); line-height: 1; }
 .findings li p { margin: var(--s-200) 0 0; font-size: var(--t-lg); max-width: 40ch; }
-@media (min-width: 48rem) { .findings ul { grid-template-columns: 1fr 1fr; } }
+@media (min-width: 48rem) {
+  .findings ul { grid-template-columns: 1fr 1fr; }
+  .findings li:last-child:nth-child(odd) { grid-column: 1 / -1; }
+  .findings li:last-child:nth-child(odd) p { max-width: 60ch; }
+}
 .not-shown { margin-top: var(--s-300); padding: var(--s-400) var(--s-300); background: var(--bg); color: var(--fg); }
 .not-shown .h3 { color: var(--accent); font-size: clamp(var(--t-4xl), 1rem + 2.4vw, var(--t-5xl)); line-height: 1; }
 .not-shown ::selection { background: var(--rust-hot); color: var(--formwork); }

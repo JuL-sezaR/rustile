@@ -1,0 +1,40 @@
+What: output of trunkbench, one process (run 1).
+When: 2026-12-24 00:39, commit e636548.
+Command: cargo run --release -q -p arcmodel --example trunkbench -- --series trunk --embedding device --tokens 512
+GPU: NVIDIA GeForce RTX 5080 Laptop GPU, 621.47, 2702 MiB (memory in use before the run), WSL2.
+The program's own "GPU / Date / Commit" line below is a placeholder.
+
+SCOPE: trunk only (embedding, layers 0-11, norm)
+- Timed: one `arcmodel::trunk` call per request: the embedding, layers 0 to 11 and the final norm (960 MiB of weights). The upload of the token ids is inside the time. Every kernel is waited for, so the timer stops when the call returns.
+- Not timed: loading and page-locking the weights, compiling the kernels, the 3 warmup requests, and reading the output back.
+- Each configuration is a new manager: 3 warmup requests, then 20 timed ones in the same manager.
+- `arcmodel::trunk` declares its own order of accesses and clears it on entry and on exit, so the order is not declared across requests: this series never prefetches the embedding table.
+- Reloads, MiB moved and prefetches are per timed request. Stall is the sum of the durations of the `Reload` events per request: for a prefetched tensor, only what was left of the wait. Peak resident is over the whole run.
+- Evicting and Starting prefetches are the sums of the durations of the `Evict` and `Prefetch` events per request, measured on the host like the stall: the time spent evicting tensors once chosen, with any wait for a copy that an eviction needed, and the time spent starting the prefetches' copies. Neither is part of the stall, and in these runs the three never overlap, so they can be added. What is still left over is not in any column: for example the manager's own work outside those events (choosing what to evict and what to prefetch), and kernels slowed down by a copy.
+- Hidden = (lookahead - prefetch) / (lookahead - fits) from the medians, the measure of "Overhead hidden" in the README; "none" below 10%.
+- This is the trunk alone, not a whole-model number.
+[trunk] 1024 MiB, fits
+[trunk] 768 MiB, LRU
+[trunk] 768 MiB, lookahead
+[trunk] 768 MiB, lookahead, prefetch 14
+[trunk] 768 MiB, lookahead, prefetch 28
+[trunk] 512 MiB, LRU
+[trunk] 512 MiB, lookahead
+[trunk] 512 MiB, lookahead, prefetch 14
+[trunk] 512 MiB, lookahead, prefetch 28
+
+GPU: (fill in)   Date: (fill in)   Commit: (fill in)   Flags: --series trunk --tokens 512 --runs 20 --warmup 3
+
+| Budget (MiB) | Configuration | Per request, ms: median (min to max) | Reloads | To device (MiB) | To host (MiB) | Prefetches (cancelled) | Stall (ms) | Hidden | Peak resident (MiB) | Evicting (ms) | Starting prefetches (ms) |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1024 | fits | 176.6 (174.9 to 177.9) | 0 | 0.0 | 0.0 | 0 (0) | 0.0 | — | 960 | 0.0 | 0.0 |
+| 768 | LRU | 211.3 (204.1 to 230.0) | 66 | 677.5 | 0.0 | 0 (0) | 28.3 | — | 767 | 0.1 | 0.0 |
+| 768 | lookahead | 201.7 (199.1 to 206.7) | 65 | 678.4 | 0.0 | 0 (0) | 28.0 | — | 766 | 0.1 | 0.0 |
+| 768 | lookahead, prefetch 14 | 194.5 (193.1 to 200.0) | 65 | 678.4 | 0.0 | 64 (0) | 18.0 | 29% | 766 | 0.1 | 2.5 |
+| 768 | lookahead, prefetch 28 | 198.1 (195.2 to 199.9) | 65 | 678.4 | 0.0 | 64 (0) | 18.1 | 14% | 766 | 0.1 | 2.5 |
+| 512 | LRU | 239.4 (231.9 to 257.1) | 152 | 939.0 | 0.0 | 0 (0) | 42.5 | — | 506 | 0.3 | 0.0 |
+| 512 | lookahead | 235.0 (230.2 to 248.9) | 151 | 939.9 | 0.0 | 0 (0) | 42.4 | — | 505 | 0.3 | 0.0 |
+| 512 | lookahead, prefetch 14 | 206.8 (204.0 to 209.8) | 151 | 939.9 | 0.0 | 146 (0) | 19.1 | 48% | 505 | 0.2 | 6.3 |
+| 512 | lookahead, prefetch 28 | 206.7 (205.3 to 210.1) | 151 | 939.9 | 0.0 | 146 (0) | 19.1 | 48% | 505 | 0.3 | 6.3 |
+
+Every timed request had the bits of the run that fits (20 requests per configuration).

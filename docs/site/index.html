@@ -246,7 +246,7 @@
 <section class="plate plate--light" id="status" aria-labelledby="status-title">
   <div class="wrap">
     <div class="grid intro">
-      <h2 class="h2" id="status-title">Milestone 1 is done. Milestone 2 is under way.</h2>
+      <h2 class="h2" id="status-title">Milestones 1 and 2 are done.</h2>
       <div class="intro-copy">
         <p>What is built and measured is in the README. What is only an idea is in NOVELTIES.md. This page keeps the same line between them.</p>
       </div>
@@ -297,9 +297,9 @@
         <span class="mark mark--done" aria-hidden="true"></span>
         <div>
           <h3 class="title">Milestone 2: ARC under a budget</h3>
-          <p>The trunk and the question path are timed, and every timed output matched the run that fits. Still to do: a host rows run of the trunk, repeat runs of the question path and longer sequences.</p>
+          <p>The trunk and the question path are timed at 64 and 512 tokens, and every timed output matched the run that fits.</p>
         </div>
-        <p class="state">Timed in part</p>
+        <p class="state">Done</p>
       </li>
       <li>
         <span class="mark mark--idea" aria-hidden="true"></span>
@@ -323,7 +323,7 @@
       <div class="grid intro">
         <h3 class="h2">ARC 1.0 under a budget</h3>
         <div class="intro-copy">
-          <p>Three separate measurements, each on its own scale. Shorter bars are faster.</p>
+          <p>Four separate measurements, each on its own scale. Shorter bars are faster.</p>
           <ul class="bar-key plate--dark">
             <li><i class="key key--wait" aria-hidden="true"></i>Waiting on copies</li>
             <li><i class="key key--rest" aria-hidden="true"></i>Everything else</li>
@@ -335,103 +335,132 @@
       <figure class="result plate--dark">
         <figcaption class="result-head"><h4 class="h3">The trunk alone</h4><p>Embedding, layers 0 to 11 and the final norm. Not the whole model.</p></figcaption>
         <div class="result-scroll" role="region" aria-label="The trunk alone: results by budget" tabindex="0">
-          <table class="data results" style="--max:107">
+          <table class="data results" style="--max:100">
             <thead>
               <tr><th scope="col">Setting</th><th scope="col">Time per request, ms</th><th scope="col" class="num">Waiting, ms</th><th scope="col" class="num reloads">Reloads</th></tr>
             </thead>
             <tbody>
               <tr><th scope="rowgroup" colspan="4">1024 MiB, everything fits</th></tr>
-              <tr><th scope="row">Fits</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:53;--w:0;--hi:63"><i></i><s></s><u></u></span><b>53 to 63</b></span></td><td class="num">0.0</td><td class="num reloads">0</td></tr>
+              <tr><th scope="row">Fits</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:44;--w:0;--hi:55"><i></i><s></s><u></u></span><b>44 to 55</b></span></td><td class="num">0.0</td><td class="num reloads">0</td></tr>
             </tbody>
             <tbody>
               <tr><th scope="rowgroup" colspan="4">768 MiB</th></tr>
-              <tr><th scope="row">LRU</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:84;--w:29.0;--hi:91"><i></i><s></s><u></u></span><b>84 to 91</b></span></td><td class="num">29.0 to 29.6</td><td class="num reloads">66</td></tr>
-              <tr><th scope="row">Lookahead</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:84;--w:29.1;--hi:93"><i></i><s></s><u></u></span><b>84 to 93</b></span></td><td class="num">29.1 to 29.8</td><td class="num reloads">65</td></tr>
-              <tr><th scope="row">Lookahead + prefetch</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:78;--w:18.4;--hi:85"><i></i><s></s><u></u></span><b>78 to 85</b></span></td><td class="num">18.4 to 19.0</td><td class="num reloads">65</td></tr>
+              <tr><th scope="row">LRU</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:75;--w:27.4;--hi:79"><i></i><s></s><u></u></span><b>75 to 79</b></span></td><td class="num">27.4 to 27.8</td><td class="num reloads">66</td></tr>
+              <tr><th scope="row">Lookahead</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:76;--w:27.9;--hi:85"><i></i><s></s><u></u></span><b>76 to 85</b></span></td><td class="num">27.9 to 28.1</td><td class="num reloads">65</td></tr>
+              <tr><th scope="row">Lookahead + prefetch</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:70;--w:17.9;--hi:78"><i></i><s></s><u></u></span><b>70 to 78</b></span></td><td class="num">17.9 to 18.6</td><td class="num reloads">65</td></tr>
             </tbody>
             <tbody>
               <tr><th scope="rowgroup" colspan="4">512 MiB</th></tr>
-              <tr><th scope="row">LRU</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:99;--w:43.8;--hi:107"><i></i><s></s><u></u></span><b>99 to 107</b></span></td><td class="num">43.8 to 44.4</td><td class="num reloads">152</td></tr>
-              <tr><th scope="row">Lookahead</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:97;--w:43.6;--hi:106"><i></i><s></s><u></u></span><b>97 to 106</b></span></td><td class="num">43.6 to 45.4</td><td class="num reloads">151</td></tr>
-              <tr><th scope="row">Lookahead + prefetch</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:87;--w:19.5;--hi:93"><i></i><s></s><u></u></span><b>87 to 93</b></span></td><td class="num">19.5 to 19.6</td><td class="num reloads">151</td></tr>
+              <tr><th scope="row">LRU</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:96;--w:41.5;--hi:100"><i></i><s></s><u></u></span><b>96 to 100</b></span></td><td class="num">41.5 to 42.1</td><td class="num reloads">152</td></tr>
+              <tr><th scope="row">Lookahead</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:89;--w:41.0;--hi:97"><i></i><s></s><u></u></span><b>89 to 97</b></span></td><td class="num">41.0 to 41.3</td><td class="num reloads">151</td></tr>
+              <tr><th scope="row">Lookahead + prefetch</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:78;--w:19.0;--hi:87"><i></i><s></s><u></u></span><b>78 to 87</b></span></td><td class="num">19.0 to 19.1</td><td class="num reloads">151</td></tr>
             </tbody>
           </table>
         </div>
-        <p class="fine">RTX 5080 Laptop, WSL2, <span class="nb">2026-12-15</span>, 4 processes, 64 tokens, before the later kernel changes. <a href="https://github.com/JuL-sezaR/rustile#arcs-trunk-under-a-budget-trunk-only">Full numbers in the README</a>.</p>
+        <p class="fine">RTX 5080 Laptop, WSL2, <span class="nb">2026-12-24</span>, medians of 3 processes, 64 tokens. <a href="https://github.com/JuL-sezaR/rustile#arcs-trunk-under-a-budget-trunk-only">Full numbers in the README</a>.</p>
+      </figure>
+
+      <figure class="result plate--dark">
+        <figcaption class="result-head"><h4 class="h3">The trunk alone, host rows</h4><p>The embedding rows are read on the host. Not comparable with the table above: different weights in the budget.</p></figcaption>
+        <div class="result-scroll" role="region" aria-label="The trunk alone, host rows: results by budget" tabindex="0">
+          <table class="data results" style="--max:81">
+            <thead>
+              <tr><th scope="col">Setting</th><th scope="col">Time per request, ms</th><th scope="col" class="num">Waiting, ms</th><th scope="col" class="num reloads">Reloads</th></tr>
+            </thead>
+            <tbody>
+              <tr><th scope="rowgroup" colspan="4">512 MiB, everything fits</th></tr>
+              <tr><th scope="row">Fits</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:46;--w:0;--hi:51"><i></i><s></s><u></u></span><b>46 to 51</b></span></td><td class="num">0.0</td><td class="num reloads">0</td></tr>
+            </tbody>
+            <tbody>
+              <tr><th scope="rowgroup" colspan="4">240 MiB</th></tr>
+              <tr><th scope="row">LRU</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:73;--w:24.5;--hi:81"><i></i><s></s><u></u></span><b>73 to 81</b></span></td><td class="num">24.5 to 26.1</td><td class="num reloads">160</td></tr>
+              <tr><th scope="row">Lookahead</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:61;--w:14.4;--hi:65"><i></i><s></s><u></u></span><b>61 to 65</b></span></td><td class="num">14.4 to 15.2</td><td class="num reloads">94</td></tr>
+              <tr><th scope="row">Lookahead + prefetch</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:54;--w:2.2;--hi:58"><i></i><s></s><u></u></span><b>54 to 58</b></span></td><td class="num">2.2 to 2.3</td><td class="num reloads">108</td></tr>
+            </tbody>
+            <tbody>
+              <tr><th scope="rowgroup" colspan="4">120 MiB</th></tr>
+              <tr><th scope="row">LRU</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:71;--w:24.1;--hi:79"><i></i><s></s><u></u></span><b>71 to 79</b></span></td><td class="num">24.1 to 26.1</td><td class="num reloads">160</td></tr>
+              <tr><th scope="row">Lookahead</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:66;--w:20.3;--hi:74"><i></i><s></s><u></u></span><b>66 to 74</b></span></td><td class="num">20.3 to 21.8</td><td class="num reloads">133</td></tr>
+              <tr><th scope="row">Lookahead + prefetch</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:58;--w:2.2;--hi:59"><i></i><s></s><u></u></span><b>58 to 59</b></span></td><td class="num">2.2 to 2.3</td><td class="num reloads">147</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="fine">RTX 5080 Laptop, WSL2, <span class="nb">2026-12-24</span>, medians of 3 processes, 64 tokens. <a href="https://github.com/JuL-sezaR/rustile#trunkbench---series-trunk---embedding-host-rows">Full numbers and ranges in the README</a>.</p>
       </figure>
 
       <figure class="result plate--dark">
         <figcaption class="result-head"><h4 class="h3">The question path</h4><p>The whole question path with the embedding table in the budget. 64 tokens, 3 options.</p></figcaption>
         <div class="result-scroll" role="region" aria-label="The question path: results by budget" tabindex="0">
-          <table class="data results" style="--max:165">
+          <table class="data results" style="--max:185">
             <thead>
               <tr><th scope="col">Setting</th><th scope="col">Time per request, ms</th><th scope="col" class="num">Waiting, ms</th><th scope="col" class="num reloads">Reloads</th></tr>
             </thead>
             <tbody>
               <tr><th scope="rowgroup" colspan="4">1536 MiB, everything fits</th></tr>
-              <tr><th scope="row">Fits</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:88.6;--w:0"><i></i><s></s></span><b>88.6</b></span></td><td class="num">0.0</td><td class="num reloads">0</td></tr>
+              <tr><th scope="row">Fits</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:98;--w:0;--hi:111"><i></i><s></s><u></u></span><b>98 to 111</b></span></td><td class="num">0.0</td><td class="num reloads">0</td></tr>
             </tbody>
             <tbody>
               <tr><th scope="rowgroup" colspan="4">768 MiB</th></tr>
-              <tr><th scope="row">LRU</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:142.5;--w:51.1"><i></i><s></s></span><b>142.5</b></span></td><td class="num">51.1</td><td class="num reloads">228</td></tr>
-              <tr><th scope="row">Lookahead</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:148.9;--w:53.2"><i></i><s></s></span><b>148.9</b></span></td><td class="num">53.2</td><td class="num reloads">227</td></tr>
-              <tr><th scope="row">Lookahead + prefetch</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:131.9;--w:18.4"><i></i><s></s></span><b>131.9</b></span></td><td class="num">18.4</td><td class="num reloads">227</td></tr>
+              <tr><th scope="row">LRU</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:159;--w:53.1;--hi:170"><i></i><s></s><u></u></span><b>159 to 170</b></span></td><td class="num">53.1 to 54.2</td><td class="num reloads">228</td></tr>
+              <tr><th scope="row">Lookahead</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:150;--w:51.9;--hi:153"><i></i><s></s><u></u></span><b>150 to 153</b></span></td><td class="num">51.9 to 53.8</td><td class="num reloads">227</td></tr>
+              <tr><th scope="row">Lookahead + prefetch</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:129;--w:18.1;--hi:150"><i></i><s></s><u></u></span><b>129 to 150</b></span></td><td class="num">18.1 to 18.4</td><td class="num reloads">227</td></tr>
             </tbody>
             <tbody>
               <tr><th scope="rowgroup" colspan="4">512 MiB</th></tr>
-              <tr><th scope="row">LRU</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:162.4;--w:64.8"><i></i><s></s></span><b>162.4</b></span></td><td class="num">64.8</td><td class="num reloads">315</td></tr>
-              <tr><th scope="row">Lookahead</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:163.3;--w:65.1"><i></i><s></s></span><b>163.3</b></span></td><td class="num">65.1</td><td class="num reloads">319</td></tr>
-              <tr><th scope="row">Lookahead + prefetch</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:140.2;--w:19.6"><i></i><s></s></span><b>140.2</b></span></td><td class="num">19.6</td><td class="num reloads">322</td></tr>
+              <tr><th scope="row">LRU</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:161;--w:65.1;--hi:181"><i></i><s></s><u></u></span><b>161 to 181</b></span></td><td class="num">65.1 to 69.4</td><td class="num reloads">315</td></tr>
+              <tr><th scope="row">Lookahead</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:160;--w:64.8;--hi:185"><i></i><s></s><u></u></span><b>160 to 185</b></span></td><td class="num">64.8 to 67.7</td><td class="num reloads">319</td></tr>
+              <tr><th scope="row">Lookahead + prefetch</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:133;--w:19.5;--hi:160"><i></i><s></s><u></u></span><b>133 to 160</b></span></td><td class="num">19.5 to 19.7</td><td class="num reloads">322</td></tr>
             </tbody>
           </table>
         </div>
-        <p class="fine">RTX 5080 Laptop, WSL2, <span class="nb">2026-12-21</span>, one process, median of 20. <a href="https://github.com/JuL-sezaR/rustile#arcs-question-path-under-a-budget-whole-question-path">Full numbers and ranges in the README</a>.</p>
+        <p class="fine">RTX 5080 Laptop, WSL2, <span class="nb">2026-12-24</span>, medians of 3 processes, 64 tokens. <a href="https://github.com/JuL-sezaR/rustile#arcs-question-path-under-a-budget-whole-question-path">Full numbers and ranges in the README</a>.</p>
       </figure>
 
       <figure class="result plate--dark">
         <figcaption class="result-head"><h4 class="h3">The question path, host rows</h4><p>The embedding rows are read on the host, so the table never takes budget. Not comparable with the table above.</p></figcaption>
         <div class="result-scroll" role="region" aria-label="The question path, host rows: results by budget" tabindex="0">
-          <table class="data results" style="--max:165">
+          <table class="data results" style="--max:152">
             <thead>
               <tr><th scope="col">Setting</th><th scope="col">Time per request, ms</th><th scope="col" class="num">Waiting, ms</th><th scope="col" class="num reloads">Reloads</th></tr>
             </thead>
             <tbody>
               <tr><th scope="rowgroup" colspan="4">1024 MiB, everything fits</th></tr>
-              <tr><th scope="row">Fits</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:95.4;--w:0"><i></i><s></s></span><b>95.4</b></span></td><td class="num">0.0</td><td class="num reloads">0</td></tr>
+              <tr><th scope="row">Fits</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:91;--w:0;--hi:109"><i></i><s></s><u></u></span><b>91 to 109</b></span></td><td class="num">0.0</td><td class="num reloads">0</td></tr>
             </tbody>
             <tbody>
               <tr><th scope="rowgroup" colspan="4">480 MiB</th></tr>
-              <tr><th scope="row">LRU</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:124.0;--w:26.6"><i></i><s></s></span><b>124.0</b></span></td><td class="num">26.6</td><td class="num reloads">176</td></tr>
-              <tr><th scope="row">Lookahead</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:120.4;--w:26.1"><i></i><s></s></span><b>120.4</b></span></td><td class="num">26.1</td><td class="num reloads">175</td></tr>
-              <tr><th scope="row">Lookahead + prefetch</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:108.3;--w:2.2"><i></i><s></s></span><b>108.3</b></span></td><td class="num">2.2</td><td class="num reloads">189</td></tr>
+              <tr><th scope="row">LRU</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:126;--w:26.8;--hi:136"><i></i><s></s><u></u></span><b>126 to 136</b></span></td><td class="num">26.8 to 28.0</td><td class="num reloads">176</td></tr>
+              <tr><th scope="row">Lookahead</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:127;--w:26.6;--hi:139"><i></i><s></s><u></u></span><b>127 to 139</b></span></td><td class="num">26.6 to 28.2</td><td class="num reloads">175</td></tr>
+              <tr><th scope="row">Lookahead + prefetch</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:112;--w:2.3;--hi:134"><i></i><s></s><u></u></span><b>112 to 134</b></span></td><td class="num">2.3 to 2.4</td><td class="num reloads">189</td></tr>
             </tbody>
             <tbody>
               <tr><th scope="rowgroup" colspan="4">240 MiB</th></tr>
-              <tr><th scope="row">LRU</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:146.8;--w:48.0"><i></i><s></s></span><b>146.8</b></span></td><td class="num">48.0</td><td class="num reloads">322</td></tr>
-              <tr><th scope="row">Lookahead</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:137.0;--w:38.6"><i></i><s></s></span><b>137.0</b></span></td><td class="num">38.6</td><td class="num reloads">256</td></tr>
-              <tr><th scope="row">Lookahead + prefetch</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:114.8;--w:2.3"><i></i><s></s></span><b>114.8</b></span></td><td class="num">2.3</td><td class="num reloads">276</td></tr>
+              <tr><th scope="row">LRU</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:146;--w:48.7;--hi:152"><i></i><s></s><u></u></span><b>146 to 152</b></span></td><td class="num">48.7 to 50.9</td><td class="num reloads">322</td></tr>
+              <tr><th scope="row">Lookahead</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:136;--w:39.2;--hi:142"><i></i><s></s><u></u></span><b>136 to 142</b></span></td><td class="num">39.2 to 40.2</td><td class="num reloads">256</td></tr>
+              <tr><th scope="row">Lookahead + prefetch</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:110;--w:2.4;--hi:117"><i></i><s></s><u></u></span><b>110 to 117</b></span></td><td class="num">2.4</td><td class="num reloads">276</td></tr>
             </tbody>
           </table>
         </div>
-        <p class="fine">RTX 5080 Laptop, WSL2, <span class="nb">2026-12-21</span>, one process, median of 20. <a href="https://github.com/JuL-sezaR/rustile#questionbench---embedding-host-rows">Full numbers and ranges in the README</a>.</p>
+        <p class="fine">RTX 5080 Laptop, WSL2, <span class="nb">2026-12-24</span>, medians of 3 processes, 64 tokens. <a href="https://github.com/JuL-sezaR/rustile#questionbench---embedding-host-rows">Full numbers and ranges in the README</a>.</p>
       </figure>
 
       <div class="findings">
         <h3 class="h2">What the tables show</h3>
         <ul>
           <li><h4 class="h3">Same bits, every time</h4><p>Evicting changed no answer, in any row of any table.</p></li>
-          <li><h4 class="h3">Waiting is the cost</h4><p>At 768 MiB the question path goes from 88.6 ms to about 142 to 149 ms, and most of the extra time is waiting on copies.</p></li>
-          <li><h4 class="h3">Prefetch cuts the wait</h4><p>From 51 ms to 18 ms at 768 MiB, and down to about 2 ms with the rows read on the host.</p></li>
-          <li><h4 class="h3">A quarter budget runs</h4><p>240 MiB works once the embedding table stays on the host.</p></li>
+          <li><h4 class="h3">Waiting is the cost</h4><p>Without prefetch, a question at 768 MiB takes 150 to 170 ms instead of 98 to 111. About 53 ms of that is waiting on copies.</p></li>
+          <li><h4 class="h3">Prefetch cuts the wait</h4><p>At 768 MiB a question waits 18 ms instead of about 53. With the rows read on the host, about 2 ms of waiting is left. Prefetch wins back only part of the lost time.</p></li>
+          <li><h4 class="h3">A quarter budget runs</h4><p>With the embedding table on the host, the question path runs in 240 MiB and the trunk in 120 MiB.</p></li>
+          <li><h4 class="h3">512 tokens, same wait</h4><p>The wait for copies is about what it is at 64, and the request is two to four times as long. Some question runs there wait less with prefetch but finish no clearly sooner. Why is not known.</p></li>
         </ul>
       </div>
 
       <div class="not-shown plate--dark">
         <h3 class="h3">What they don't show</h3>
         <ul class="ticks">
-          <li>A whole model number. This is one laptop at 64 tokens.</li>
-          <li>That host rows are faster or slower. The ranges overlap and each is one process.</li>
-          <li>A lookahead win in the first two tables. The order is only declared inside each call.</li>
+          <li>A whole model number. This is one laptop.</li>
+          <li>That host rows are faster or slower when both fit. Their ranges overlap.</li>
+          <li>A steady lookahead win with the table in the budget. At 512 tokens the question path is slower with it, cause unknown.</li>
         </ul>
       </div>
     </div>

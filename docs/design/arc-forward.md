@@ -418,7 +418,7 @@ resident 803,932,736. All `tilekernels` tests pass (debug build).
 
 Not done, and still open in #26: sequences over 64 tokens, and the two
 performance items (a bias-free linear entry, the rotary tables built once per
-pass), which wait for a timed trunk.
+pass), which wait for a timed trunk. (Done since, see "Long sequences".)
 
 ## Rotary range (2026-12-15)
 
@@ -780,9 +780,75 @@ only checked to be accepted). The manifest's `base_model.trunk_lower_digest`,
 which covers the embedding table, layers 0 to 11 and the final norm, could not
 be reproduced (the manifest names a `lower_digest` but does not say how it
 computes), so whether the release's trunk is the one the head was trained on is
-unchecked. Timing: `arcmodel/examples/questionbench.rs` was run once, in one
-process, on 2026-12-21 (see the README); it is one sample, with no spread between
-processes.
+unchecked. Timing: `arcmodel/examples/questionbench.rs`, run on 2026-12-24 in 3
+processes at 64 tokens and 2 at 512 (see the README).
+
+## Recheck on the merged code (2026-12-23)
+
+Every real-file check and the workspace tests, run once each at commit
+`14d768d`, RTX 5080 Laptop (driver 621.47), WSL2. All passed. Long sequences,
+the question head and host rows are in `main` (pull requests #35 to #40). The
+commit tested is on `m2-finish`, which is ahead of `main` by tests, two
+benchmark columns with their table script, and the write-up of one trunk run;
+it changes no file under a crate's `src/`. The model and reference files have
+the sha256 recorded before.
+
+| Command | Tests run | Failed |
+|---|---|---|
+| `cargo test --release -p arcmodel --test trunk --test signals --test question`, ignored tests | 24: trunk 17, signals 1, question 6 | 0 |
+| `cargo test --release -p arcmodel --example trunkbench --example questionbench`, ignored tests | 3: 2 and 1 | 0 |
+| `cargo test --release -p weights --test arc`, ignored test | 1 | 0 |
+| `cargo test --workspace` | 427 (26 more are ignored) | 0 |
+
+The largest errors, relative unless marked. "Before" is this document's figure:
+2026-12-15 for the layers, intermediates and rotary tables, 2026-12-20 for the
+rest.
+
+| Check | Now | Before | Limit |
+|---|---|---|---|
+| Lower layers one by one, 23 tokens (worst: layer 3) | 1.3e-6 | 1.3e-6 | 1e-4 |
+| Intermediates in layers 0 and 3 (worst: layer 3's attention) | 1.9e-6 | 1.9e-6 | 1e-4 |
+| Rotary tables, absolute: `dbg.cos`, `dbg.sin` | 8.9e-7, 5.7e-7 | 8.9e-7, 5.7e-7 | 2e-6 |
+| Chained through the final norm, 23 tokens | 8.8e-7 | 8.8e-7 | 1e-4 |
+| Final norm at 321 tokens | 3.3e-6 (1.5e-4 absolute) | 3.3e-6 (1.5e-4) | 1e-4 |
+| Final norm at 512 tokens | 3.2e-6 (1.4e-4 absolute) | 3.2e-6 (1.4e-4) | 1e-4 |
+| First 23 rows of 512 tokens against the 23-token reference | 9.3e-7 | 9.3e-7 | 1e-4 |
+| Upper layers one by one, 69 tokens (worst: layer 23) | 1.4e-6 | 1.4e-6 | 1e-4 |
+| All 24 layers chained, 69 tokens | 1.3e-6 | 1.3e-6 | 1e-4 |
+| Question logits, 12 rows, per logit | 4.5e-6 | 4.5e-6 | 1e-4 |
+| Question probabilities, 12 rows, absolute | 1.1e-6 | 1.1e-6 | 1e-4 |
+| Signal heads against the reference's heads, 26 requests, absolute | 3.5e-6 | 3.5e-6 | 1e-4 |
+| Signal heads against the published results, absolute: largest, mean | 0.0254, 0.0012 | 0.0254, 0.0012 | 0.04, 0.003 |
+
+The checks that compare bits print no error and passed: the embedding rows
+against the reference; `trunk` against its layers run one by one at 65 tokens;
+768 MiB against room for everything at 23 and 512 tokens (66 evictions after
+the second request, all clean, as before); 600 MiB against room for everything
+for two questions; and host rows against the device table, for the trunk at 23
+and 321 tokens and for two questions. All 12 questions have the reference's top
+option.
+
+**The three access plan tests** are new. Each runs one pass with room for
+everything and a prefetch depth of 28, and reads the trace.
+
+- `the_trunk_prefetches_its_weights_in_the_order_it_uses_them` adds that every
+  weight after the embedding table is prefetched once, in the order the pass
+  uses them, and that none is reloaded without a prefetch before it.
+- `the_trunk_with_host_rows_prefetches_its_layers_and_never_the_table` adds the
+  same for host rows, from layer 1 to the norm, with no prefetch of the table;
+  a table declared ahead of layer 0 would not show.
+- `the_question_prefetches_its_weights_in_the_order_it_uses_them` adds the same
+  for a question of 69 tokens, through all 24 layers, the norm and the
+  pointer's three tensors.
+
+None of the three sees whether the first stage was declared, a second
+declaration of a tensor already on the device, or two neighbouring later stages
+asked for the other way round.
+
+**Not checked.** The tests in `trunkbench` and `questionbench` that are not
+ignored: none of the four commands runs them. The ignored kernel test
+`wide_row` (softmax over 248,320 columns, run by hand). Nothing over 512 tokens
+was run. Nothing was timed. The raw output of this run is not in the repository.
 
 ## Reference files
 

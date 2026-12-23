@@ -17,10 +17,19 @@ use arcmodel::{
     EPS, Embedding, HIDDEN, LAYERS, MAX_TOKENS, ModelError, embed, layer, mixer, mixer_tapped, mlp,
     trunk, trunk_with,
 };
-use common::{EVERYTHING, IDS, Reference, compare, host, ids_repeated, load_arc};
+use common::{
+    EVERYTHING, IDS, PREFETCH_DEPTH, Reference, assert_plan_followed, compare, host, ids_repeated,
+    load_arc, load_arc_with,
+};
 use cutile::half::bf16;
+use tiermem::{Config, Manager, Policy, TensorId};
 use tilekernels::rmsnorm_zero_centered;
-use weights::arc::{MODEL, NORM};
+use weights::arc::{ArcWeights, MODEL, NORM};
+
+/// The final norm's weight.
+fn norm_id(arc: &ArcWeights) -> TensorId {
+    arc.find(MODEL, NORM).and_then(|t| t.id).expect("the norm")
+}
 
 /// The names `mixer_tapped` gives a full attention layer's intermediates,
 /// with the reference's names for them (saved for layer 3).
@@ -188,7 +197,7 @@ fn the_trunk_gives_the_bits_of_its_layers_run_one_by_one() {
     for i in 0..LAYERS {
         x = layer(&mut m, &arc, i, &x).expect("layer");
     }
-    let norm = arc.find(MODEL, NORM).and_then(|t| t.id).expect("the norm");
+    let norm = norm_id(&arc);
     m.ensure_resident(&[norm]).expect("resident");
     let w = m.tensor::<bf16>(norm).expect("the norm's tensor");
     let want = bits(&host(&rmsnorm_zero_centered(&x, w, EPS).expect("norm")));
@@ -305,6 +314,39 @@ fn the_trunk_leaves_no_access_plan_behind() {
     m.expect_accesses(&arc.layer(0)).unwrap();
     trunk(&mut m, &arc, &IDS).expect("trunk");
     assert_eq!(m.expected_accesses(), 0);
+}
+
+/// A new manager with room for everything and automatic prefetch.
+fn load_arc_prefetching() -> (Manager, ArcWeights) {
+    load_arc_with(Config {
+        prefetch_depth: PREFETCH_DEPTH,
+        ..Config::new(EVERYTHING, Policy::EvictLookahead)
+    })
+}
+
+/// The bits do not depend on the plan, so a plan that differs from the pass
+/// would only show as a slower one. This looks at what was prefetched.
+#[test]
+#[ignore = "needs ARC 1.0's files; set ARC_DIR"]
+fn the_trunk_prefetches_its_weights_in_the_order_it_uses_them() {
+    let (mut m, arc) = load_arc_prefetching();
+    trunk(&mut m, &arc, &IDS).expect("trunk");
+    let mut order = vec![arc.embedding().expect("the table")];
+    order.extend((0..LAYERS).flat_map(|i| arc.layer(i)));
+    order.push(norm_id(&arc));
+    assert_plan_followed(&m, &order, 1);
+}
+
+/// A table declared ahead of layer 0 would not show here: that declaration is
+/// dropped, unprefetched, when layer 0 is asked for.
+#[test]
+#[ignore = "needs ARC 1.0's files; set ARC_DIR"]
+fn the_trunk_with_host_rows_prefetches_its_layers_and_never_the_table() {
+    let (mut m, arc) = load_arc_prefetching();
+    trunk_with(&mut m, &arc, &IDS, Embedding::HostRows).expect("trunk_with");
+    let mut order: Vec<TensorId> = (0..LAYERS).flat_map(|i| arc.layer(i)).collect();
+    order.push(norm_id(&arc));
+    assert_plan_followed(&m, &order, arc.layer(0).len());
 }
 
 #[test]
