@@ -2,18 +2,19 @@
 //! rows. Errors of one sign do not cancel, so this is a hard case for the
 //! linear limit of `docs/design/kernels.md`. Needs a GPU.
 //!
-//! `linear::<bf16>` (BF16 `x` as well, a single `mma` carried along the row) is
-//! **not** asserted here: it misses the limit on these rows, at 2.3, 5.3 and
-//! 12.1 times it for K = 1024, 2048 and 3584 (RTX 5080 Laptop, driver 621.47,
-//! 2026-12-26). The tensor cores' accumulator truncates. ARC does not use that
-//! kernel.
+//! `linear::<bf16>` (BF16 `x` as well, a single `mma` carried along the row)
+//! misses the limit on these rows, at 2.3, 5.3 and 12.1 times it for
+//! K = 1024, 2048 and 3584 (RTX 5080 Laptop, driver 621.47, 2026-12-26): issue
+//! #42. The error grows with K; the likely cause, not shown, is that the
+//! tensor cores' accumulator truncates. Its assertion is the ignored test
+//! below, which fails until the issue is fixed. ARC does not use that kernel.
 
 mod common;
 
 use common::{dev, host, rnd, to_f64s, worst};
 use cutile::half::bf16;
 use cutile::prelude::Tensor;
-use tilekernels::{linear_bf16w, linear_bf16w_split, reference};
+use tilekernels::{linear, linear_bf16w, linear_bf16w_split, reference};
 
 /// Deterministic values in (0, 1].
 fn positive(n: usize, seed: u64) -> Vec<f32> {
@@ -64,4 +65,25 @@ fn all_positive_inputs_stay_within_the_linear_limit() {
         assert!(today <= 1.0, "linear_bf16w at k = {k}: {today:.3}");
         assert!(split <= 1.0, "linear_bf16w_split at k = {k}: {split:.3}");
     }
+}
+
+#[test]
+#[ignore = "issue #42: linear::<bf16> misses the limit on same-sign rows"]
+fn bf16_linear_on_all_positive_rows_stays_within_the_linear_limit() {
+    let (m, n) = (65, 65);
+    let ratios = [1024, 2048, 3584].map(|k| {
+        // The rows of the test above, `x` rounded to BF16, with a reference of
+        // their own.
+        let xs: Vec<bf16> = positive(m * k, 1).into_iter().map(bf16::from_f32).collect();
+        let ws: Vec<bf16> = positive(n * k, 2).into_iter().map(bf16::from_f32).collect();
+        let (want, scale) = reference::linear(&to_f64s(&xs), &to_f64s(&ws), None, m, k, n);
+        let y = linear(&dev(xs, &[m, k]), &dev(ws, &[n, k]), None).expect("linear");
+        let ratio = over_limit(&y, &want, &scale);
+        println!("all-positive {m}x{k}x{n}: error / limit: linear::<bf16> {ratio:.3}");
+        (k, ratio)
+    });
+    assert!(
+        ratios.iter().all(|&(_, ratio)| ratio <= 1.0),
+        "linear::<bf16>, (k, error / limit): {ratios:?}"
+    );
 }

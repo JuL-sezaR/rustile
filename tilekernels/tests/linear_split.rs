@@ -252,6 +252,106 @@ fn results_at_the_edge_of_f32_do_not_become_nan() {
     assert_eq!(split(&x, &w, (1, 2, 1)), [f32::MAX]);
 }
 
+/// The sum of the K tiles at the ends of F32: four tiles of 32, `w` all ones,
+/// one row of `x` for each case. The class of every result, finite, `inf` or
+/// NaN, is that of `linear_bf16w`, and that of the exact sum except on the last
+/// rows, where a running sum passes `f32::MAX` although the whole does not:
+/// both kernels give `inf` there.
+#[test]
+fn sums_at_the_edge_over_several_k_tiles() {
+    let k = 128;
+    let max = f32::MAX;
+    let row = |at: &[(usize, f32)]| {
+        let mut row = vec![0.0f32; k];
+        for &(i, v) in at {
+            row[i] = v;
+        }
+        row
+    };
+    // A tile at a time these round the running sum up, to `max` and then past
+    // it, although the exact sum stays below.
+    let half = 2f32.powi(102) + 2f32.powi(79);
+    let rounds_up = row(&[
+        (0, max - 2f32.powi(105)),
+        (32, half),
+        (33, half),
+        (64, half),
+        (65, half),
+        (96, 2f32.powi(102)),
+        (97, 2f32.powi(102)),
+    ]);
+    let negated: Vec<f32> = rounds_up.iter().map(|v| -v).collect();
+    // (case, row, whether a running sum passes `f32::MAX` and the whole not)
+    let cases = [
+        ("stays past MAX", row(&[(0, max), (32, max)]), false),
+        ("stays past -MAX", row(&[(0, -max), (40, -max)]), false),
+        (
+            "inf in tile 1",
+            row(&[(0, 1.0), (40, f32::INFINITY)]),
+            false,
+        ),
+        (
+            "-inf in tile 2",
+            row(&[(0, 1.0), (70, f32::NEG_INFINITY)]),
+            false,
+        ),
+        (
+            "inf, then -inf",
+            row(&[(40, f32::INFINITY), (100, f32::NEG_INFINITY)]),
+            false,
+        ),
+        ("NaN in tile 2", row(&[(0, max), (70, f32::NAN)]), false),
+        (
+            "half + half",
+            row(&[(0, max / 2.0), (32, max / 2.0)]),
+            false,
+        ),
+        (
+            "-half - half",
+            row(&[(0, -max / 2.0), (96, -max / 2.0)]),
+            false,
+        ),
+        (
+            "just below MAX",
+            row(&[(0, max - 2f32.powi(105)), (32, half), (33, half)]),
+            false,
+        ),
+        (
+            "past MAX and back",
+            row(&[(0, max), (32, max), (64, -max)]),
+            true,
+        ),
+        ("rounds up", rounds_up, true),
+        ("rounds up, negative", negated, true),
+    ];
+    let m = cases.len();
+    let x: Vec<f32> = cases.iter().flat_map(|c| c.1.iter().copied()).collect();
+    let w = vec![bf16::ONE; k];
+    let (want, scale) = reference::linear(&to_f64s(&x), &to_f64s(&w), None, m, k, 1);
+    let got = split(&x, &w, (m, k, 1));
+    let today = host(&linear_bf16w(&dev(x, &[m, k]), &dev(w, &[1, k]), None).expect("today"));
+    let class = |v: f32| (v.is_nan(), v.is_infinite().then_some(v > 0.0));
+    // All of them first, so that a failure shows the other rows too.
+    for (i, (label, _, _)) in cases.iter().enumerate() {
+        let (g, t, exact) = (got[i], today[i], want[i] as f32);
+        println!("{label}: split {g:e}, linear_bf16w {t:e}, exact {exact:e}");
+    }
+    for (i, (label, _, on_the_way)) in cases.iter().enumerate() {
+        let (g, t) = (got[i], today[i]);
+        assert_eq!(class(g), class(t), "{label}: {g:e}, linear_bf16w {t:e}");
+        if *on_the_way {
+            continue;
+        }
+        // The exact sum in F32.
+        let exact = want[i] as f32;
+        assert_eq!(class(g), class(exact), "{label}: {g:e}, want {exact:e}");
+        if exact.is_finite() {
+            let ratio = over_limit(&[g], &want[i..=i], &scale[i..=i]);
+            assert!(ratio <= 1.0, "{label}: {g:e}, want {:e}", want[i]);
+        }
+    }
+}
+
 #[test]
 fn arguments_that_do_not_fit_are_shape_errors() {
     let x = api::zeros::<f32>(&[3, 8]).sync().expect("x");

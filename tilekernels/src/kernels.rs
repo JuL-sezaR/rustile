@@ -247,11 +247,14 @@ pub(crate) mod entries {
     /// every product is exact in `f32` and no piece is larger than `x`. An
     /// `inf` or a NaN stays whole in the first piece.
     ///
-    /// The `mma` accumulator truncates instead of rounding, which adds up over
-    /// a long row. So each tile along `k` is accumulated on its own, smallest
-    /// piece first, and the tiles are summed in `f32` with the rounding error
-    /// of each addition carried along. `tests/linear_split.rs` holds the
-    /// result to the limit.
+    /// With one `mma` accumulator carried along the row, the error of rows
+    /// whose terms share a sign grew with `k` past the limit. The likely cause
+    /// is that the tensor cores' accumulator truncates; that is inferred from
+    /// the errors, not shown. So each tile along `k` is accumulated on its own,
+    /// smallest piece first, and the tiles are summed in `f32` with the
+    /// rounding error of each addition carried along, which removed the growth
+    /// on the rows measured. `tests/linear_split.rs` and `tests/same_sign.rs`
+    /// hold the result to the limit.
     fn split_product<const BM: i32, const BN: i32, const BK: i32>(
         x: &Tensor<f32, { [-1, -1] }>,
         w: &Tensor<bf16, { [-1, -1] }>,
