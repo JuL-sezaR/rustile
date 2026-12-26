@@ -103,3 +103,37 @@ after argument by argument and found no difference. Rulings:
   as ruled at the design. The memory is safe, `arcmodel` does not do it, and the
   documentation of `Queue` says not to. If wrong: the budget is exceeded until
   the wait.
+
+## 2026-12-26: Task 2, before and after (GRAY)
+
+`41325ca` against `a0d48b8`, processes in turns with the order swapped each
+round; 5 processes per version for the trunk, 3 for the question path. Run by an
+agent, not by the user. Medians of the processes' medians, in ms; the table was
+computed again by ORANGE from the
+[raw outputs](../benchmarks/2026-12-26-m2.5-task2-before-after/).
+
+| Everything fits | Before | After | Change |
+|---|---|---|---|
+| Trunk, 64 tokens | 40.4 (39.0 to 42.7) | 27.1 (27.0 to 27.2) | -33% |
+| Trunk, 512 tokens | 160.9 (156.8 to 170.3) | 142.2 (141.1 to 144.6) | -12% |
+| Question path, 64 tokens | 80.8 (78.5 to 81.9) | 55.4 (55.3 to 57.1) | -31% |
+| Question path, 512 tokens | 313.9 (306.5 to 320.6) | 277.8 (277.6 to 281.3) | -12% |
+
+Under a budget, at 64 tokens every configuration gained 18 to 33%. At 512 tokens
+the medians fell by 5 to 11%, and most of those are inside the 10% variance or
+overlap, so they are **not claimed**. Reloads, bytes moved and prefetches were
+the same in all 36 configurations, and every process passed its own bit check.
+
+| Trace, per trunk request | 64 tokens | 512 tokens |
+|---|---|---|
+| Launches | 518 to 259 | 518 to 259 |
+| Zero-fills | 259 to 0 | 259 to 0 |
+| Host waits | 521 to 16 | 521 to 16 |
+| GPU idle | 12.7 to 1.7 ms | 21.1 to 3.2 ms |
+
+Peak device memory (`nvidia-smi` every 100 ms, 3 runs each): the same at 64
+tokens, 32 MiB higher at 512. That is the memory a layer's results keep until
+its wait. Shorter peaks could be missed.
+
+**Verdict: Task 2 is kept.** Launch overhead is now 2 to 6% of a pass, so what is
+left is kernel time.
