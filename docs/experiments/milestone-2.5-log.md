@@ -132,8 +132,9 @@ the same in all 36 configurations, and every process passed its own bit check.
 | GPU idle | 12.7 to 1.7 ms | 21.1 to 3.2 ms |
 
 Peak device memory (`nvidia-smi` every 100 ms, 3 runs each): the same at 64
-tokens, 32 MiB higher at 512. That is the memory a layer's results keep until
-its wait. Shorter peaks could be missed.
+tokens, 32 MiB higher at 512. A layer's results now stay allocated until its
+wait, which would explain it, but the samples do not show the cause. Shorter
+peaks could be missed.
 
 **Verdict: Task 2 is kept.** Launch overhead is now 2 to 6% of a pass, so what is
 left is kernel time.
