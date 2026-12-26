@@ -1660,9 +1660,12 @@ What this does not show:
   finds no room is not counted. A copy that was started and then fails is
   reported by the next `ensure_resident` of that tensor, which leaves it
   spilled.
-- No test makes a real copy fail; that needs a faulting device. The copy to
-  the host does not take cutile's access leases, so it does not see a kernel
-  write still in flight on the tensor (issue #32).
+- No test makes a real copy fail; that needs a faulting device.
+- A tensor that a kernel may still be writing, such as the output of a queue
+  not yet waited for, is not copied to the host: an eviction or `write_back`
+  that needs the copy fails with `TierError::Device` until the writer has been
+  waited for, and a write-behind only counts the failure. `estimate` does not
+  see kernels in flight, so it does not predict this.
 - The trace holds `Config::trace_capacity` events (a million by default).
   Later ones are only counted (`Trace::dropped`, and in the Chrome export)
   until `clear_trace`.
