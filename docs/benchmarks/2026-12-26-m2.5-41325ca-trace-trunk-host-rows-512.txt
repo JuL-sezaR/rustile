@@ -1,0 +1,57 @@
+# trace base/trunk512.sqlite
+kernels per request (period) = 518; requests in trace = 54; sequence mismatches vs period = 0
+config 0: requests 0..5; warmup = 0..0, timed = [1, 2, 3, 4, 5]
+
+## Per timed request (ms unless stated)
+| req | wall | kernel sum | GPU idle | busy (union) | launches | gap mean us | gap median us | overlaps |
+|---|---|---|---|---|---|---|---|---|
+| 1 | 162.80 | 142.66 | 20.15 | 142.65 | 518 | 38.98 | 33.81 | 0 |
+| 2 | 160.61 | 142.16 | 18.30 | 142.31 | 518 | 31.50 | 28.10 | 0 |
+| 3 | 165.94 | 143.00 | 22.83 | 143.11 | 518 | 41.68 | 36.55 | 0 |
+| 4 | 166.55 | 142.32 | 24.12 | 142.43 | 518 | 43.97 | 37.24 | 0 |
+| 5 | 162.64 | 142.41 | 20.12 | 142.52 | 518 | 36.28 | 34.33 | 0 |
+
+wall median 162.80 ms (min 160.61, max 166.55); trunkbench printed median 163.80 ms
+
+## Mean over timed requests, per kernel name
+| kernel | launches/req | total ms/req | mean us | share of wall |
+|---|---|---|---|---|
+| linear_mixed_f32_no_bias_entry | 93.0 | 62.97 | 677.1 | 38.5% |
+| causal_conv_silu_entry | 9.0 | 43.27 | 4808.3 | 26.4% |
+| gated_delta_entry | 9.0 | 23.78 | 2641.9 | 14.5% |
+| causal_attention_entry | 3.0 | 10.75 | 3584.0 | 6.6% |
+| full_entry | 259.0 | 0.96 | 3.7 | 0.6% |
+| take_blocks_entry | 33.0 | 0.20 | 6.0 | 0.1% |
+| rmsnorm_zero_centered_f32_entry | 31.0 | 0.17 | 5.4 | 0.1% |
+| silu_mul_entry | 21.0 | 0.15 | 7.0 | 0.1% |
+| add_entry | 24.0 | 0.10 | 4.1 | 0.1% |
+| rmsnorm_f32_entry | 9.0 | 0.09 | 10.2 | 0.1% |
+| sigmoid_mul_entry | 3.0 | 0.03 | 9.6 | 0.0% |
+| rotate_pairs_entry | 6.0 | 0.02 | 4.1 | 0.0% |
+| delta_decay_entry | 9.0 | 0.01 | 1.5 | 0.0% |
+| sigmoid_entry | 9.0 | 0.01 | 0.8 | 0.0% |
+| **all** | 518.0 | 142.51 | 275.1 | 87.1% |
+
+## Mean over timed requests, host API and transfers (count, host ms)
+- cuStreamSynchronize (host waits): 521.0 per request, 152.925 ms
+- cuEventSynchronize: 0.0 per request, 0.000 ms
+- callbacks: 0.0 per request, 0.000 ms
+- cuMemAllocAsync: 261.2 per request, 0.473 ms
+- cuMemFreeAsync: 259.6 per request, 0.193 ms
+- cuMemAllocHost/cuMemHostAlloc: 0.0 per request, 0.000 ms
+- cuMemFreeHost: 0.0 per request, 0.000 ms
+- cuLaunchKernel (host): 517.8 per request, 4.740 ms
+- cuStreamQuery (polls): 0.0 per request, 0.000 ms
+- HtoD copies (count, MiB): 2.4 per request, 2.400 MiB
+- DtoH copies in window (count, MiB): 0.0 per request, 0.000 MiB
+- mean kernel-to-kernel gap: 38.48 us (median 34.01 us; over non-overlapping gaps only 38.48 us)
+- GPU idle per request: 21.11 ms = 12.9% of wall
+
+## Idle decomposition and upper bounds (mean per timed request, ms)
+- gaps with a host wait across them: 19.89 ms in 517.0 gaps
+- gaps without a host wait: 0.00 ms
+- gaps adjacent to a fill (either side): 19.89 ms
+- fill kernels' own GPU time: 0.962 ms
+- UPPER BOUND removing all fills: 20.81 ms (span from last non-fill kernel before each fill run to first one after)
+- UPPER BOUND removing all waits (only idle inside gaps that host-wait): 19.89 ms
+- UPPER BOUND on any change: GPU idle 21.11 ms
