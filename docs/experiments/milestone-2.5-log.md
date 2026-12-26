@@ -188,6 +188,8 @@ Error divided by the limit, rows of one sign
 What makes the difference is a fresh sum for every 32 columns, and carrying
 along what each addition of those sums rounds away.
 
+Raw: `docs/benchmarks/2026-12-26-m2.5-{a0d48b8,09502f4}-accuracy-*.txt`.
+
 | Check on ARC | Limit | Before | After |
 |---|---|---|---|
 | Trunk, worst relative error | 1e-4 | 3.3e-6 | 4.0e-6 |
@@ -285,3 +287,14 @@ BLUE tried summing at a smaller scale, so that rows close to the largest F32
 value cannot overflow midway. Today's kernel overflows on the same rows, in all
 that were tried, so the change was taken out again and the edge is documented.
 The kernel is the one that was measured.
+
+## 2026-12-26: final reviews
+
+**Task 4, built (RED): 78/100**, nothing critical. Two figures were labelled more
+loosely than the runs allow; corrected.
+
+**Whole branch (a Rust reviewer that had not seen the work): ready with fixes**,
+nothing critical, no fault found in the queue, the split product or the estimate.
+It found one hole between Task 2 and `tiermem` that the reviews of single tasks
+had missed: a result given to a manager before the wait could be copied to the
+host while a kernel still writes it. ARC does not do that. Being fixed.
