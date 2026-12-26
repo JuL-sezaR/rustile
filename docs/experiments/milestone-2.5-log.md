@@ -29,3 +29,52 @@ Rulings by ORANGE:
   while kernels run does not compile. If wrong: longer signatures.
 - GREEN's estimate replaces any declared plan, and leaves page-lock time out of
   the copy time. Both are documented on the method.
+
+## 2026-12-26: Task 1, trace of the baseline (GRAY)
+
+`trunkbench --series trunk --embedding host-rows`, commit `41325ca`, the
+configuration that fits, 5 traced requests per length. Raw:
+[64](../benchmarks/2026-12-26-m2.5-41325ca-trace-trunk-host-rows-64.txt),
+[512](../benchmarks/2026-12-26-m2.5-41325ca-trace-trunk-host-rows-512.txt).
+
+| Per request | 64 tokens | 512 tokens |
+|---|---|---|
+| Wall, median | 38.9 ms | 162.8 ms |
+| GPU idle | 12.7 ms (33%) | 21.1 ms (13%) |
+| Launches, of them zero-fills | 518, 259 | 518, 259 |
+| Host waits | 521 | 521 |
+| `linear_mixed_f32_no_bias` | 14.7 ms (38%) | 63.0 ms (39%) |
+| `causal_conv_silu` | 6.3 ms (16%) | 43.3 ms (26%) |
+| `gated_delta` | 3.5 ms (9%) | 23.8 ms (15%) |
+| `causal_attention` | 1.2 ms (3%) | 10.8 ms (7%) |
+| Zero-fills, GPU time | 0.23 ms | 0.96 ms |
+
+What this shows:
+
+- **The waits cost, the fills do not.** Every gap between two kernels follows a
+  host wait. The fills' own GPU time is 0.6% of a request; what they add is one
+  more launch and wait each. Task 2 can win at most the idle time.
+- **The matrix products are the largest kernel, but smaller than guessed.** They
+  run at about 2.2 TFLOP/s at 64 tokens and 4.1 at 512, not the 1.8 the guess
+  used. Task 3 can win at most 14.7 and 63.0 ms.
+- **The convolution was not suspected** and takes a quarter of a request at 512
+  tokens. It is outside the four tasks; noted for later.
+
+The same binary without the profiler gave medians of 41.4 and 158.8 ms, so its
+overhead is below the run-to-run spread. These are lower than the tables of
+2026-12-24 (46 to 51 and 174 to 184 ms) for the same code, so before and after
+are only compared when run in turns.
+
+Reviews of the designs (RED): Task 2 72/100, Task 4 55/100. Rulings:
+
+- Task 4: RED was right that a copied bookkeeping would share host blocks with
+  the real manager and call a wrong answer exact. The design now gives the copy
+  its own blocks; both failing sequences become tests.
+- Task 2: a wait also replaces the context (now stated); outputs in the test are
+  pre-filled with NaN rather than ones; the switch resets itself when a test
+  panics; bits are also compared across binaries of both commits. Not taken:
+  tying the `x` inputs to the borrow. It is safe for memory, and `arcmodel` only
+  holds a shared `Manager` there. If wrong: a caller outside this repo could
+  exceed the budget for the length of a wait.
+- The harness flagged RED's Task 2 report. RED had changed only its own review
+  file, and the lines it cites were checked against the source before use.
