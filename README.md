@@ -618,7 +618,8 @@ estimated and then run at 240 and 120 MiB with LRU, lookahead, and lookahead
 with `prefetch_depth` 14 and 28: all 48 estimates were exact and equal to the
 run on every counter.
 
-Median time of one `estimate` of that pass, in microseconds:
+Median time of one `estimate` of that pass, in microseconds (the first of two
+runs with 581 tensors; the second gave up to 913):
 
 | Budget (MiB) | Tensors registered | LRU | lookahead | prefetch 14 | prefetch 28 |
 |---|---|---|---|---|---|
@@ -916,7 +917,8 @@ What this shows:
 ### Kernels for ARC's layers
 
 These work on F32 activations, and read BF16 weights where ARC stores them in
-BF16. None of them is timed.
+BF16. Only `linear_bf16w` and `linear_bf16w_split` have been timed on their own
+([log](docs/experiments/milestone-2.5-log.md)); ARC's layers use the second.
 
 | Function | What it computes | Test limit per element |
 |---|---|---|
@@ -1722,13 +1724,24 @@ What this does not show:
   and of the whole question path, each under a budget, at 64 and 512 tokens
   (layers 0 to 11 at 64 only): 2 or 3 processes per table, 20 timed requests
   each, all on one laptop on 2026-12-24 with 2.4 to 3.0 GiB of its GPU in use by
-  other programs. There is no whole-model number. They were taken when a pass
-  waited for every kernel, and for a zero-fill of every output before it.
+  other programs. There is no whole-model number.
+- **Those timings are out of date.** They were taken when a pass waited for every
+  kernel and for a zero-fill of every output, and multiplied its matrices in
+  F32. An agent's run on 2026-12-26, before and after in turns, measured 31 to 63%
+  less time in all 36 configurations, for example 40.0 to 15.7 ms for the trunk
+  at 64 tokens with room for everything
+  ([log](docs/experiments/milestone-2.5-log.md)). The tables stay as they are
+  until the user has run them again.
+- The accuracy tables of ARC were also made with the F32 product. With
+  `linear_bf16w_split` the largest differences are 4.0e-6 for the trunk, 3.8e-6
+  for the signal heads and 5.5e-6 for the question's logits, against the same
+  limit of 1e-4.
 - A pass launches one kernel per step. A decoder layer now waits once for all
   of its kernels and fills no output first; the embedding, the final norm and
   the heads still wait for each call. A layer's intermediate tensors stay
-  allocated until that wait, outside the manager's budget; the extra memory
-  has not been measured.
+  allocated until that wait, outside the manager's budget. The peak of the
+  device's used memory was the same at 64 tokens and 32 MiB higher at 512,
+  sampled every 100 ms.
 
 ## Building
 
