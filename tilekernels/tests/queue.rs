@@ -58,7 +58,7 @@ fn bits(t: &Tensor<f32>) -> Vec<u32> {
 
 /// Runs `run` the three ways and checks that they give the same bits.
 fn same_three_ways(label: &str, run: impl Fn() -> Tensor<f32>) {
-    let old = {
+    let stepped = {
         let _mode = zeroed_and_waited();
         bits(&run())
     };
@@ -72,9 +72,13 @@ fn same_three_ways(label: &str, run: impl Fn() -> Tensor<f32>) {
         filled_outputs() > filled,
         "{label}: no output was filled with NaN"
     );
-    let first = |other: &[u32]| old.iter().zip(other).position(|(a, b)| a != b);
-    assert_eq!(old.len(), new.len(), "{label}");
-    assert_eq!(first(&new), None, "{label}: production differs from old");
+    let first = |other: &[u32]| stepped.iter().zip(other).position(|(a, b)| a != b);
+    assert_eq!(stepped.len(), new.len(), "{label}");
+    assert_eq!(
+        first(&new),
+        None,
+        "{label}: production differs from zeroed and waited"
+    );
     assert_eq!(first(&marked), None, "{label}: an element was not stored");
 }
 
@@ -247,7 +251,10 @@ fn a_chain_in_one_queue_gives_the_same_bits_and_waits_once() {
             let _mode = zeroed_and_waited();
             chain(&inputs);
         }
-        assert!(queue_waits() - before > 19, "the old way waits every step");
+        assert!(
+            queue_waits() - before > 19,
+            "the zeroed and waited run waits every step"
+        );
     }
 }
 

@@ -20,7 +20,7 @@ fn bits(t: &Tensor<f32>) -> Vec<u32> {
 /// Runs `run` the three ways and checks that they give the same bits. Returns
 /// the queue waits of the production run.
 fn same_three_ways(label: &str, mut run: impl FnMut() -> Vec<u32>) -> usize {
-    let old = {
+    let stepped = {
         let _mode = zeroed_and_waited();
         run()
     };
@@ -36,9 +36,13 @@ fn same_three_ways(label: &str, mut run: impl FnMut() -> Vec<u32>) -> usize {
         filled_outputs() > filled,
         "{label}: no output was filled with NaN"
     );
-    let first = |other: &[u32]| old.iter().zip(other).position(|(a, b)| a != b);
-    assert_eq!(old.len(), new.len(), "{label}");
-    assert_eq!(first(&new), None, "{label}: production differs from old");
+    let first = |other: &[u32]| stepped.iter().zip(other).position(|(a, b)| a != b);
+    assert_eq!(stepped.len(), new.len(), "{label}");
+    assert_eq!(
+        first(&new),
+        None,
+        "{label}: production differs from zeroed and waited"
+    );
     assert_eq!(first(&marked), None, "{label}: an element was not stored");
     waits
 }
@@ -46,7 +50,7 @@ fn same_three_ways(label: &str, mut run: impl FnMut() -> Vec<u32>) -> usize {
 /// Layer 0 has linear attention and layer 3 full attention.
 #[test]
 #[ignore = "needs ARC 1.0's files; set ARC_DIR"]
-fn a_layer_on_one_queue_gives_the_old_bits_and_waits_once() {
+fn a_layer_gives_the_same_bits_three_ways_and_waits_once() {
     let (mut m, arc) = load_arc(EVERYTHING);
     // 65: one token in the sequence kernels' second block.
     let x = embed(&mut m, &arc, &ids_repeated(65)).expect("embed");
@@ -96,7 +100,7 @@ fn a_tap_reads_every_intermediate_and_the_output_is_the_untapped_one() {
 
 #[test]
 #[ignore = "needs ARC 1.0's files; set ARC_DIR"]
-fn the_trunk_gives_the_old_bits() {
+fn the_trunk_gives_the_same_bits_three_ways() {
     let (mut m, arc) = load_arc(EVERYTHING);
     for tokens in [23, 65] {
         let ids = ids_repeated(tokens);
