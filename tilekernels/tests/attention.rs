@@ -230,6 +230,11 @@ fn wrong_arguments_are_reported_before_launching() {
     expect_shape_error(take_blocks(&x, 4, 1, 1, 2), "past the last block");
     expect_shape_error(take_blocks(&x, 4, 0, 1, 0), "no blocks");
     expect_shape_error(take_blocks(&x, 4, usize::MAX, 1, 1), "first overflows");
+    // One block, taken so often that the output's width wraps back to 8.
+    expect_shape_error(
+        take_blocks(&x, 8, 0, 0, (1 << 61) + 1),
+        "count times width overflows",
+    );
 
     let table = dev(rnd(4 * 8, 2), &[4, 8]);
     expect_shape_error(

@@ -88,8 +88,12 @@ impl Queue<'_> {
                 )));
             }
         }
+        // With `step = 0` the blocks lie inside `x` however many there are.
+        let out_cols = count.checked_mul(width).ok_or_else(|| {
+            KernelError::shape(format!("{count} blocks of {width} are too many columns"))
+        })?;
         let (bm, _) = tiles::elementwise_tiles(rows, width)?;
-        let mut y = self.output::<f32>(&[rows, count * width])?;
+        let mut y = self.output::<f32>(&[rows, out_cols])?;
         self.run(
             entries::take_blocks(
                 (&mut y).partition([bm, width]),
