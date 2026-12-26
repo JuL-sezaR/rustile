@@ -29,7 +29,7 @@ pub(crate) fn resident<'env>(
     let f = |name: &str| -> Result<&'env Tensor<f32>, ModelError> { Ok(mgr.tensor(id(name)?)?) };
     let tokens = h.shape()[0] as usize;
 
-    let qkv = queue.linear_bf16w(h, w("in_proj_qkv.weight")?, None)?;
+    let qkv = queue.linear_bf16w_split(h, w("in_proj_qkv.weight")?, None)?;
     taps.show(queue, "qkv_proj", &qkv)?;
     let qkv = queue.causal_conv_silu(&qkv, w("conv1d.weight")?)?;
     // 16 heads of q, then 16 of k, then 16 of v.
@@ -40,17 +40,17 @@ pub(crate) fn resident<'env>(
     let v = queue.take_blocks(&qkv, HEAD, 2 * HEADS, 1, HEADS)?;
     taps.show(queue, "value", &v)?;
 
-    let a = queue.linear_bf16w(h, w("in_proj_a.weight")?, None)?;
+    let a = queue.linear_bf16w_split(h, w("in_proj_a.weight")?, None)?;
     let decay = queue.delta_decay(&a, f("A_log")?, w("dt_bias")?)?;
     taps.show(queue, "decay", &decay)?;
-    let b = queue.linear_bf16w(h, w("in_proj_b.weight")?, None)?;
+    let b = queue.linear_bf16w_split(h, w("in_proj_b.weight")?, None)?;
     let beta = queue.sigmoid(&b)?;
     taps.show(queue, "beta", &beta)?;
     let out = queue.gated_delta(&q, &k, &v, &decay, &beta, HEAD)?;
     taps.show(queue, "recurrence", &out)?;
 
     // The gated norm, head by head: rmsnorm(out) * weight * silu(z).
-    let z = queue.linear_bf16w(h, w("in_proj_z.weight")?, None)?;
+    let z = queue.linear_bf16w_split(h, w("in_proj_z.weight")?, None)?;
     taps.show(queue, "z", &z)?;
     let width = HEADS * HEAD;
     let out = out.reshape(&[tokens * HEADS, HEAD])?;
@@ -58,5 +58,5 @@ pub(crate) fn resident<'env>(
     let normed = queue.rmsnorm(&out, f("norm.weight")?, f64::from(EPS))?;
     let gated = queue.silu_mul(&z, &normed)?.reshape(&[tokens, width])?;
     taps.show(queue, "gated_norm", &gated)?;
-    Ok(queue.linear_bf16w(&gated, w("out_proj.weight")?, None)?)
+    Ok(queue.linear_bf16w_split(&gated, w("out_proj.weight")?, None)?)
 }

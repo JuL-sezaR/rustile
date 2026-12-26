@@ -595,7 +595,8 @@ bias: Option<&Tensor<f32>>) -> Tensor<f32>`, also on `Queue`: the same
 operation, shapes, tiles (`LinearTiles::for_shape`) and limit as
 `linear_bf16w`, from three BF16 `mma`s where that one has one F32 `mma`, so
 the products run on the tensor cores. The bits differ from `linear_bf16w`'s.
-The entries are `linear_split` and `linear_split_no_bias`.
+The entries are `linear_split` and `linear_split_no_bias`. `arcmodel` calls
+it for all of its linear layers since 2026-12-26.
 
 **The split.** Clearing the low 16 bits of an `f32` leaves 8 significant bits
 and the same exponent range, which `bf16` holds exactly. Each `x` tile is cut

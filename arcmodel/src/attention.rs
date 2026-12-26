@@ -45,16 +45,16 @@ pub(crate) fn resident<'env>(
     let tokens = h.shape()[0] as usize;
 
     // q_proj holds, head by head, 256 columns of q and 256 of the gate.
-    let q_and_gate = queue.linear_bf16w(h, w("self_attn.q_proj.weight")?, None)?;
+    let q_and_gate = queue.linear_bf16w_split(h, w("self_attn.q_proj.weight")?, None)?;
     let q = queue.take_blocks(&q_and_gate, HEAD, 0, 2, HEADS)?;
     let gate = queue.take_blocks(&q_and_gate, HEAD, 1, 2, HEADS)?;
 
     let q = norm_heads(queue, q, w("self_attn.q_norm.weight")?)?;
     taps.show(queue, "q_normed", &q)?;
-    let k = queue.linear_bf16w(h, w("self_attn.k_proj.weight")?, None)?;
+    let k = queue.linear_bf16w_split(h, w("self_attn.k_proj.weight")?, None)?;
     let k = norm_heads(queue, k, w("self_attn.k_norm.weight")?)?;
     taps.show(queue, "k_normed", &k)?;
-    let v = queue.linear_bf16w(h, w("self_attn.v_proj.weight")?, None)?;
+    let v = queue.linear_bf16w_split(h, w("self_attn.v_proj.weight")?, None)?;
     taps.show(queue, "v", &v)?;
 
     let built;
@@ -74,5 +74,5 @@ pub(crate) fn resident<'env>(
     taps.show(queue, "attention", &attention)?;
     let gated = queue.sigmoid_mul(&attention, &gate)?;
     taps.show(queue, "gated", &gated)?;
-    Ok(queue.linear_bf16w(&gated, w("self_attn.o_proj.weight")?, None)?)
+    Ok(queue.linear_bf16w_split(&gated, w("self_attn.o_proj.weight")?, None)?)
 }

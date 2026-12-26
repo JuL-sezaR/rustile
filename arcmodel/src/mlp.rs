@@ -36,9 +36,9 @@ pub(crate) fn resident<'env>(
         Ok(mgr.tensor(layer_weight(arc, layer, name)?)?)
     };
     let h = queue.rmsnorm_zero_centered(x, w("post_attention_layernorm.weight")?, EPS)?;
-    let gate = queue.linear_bf16w(&h, w("mlp.gate_proj.weight")?, None)?;
-    let up = queue.linear_bf16w(&h, w("mlp.up_proj.weight")?, None)?;
+    let gate = queue.linear_bf16w_split(&h, w("mlp.gate_proj.weight")?, None)?;
+    let up = queue.linear_bf16w_split(&h, w("mlp.up_proj.weight")?, None)?;
     let h = queue.silu_mul(&gate, &up)?;
-    let h = queue.linear_bf16w(&h, w("mlp.down_proj.weight")?, None)?;
+    let h = queue.linear_bf16w_split(&h, w("mlp.down_proj.weight")?, None)?;
     Ok(queue.add(x, &h)?)
 }
