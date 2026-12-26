@@ -93,9 +93,9 @@ pub(crate) fn rope_for(layer: usize, x: &Tensor<f32>) -> Result<Option<Rope>, Mo
     Ok(Some(Rope::new(x.shape()[0] as usize)?))
 }
 
-/// The mixer half of a layer already resident, on `queue`. `rope` is for a
-/// full attention layer: the rotary tables for `x`'s tokens, or `None` to have
-/// the layer build them.
+/// The mixer half of a layer already resident, on `queue`. A full attention
+/// layer needs `rope`, the rotary tables for `x`'s tokens ([`rope_for`] builds
+/// them); a linear attention layer does not read it.
 pub(crate) fn resident<'env>(
     queue: &mut Queue<'env>,
     mgr: &'env Manager,
@@ -109,6 +109,7 @@ pub(crate) fn resident<'env>(
     let h = queue.rmsnorm_zero_centered(x, norm, EPS)?;
     taps.show(queue, "normed", &h)?;
     let out = if is_full_attention(layer) {
+        let rope = rope.expect("every caller passes a full attention layer its tables");
         attention::resident(queue, mgr, arc, layer, &h, rope, taps)?
     } else {
         linear_attention::resident(queue, mgr, arc, layer, &h, taps)?

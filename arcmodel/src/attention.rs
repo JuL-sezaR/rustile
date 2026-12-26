@@ -28,21 +28,19 @@ fn norm_heads<'env>(
 }
 
 /// The attention of a resident layer on its normed input `h`,
-/// `[tokens, 1024]`. `rope` holds the rotary tables for `tokens`; with `None`
-/// they are built here.
+/// `[tokens, 1024]`. `rope` holds the rotary tables for `tokens`.
 pub(crate) fn resident<'env>(
     queue: &mut Queue<'env>,
     mgr: &'env Manager,
     arc: &ArcWeights,
     layer: usize,
     h: &Tensor<f32>,
-    rope: Option<&Rope>,
+    rope: &Rope,
     taps: &mut Taps<'_>,
 ) -> Result<Tensor<f32>, ModelError> {
     let w = |name: &str| -> Result<&'env Tensor<bf16>, ModelError> {
         Ok(mgr.tensor(layer_weight(arc, layer, name)?)?)
     };
-    let tokens = h.shape()[0] as usize;
 
     // q_proj holds, head by head, 256 columns of q and 256 of the gate.
     let q_and_gate = queue.linear_bf16w_split(h, w("self_attn.q_proj.weight")?, None)?;
@@ -57,14 +55,6 @@ pub(crate) fn resident<'env>(
     let v = queue.linear_bf16w_split(h, w("self_attn.v_proj.weight")?, None)?;
     taps.show(queue, "v", &v)?;
 
-    let built;
-    let rope = match rope {
-        Some(rope) => rope,
-        None => {
-            built = Rope::new(tokens)?;
-            &built
-        }
-    };
     let q = rope.apply(queue, &q)?;
     taps.show(queue, "q_rope", &q)?;
     let k = rope.apply(queue, &k)?;
