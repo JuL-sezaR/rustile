@@ -138,3 +138,34 @@ peaks could be missed.
 
 **Verdict: Task 2 is kept.** Launch overhead is now 2 to 6% of a pass, so what is
 left is kernel time.
+
+## 2026-12-26: Task 3, checks before writing a kernel
+
+Design by BLUE, reviewed by RED (55/100). Two checks with kernels that already
+exist decide whether the new one is worth writing.
+
+**Speed: go.** ARC's 93 matrix products of a pass, host time per call, 3
+processes. One BF16 product takes 0.20 of today's time at 64 tokens and 0.11 at
+512 (first process). Three of them must stay under 0.7, so one must stay under
+0.23.
+
+**Accuracy: only with care.** Rows of one sign, error divided by the limit:
+
+| K | Today's kernel | BF16 inputs, F32 sum |
+|---|---|---|
+| 1024 | 0.31 | 2.3 |
+| 2048 | 0.45 | 5.3 |
+| 3584 | 0.55 | 12.1 |
+
+The BF16 path sums less accurately than F32 on long rows. This is an existing
+fault of `linear::<bf16>`, which ARC does not use; it has its own issue. The new
+kernel has to restart the sum often enough to stay inside the limit.
+
+Rulings:
+
+- The limit does not move, and applies to rows of one sign too.
+- RED's critical finding (an overflow near the largest F32 value) holds only if
+  the largest piece is added first, and the design adds it last. RED's
+  alternative, splitting toward zero, has to be tried all the same.
+- Weights that are `inf` or NaN are out of scope, and the wrapper says so. If
+  wrong: such a weight gives NaN where today's kernel gives `inf`.
