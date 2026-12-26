@@ -237,6 +237,95 @@ pub(crate) mod entries {
         y.store(acc);
     }
 
+    /// `x @ w^T` of one block, with `x` in `f32` and `w` in `bf16`, from three
+    /// `bf16` products that add up to the `f32` one.
+    ///
+    /// `x` is cut, not rounded, into three pieces of 8 significant bits:
+    /// clearing the low 16 bits of an `f32` leaves the first, the same of what
+    /// remains the second, and the rest is the third. Each is exact in `bf16`,
+    /// they have the sign of `x`, and they sum to `x` (above `2^-110`). So
+    /// every product is exact in `f32` and no piece is larger than `x`. An
+    /// `inf` or a NaN stays whole in the first piece.
+    ///
+    /// The `mma` accumulator truncates instead of rounding, which adds up over
+    /// a long row. So each tile along `k` is accumulated on its own, smallest
+    /// piece first, and the tiles are summed in `f32` with the rounding error
+    /// of each addition carried along. `tests/linear_split.rs` holds the
+    /// result to the limit.
+    fn split_product<const BM: i32, const BN: i32, const BK: i32>(
+        x: &Tensor<f32, { [-1, -1] }>,
+        w: &Tensor<bf16, { [-1, -1] }>,
+    ) -> Tile<f32, { [BM, BN] }> {
+        let part_x = x.partition(shape![BM, BK]);
+        let part_w = w.partition(shape![BN, BK]);
+        let pid: (i32, i32, i32) = get_tile_block_id();
+        let k: i32 = x.shape()[1];
+        let nk: i32 = ceil_div(k, BK);
+        let mut sum: Tile<f32, { [BM, BN] }> = constant(0.0f32, shape![BM, BN]);
+        let mut lost: Tile<f32, { [BM, BN] }> = constant(0.0f32, shape![BM, BN]);
+        for i in 0i32..nk {
+            let tx: Tile<f32, { [BM, BK] }> = part_x.load([pid.0, i]);
+            let inf: Tile<f32, { [BM, BK] }> = constant(f32::INFINITY, shape![BM, BK]);
+            let zero: Tile<f32, { [BM, BK] }> = constant(0.0f32, shape![BM, BK]);
+            let top: Tile<i32, { [BM, BK] }> = constant(-65536i32, shape![BM, BK]);
+            let finite: Tile<bool, { [BM, BK] }> = lt_tile(absf(tx), inf);
+            let bits: Tile<i32, { [BM, BK] }> = bitcast(tx);
+            let cut: Tile<f32, { [BM, BK] }> = bitcast(andi(bits, top));
+            let high: Tile<f32, { [BM, BK] }> = select(finite, cut, tx);
+            let rest: Tile<f32, { [BM, BK] }> = select(finite, tx - high, zero);
+            let bits: Tile<i32, { [BM, BK] }> = bitcast(rest);
+            let mid: Tile<f32, { [BM, BK] }> = bitcast(andi(bits, top));
+            let x1: Tile<bf16, { [BM, BK] }> = convert_tile(high);
+            let x2: Tile<bf16, { [BM, BK] }> = convert_tile(mid);
+            let x3: Tile<bf16, { [BM, BK] }> = convert_tile(rest - mid);
+            let tw: Tile<bf16, { [BN, BK] }> = part_w.load([pid.1, i]);
+            let twt: Tile<bf16, { [BK, BN] }> = tw.transpose();
+            let mut part: Tile<f32, { [BM, BN] }> = constant(0.0f32, shape![BM, BN]);
+            part = mma(x3, twt, part);
+            part = mma(x2, twt, part);
+            part = mma(x1, twt, part);
+            // Knuth's two-sum: `lost` gathers what `sum + part` rounds away.
+            let next: Tile<f32, { [BM, BN] }> = sum + part;
+            let taken: Tile<f32, { [BM, BN] }> = next - sum;
+            lost = lost + ((sum - (next - taken)) + (part - taken));
+            sum = next;
+        }
+        // With a sum that is not finite, `lost` is NaN and would replace an
+        // `inf`.
+        let inf: Tile<f32, { [BM, BN] }> = constant(f32::INFINITY, shape![BM, BN]);
+        let finite: Tile<bool, { [BM, BN] }> = lt_tile(absf(lost), inf);
+        select(finite, sum + lost, sum)
+    }
+
+    /// [`linear_mixed_f32`] from three `bf16` products ([`split_product`]).
+    #[cutile::entry()]
+    fn linear_split<const BM: i32, const BN: i32, const BK: i32>(
+        y: &mut Tensor<f32, { [BM, BN] }>,
+        x: &Tensor<f32, { [-1, -1] }>,
+        w: &Tensor<bf16, { [-1, -1] }>,
+        b: &Tensor<f32, { [-1] }>,
+    ) {
+        let acc: Tile<f32, { [BM, BN] }> = split_product::<BM, BN, BK>(x, w);
+        // The compiler gives a tile from a helper its sizes as numbers and
+        // then takes `{ [BM, BN] }` for another type; `reshape` names them
+        // again.
+        let acc: Tile<f32, { [BM, BN] }> = acc.reshape(shape![BM, BN]);
+        let pid: (i32, i32, i32) = get_tile_block_id();
+        let tb: Tile<f32, { [BN] }> = b.partition(shape![BN]).load([pid.1]);
+        let tb: Tile<f32, { [BM, BN] }> = tb.reshape(shape![1, BN]).broadcast(shape![BM, BN]);
+        y.store(acc + tb);
+    }
+
+    /// [`linear_split`] without the bias term.
+    #[cutile::entry()]
+    fn linear_split_no_bias<const BM: i32, const BN: i32, const BK: i32>(
+        y: &mut Tensor<f32, { [BM, BN] }>,
+        x: &Tensor<f32, { [-1, -1] }>,
+        w: &Tensor<bf16, { [-1, -1] }>,
+    ) {
+        y.store(split_product::<BM, BN, BK>(x, w));
+    }
+
     /// [`rmsnorm_f32`] with `f32` input and the gain `1 + w`, `w` of type `E`.
     #[cutile::entry()]
     fn rmsnorm_zero_centered_f32<E: ElementType, const BM: i32, const BD: i32>(

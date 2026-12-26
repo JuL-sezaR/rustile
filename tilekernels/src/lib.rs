@@ -32,7 +32,7 @@ pub use attention::{grouped_causal_attention, rotate_pairs, take_blocks};
 pub use delta::{causal_conv_silu, delta_decay, gated_delta};
 pub use elementwise::{add, relu, sigmoid, sigmoid_mul, silu_mul, standardize};
 pub use gather::{gather, gather_into, gather_into_with_tiles};
-pub use linear::{linear, linear_bf16w, linear_into};
+pub use linear::{linear, linear_bf16w, linear_bf16w_split, linear_into};
 pub use queue::{Queue, one_wait};
 pub use rmsnorm::{rmsnorm, rmsnorm_into, rmsnorm_zero_centered};
 pub use softmax::{softmax, softmax_into};

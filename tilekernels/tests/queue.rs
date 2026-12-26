@@ -27,8 +27,8 @@ use cutile::prelude::*;
 use tilekernels::testing::{filled_outputs, nan_marked, queue_waits, zeroed_and_waited};
 use tilekernels::{
     KernelError, add, causal_conv_silu, delta_decay, gated_delta, gather, grouped_causal_attention,
-    linear, linear_bf16w, one_wait, relu, rmsnorm, rmsnorm_zero_centered, rotate_pairs, sigmoid,
-    sigmoid_mul, silu_mul, softmax, standardize, take_blocks,
+    linear, linear_bf16w, linear_bf16w_split, one_wait, relu, rmsnorm, rmsnorm_zero_centered,
+    rotate_pairs, sigmoid, sigmoid_mul, silu_mul, softmax, standardize, take_blocks,
 };
 
 fn floats(shape: &[usize], seed: u64) -> Tensor<f32> {
@@ -113,6 +113,12 @@ fn linear_norms_softmax_and_gather_give_the_same_bits() {
     same_three_ways("linear_bf16w", || ok(linear_bf16w(&x, &w, None)));
     same_three_ways("linear_bf16w with a bias", || {
         ok(linear_bf16w(&x, &w, Some(&bias)))
+    });
+    same_three_ways("linear_bf16w_split", || {
+        ok(linear_bf16w_split(&x, &w, None))
+    });
+    same_three_ways("linear_bf16w_split with a bias", || {
+        ok(linear_bf16w_split(&x, &w, Some(&bias)))
     });
     same_three_ways("linear", || ok(linear(&x, &wf, None)));
     let gain = floats(&[100], 5);

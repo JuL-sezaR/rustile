@@ -65,7 +65,45 @@ pub fn linear_bf16w(
     one_wait(|queue| queue.linear_bf16w(x, w, bias))
 }
 
+/// [`linear_bf16w`] computed with three BF16 products instead of one F32
+/// product, on the tensor cores. Same shapes, checks and F32 output, and
+/// results within the same limit of the exact ones, but not the same bits.
+///
+/// The weights must be finite: with an `inf` or a NaN weight a result can be
+/// NaN where [`linear_bf16w`] gives `inf`. The limit is held by tests, not by
+/// a proof: the accumulation of the tensor cores is not documented.
+pub fn linear_bf16w_split(
+    x: &Tensor<f32>,
+    w: &Tensor<bf16>,
+    bias: Option<&Tensor<f32>>,
+) -> Result<Tensor<f32>, KernelError> {
+    one_wait(|queue| queue.linear_bf16w_split(x, w, bias))
+}
+
 impl<'env> Queue<'env> {
+    /// [`linear_bf16w_split`] on this queue.
+    pub fn linear_bf16w_split(
+        &mut self,
+        x: &Tensor<f32>,
+        w: &'env Tensor<bf16>,
+        bias: Option<&'env Tensor<f32>>,
+    ) -> Result<Tensor<f32>, KernelError> {
+        let (m, k, n) = check(x, w, bias)?;
+        let t = LinearTiles::for_shape(m, k, n)?;
+        let mut y = self.output::<f32>(&[m, n])?;
+        let generics = vec![t.bm.to_string(), t.bn.to_string(), t.bk.to_string()];
+        let out = (&mut y).partition([t.bm, t.bn]);
+        match bias {
+            Some(b) => {
+                self.run(entries::linear_split(out, x, w, b).generics(generics))?;
+            }
+            None => {
+                self.run(entries::linear_split_no_bias(out, x, w).generics(generics))?;
+            }
+        }
+        Ok(y)
+    }
+
     /// [`linear_bf16w`] on this queue.
     pub fn linear_bf16w(
         &mut self,
