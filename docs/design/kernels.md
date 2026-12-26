@@ -664,11 +664,12 @@ Why not waiting is safe (cutile and cuda-async 0.4.0, read in their source):
   frees nothing early, and reading an output on the host before the wait is an
   error, not a race.
 - Dropping a context waits for its stream, and keeps the memory if it cannot.
-- The refusal is cutile's, for accesses made through it. A copy made from a
-  tensor's pointer by other code, such as a memory manager's copy to the host,
-  is not ordered after the queue's kernels, so **a result must not be given to
-  a `tiermem::Manager` before the wait**: it could be copied while a kernel
-  still writes it.
+- The refusal is cutile's, for accesses made through it. `tiermem`'s copy to
+  the host takes cutile's read access too, so **a result is given to a
+  `tiermem::Manager` only after the wait**: until then the copy, to evict it or
+  to write it back, fails with `TierError::Device` and the tensor stays
+  resident. A raw copy from a tensor's pointer by other code is not checked;
+  that code has to wait first.
 - The queue owns its context until it has waited, and returns nothing if the
   wait failed. `Queue::wait` synchronizes and starts a new context, which is
   what releases the registrations.

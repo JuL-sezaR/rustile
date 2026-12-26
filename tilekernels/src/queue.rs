@@ -21,11 +21,11 @@ use crate::testing::{self, Mode};
 /// its own and is refused the same way, unless the scheduler happens to give
 /// it the queue's stream, where it runs in order.
 ///
-/// **Wait before giving a result to a `tiermem` manager.** That refusal is
-/// cutile's, for accesses made through it; code that copies from a tensor's
-/// pointer by itself is not stopped by it. A manager's copy to the host is not
-/// ordered after the queue's kernels, so a result registered before the wait
-/// could be copied while a kernel still writes it.
+/// **Wait before giving a result to a `tiermem` manager.** Its copy to the
+/// host takes cutile's read access, so until the wait a copy of the result,
+/// to evict it or to write it back, fails with `TierError::Device` and leaves
+/// it resident. Code that copies from a tensor's pointer by itself is not
+/// refused: waiting first is then its caller's responsibility.
 ///
 /// A weight is borrowed until the wait, so what owns it cannot be changed
 /// while a kernel may still read it:
@@ -81,9 +81,8 @@ pub fn one_wait<'env, T, E: From<KernelError>>(
 /// borrow, but a tensor that a memory manager holds and that is passed there
 /// **must not be evicted before the wait**: the manager would count its memory
 /// as free while the queue still holds it. And an output must not be
-/// registered with a manager before [`Queue::wait`], which is what makes it
-/// complete: the manager's copy of it to the host does not wait for the queue
-/// (see [`one_wait`]).
+/// registered with a manager before [`Queue::wait`]: until then the manager's
+/// copy of it to the host fails (see [`one_wait`]).
 pub struct Queue<'env> {
     /// Keeps every argument of every launch alive and closed to other streams
     /// until it is dropped, and dropping it waits for the stream.
@@ -128,9 +127,9 @@ impl<'env> Queue<'env> {
         // registered with the context by cutile, which keeps its memory
         // allocated and refuses a conflicting access made through cutile from
         // another stream, and `one_wait` returns a result only after a
-        // successful wait. Inside the body the caller holds outputs earlier: a
-        // copy that does not go through cutile is not refused, and the
-        // documentation of `one_wait` forbids it before the wait.
+        // successful wait. Inside the body the caller holds outputs earlier:
+        // the same refusal covers them, and a raw copy from a tensor's pointer
+        // by other code is that code's responsibility.
         let out = unsafe { op.execute(&self.ctx) }?;
         if self.mode == Mode::ZeroedAndWaited {
             self.wait()?;
@@ -158,8 +157,9 @@ impl<'env> Queue<'env> {
         // SAFETY: nothing reads the tensor before the kernel that writes it:
         // every caller launches a kernel that stores all of it next, on this
         // stream, and drops it unread if that launch fails. A caller of the
-        // queue gets it only after that launch, and must wait before reading
-        // it other than through cutile (see `one_wait`).
+        // queue gets it only after that launch, and cutile refuses another
+        // stream's access until the wait; a raw copy from its pointer is the
+        // caller's responsibility.
         let out = unsafe { out.assume_init() };
         Ok(out.reshape(shape)?)
     }
