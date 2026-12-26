@@ -172,7 +172,7 @@ throwaway program, since `arcmodel` does not expose it; embedding rows read on
 the host; 64 tokens) was estimated and then run at 240 and 120 MiB, with LRU,
 lookahead, and lookahead with prefetch 14 and 28, six passes each: all 48 were
 exact and equal on every counter. One estimate of that pass took a median of
-0.44 to 0.88 ms with all 581 tensors that `arc::load` registers, and 0.31 to
+0.44 to 0.91 ms with all 581 tensors that `arc::load` registers, and 0.31 to
 0.77 ms with the trunk's 161 (README).
 
 ## Decisions made without the user
