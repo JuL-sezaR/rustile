@@ -2,14 +2,15 @@
 //!
 //! The design is in `docs/design/kernels.md`. The kernels are [`softmax`],
 //! [`rmsnorm`], [`gather`] and [`linear`]. The ones ARC's trunk needs are in
-//! `docs/design/arc-forward.md`: [`linear_bf16w`], [`rmsnorm_zero_centered`],
+//! `docs/design/arc-forward.md`: for its linear layers
+//! [`linear_bf16w_split`] (and [`linear_bf16w`], one F32 product where that
+//! has three BF16 ones, which it replaced there); [`rmsnorm_zero_centered`],
 //! the elementwise [`silu_mul`], [`sigmoid_mul`], [`sigmoid`] and [`add`];
-//! for the signal heads [`standardize`] and [`relu`]; for full attention [`take_blocks`], [`rotate_pairs`] and
-//! [`grouped_causal_attention`]; and for linear attention
-//! [`causal_conv_silu`], [`delta_decay`] and [`gated_delta`]. The
-//! tile-shape rules are in
-//! [`tiles`] and the CPU references the kernels are tested against in
-//! [`reference`](mod@reference).
+//! for the signal heads [`standardize`] and [`relu`]; for full attention
+//! [`take_blocks`], [`rotate_pairs`] and [`grouped_causal_attention`]; and for
+//! linear attention [`causal_conv_silu`], [`delta_decay`] and
+//! [`gated_delta`]. The tile-shape rules are in [`tiles`] and the CPU
+//! references the kernels are tested against in [`reference`](mod@reference).
 //!
 //! A wrapper waits for its kernel before it returns. [`one_wait`] runs the
 //! kernels of a whole layer on one stream and waits once.
