@@ -1,11 +1,18 @@
-//! The queue against what the wrappers did before it, bit for bit, and what
-//! it promises about waiting. Needs a GPU.
+//! The queue's results with the initial contents of its outputs and its
+//! waiting varied, compared bit for bit, and what it promises about waiting.
+//! Needs a GPU.
 //!
 //! Every comparison runs three times: with outputs filled with zeros and a
-//! wait after every step (the old behaviour), as production does, and with
-//! outputs filled with NaN. The last one is what finds an element that no
-//! kernel stored: memory that was merely not initialized is often zero, or
-//! still holds the right answer of the run before.
+//! wait after every step, as production does, and with outputs filled with
+//! NaN. All three run the present code, so they show that results do not
+//! depend on initial contents or on waiting. They do not run the code from
+//! before the queue; equality with that was checked with
+//! `arcmodel/examples/outputbits.rs` on both commits (raw output in
+//! `docs/benchmarks/2026-12-26-m2.5-{41325ca,a0d48b8}-outputbits.txt`).
+//!
+//! The NaN run is what finds an element that no kernel stored: memory that was
+//! merely not initialized is often zero, or still holds the right answer of
+//! the run before.
 
 mod common;
 

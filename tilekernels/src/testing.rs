@@ -48,7 +48,8 @@ fn set(mode: Mode) -> Guard {
 }
 
 /// Until the guard drops, every new output is filled with zeros and a queue
-/// waits after every step: what each wrapper did before queues.
+/// waits after every step: the fills and waits the wrappers made before
+/// queues, in the present code.
 pub fn zeroed_and_waited() -> Guard {
     set(Mode::ZeroedAndWaited)
 }

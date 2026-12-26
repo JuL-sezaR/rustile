@@ -616,11 +616,19 @@ whose tensors a queue reads cannot be called mutably before the wait. The
 other arguments are not tied that way: a managed tensor passed as one must not
 be evicted before the wait.
 
-`tests/queue.rs` and `arcmodel/tests/waits.rs` compare the results bit for bit
-with the old behaviour (outputs filled with zeros, a wait after every step),
-and again with outputs filled with NaN, which is what shows an element no
-kernel stored. `tilekernels::testing` holds that switch; it is hidden and not
-part of the API.
+`tests/queue.rs` and `arcmodel/tests/waits.rs` run the present code three ways
+and compare the results bit for bit: with outputs filled with zeros and a wait
+after every step, as production does, and with outputs filled with NaN. They
+show that results do not depend on an output's initial contents or on waiting,
+and the NaN run is what shows an element no kernel stored. They do not run the
+code from before the queue. Equality with it was checked by running
+`arcmodel/examples/outputbits.rs` (the trunk, the signal heads and the question
+path) on `41325ca` and on `a0d48b8`, whose hash lines are the same:
+`docs/benchmarks/2026-12-26-m2.5-41325ca-outputbits.txt` and
+`docs/benchmarks/2026-12-26-m2.5-a0d48b8-outputbits.txt`.
+
+`tilekernels::testing` holds the switch between the three ways; it is hidden
+and not part of the API.
 
 ## The benchmark (`examples/kernelbench.rs`)
 

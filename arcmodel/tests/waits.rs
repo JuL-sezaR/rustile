@@ -1,7 +1,8 @@
-//! A decoder layer on one queue against the same layer the old way (outputs
-//! filled with zeros, a wait after every step), bit for bit, on ARC's
-//! weights. See `tilekernels/tests/queue.rs` for why there is a third run with
-//! outputs filled with NaN.
+//! Decoder layers and the trunk on ARC's weights, run three ways and compared
+//! bit for bit: with outputs filled with zeros and a wait after every step, as
+//! production does, and with outputs filled with NaN. All three run the
+//! present code; see `tilekernels/tests/queue.rs` for what that shows and what
+//! it does not.
 //!
 //! Needs a GPU and `ARC_DIR`; no reference file.
 
@@ -65,8 +66,8 @@ fn a_layer_on_one_queue_gives_the_old_bits_and_waits_once() {
     }
 }
 
-/// The tapped path waits before each tap, and the tap reads the same bits as
-/// the old way's.
+/// The tapped path waits before each tap, and the tap reads the same bits in
+/// all three runs.
 #[test]
 #[ignore = "needs ARC 1.0's files; set ARC_DIR"]
 fn a_tap_reads_every_intermediate_and_the_output_is_the_untapped_one() {
