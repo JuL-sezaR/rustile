@@ -20,15 +20,20 @@
 //! [`Manager::write_back`] (or both automatically, see
 //! [`Config::prefetch_depth`]) overlap with kernels running on other streams
 //! and with each other.
+//!
+//! [`Manager::estimate`] says what running an access plan would cost, without
+//! moving anything.
 
 mod copy;
 mod dtype;
 mod error;
+mod estimate;
 mod host;
 mod host_rows;
 mod trace;
 
 pub use error::{EntrySnapshot, Snapshot, TierError};
+pub use estimate::{CopyRates, Estimate};
 pub use trace::{Event, EventKind, Trace};
 
 use copy::{LoadFromHost, PendingLoad, PendingSave, SaveToHost, Started};
@@ -37,11 +42,13 @@ use cutile::cuda_async::device_context::{get_default_device, with_device};
 use cutile::cuda_core::{DriverError, Stream, sys};
 use cutile::prelude::*;
 use dtype::{DTypeOps, Erased, ops};
-use host::{HostBlock, HostPool};
+use estimate::{CopyTotals, DryRun};
+use host::{BlockRange, HostBlock, HostPool};
 use std::any::TypeId;
 use std::cmp::Reverse;
 use std::collections::{HashMap, VecDeque};
 use std::mem::MaybeUninit;
+use std::rc::Rc;
 use std::slice;
 use std::task::Poll;
 use std::time::{Duration, Instant};
@@ -82,7 +89,9 @@ pub enum Backing<T: DType> {
 /// [`Backing`] with the element type erased.
 enum ErasedBacking {
     Spill,
-    Reconstruct(Box<dyn Fn() -> Result<Arc<Erased>, Error>>),
+    /// Shared, so that a dry run's copy of the entry can hold it too; a dry
+    /// run never calls it.
+    Reconstruct(Rc<dyn Fn() -> Result<Arc<Erased>, Error>>),
 }
 
 /// What the manager does when room is needed.
@@ -194,7 +203,7 @@ pub struct Pressure {
     pub budget_bytes: usize,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Stats {
     /// Bytes of device memory held, including reloads still in flight.
     pub resident_bytes: usize,
@@ -245,10 +254,33 @@ enum Location {
     Device(Arc<Erased>),
     /// A prefetch is copying the contents back; the device memory is already
     /// allocated and counted, and `clean_copy` holds the source.
-    Loading(Box<PendingLoad>),
+    Loading(Load),
     Host(Arc<HostBlock>),
     /// Evicted with [`Backing::Reconstruct`]; nothing is kept.
     Dropped,
+}
+
+/// A copy to the device that has not been waited for.
+enum Load {
+    Copy(Box<PendingLoad>),
+    /// In a dry run, which copies nothing (see [`Manager::estimate`]).
+    /// `planned` is true when the dry run started the load itself, so that
+    /// whether the real one would have finished by now is not known.
+    Shadow {
+        planned: bool,
+    },
+}
+
+/// A copy to the host that has not been waited for.
+enum Save {
+    /// `range` is where the block the copy writes is in the host pool. The
+    /// block itself is out of reach until the copy has finished.
+    Copy {
+        pending: Box<PendingSave>,
+        range: BlockRange,
+    },
+    /// In a dry run: the block the copy would write.
+    Shadow(HostBlock),
 }
 
 struct Entry {
@@ -266,7 +298,7 @@ struct Entry {
     /// For a resident tensor without a clean copy: a copy to the host that
     /// is in flight. Once it has finished, its block becomes the clean copy.
     /// Until then the tensor can be read but not written or freed.
-    save: Option<PendingSave>,
+    save: Option<Save>,
     last_use: u64,
 }
 
@@ -300,6 +332,13 @@ enum Evicted {
     Clean,
     Cancelled,
     Dropped,
+}
+
+/// What stands for a device tensor in a dry run. Nothing reads it: the paths
+/// that would (`tensor`, `tensor_mut`, `unregister` and the start of a copy)
+/// are not part of a plan or are not taken in a dry run.
+fn shadow_tensor() -> Arc<Erased> {
+    Arc::new(())
 }
 
 fn dev(e: impl Into<Error>) -> TierError {
@@ -374,6 +413,12 @@ pub struct Manager {
     pressure_armed: bool,
     on_pressure: Option<Box<dyn FnMut(Pressure)>>,
     trace: Trace,
+    /// The copies waited for in full, for [`Manager::copy_rates`].
+    copies: CopyTotals,
+    /// Set on the copy of a manager that [`Manager::estimate`] runs a plan on.
+    /// Such a manager does the accounting only: it makes no stream, copies
+    /// nothing, allocates nothing on the device and locks no host memory.
+    dry: Option<DryRun>,
 }
 
 impl Manager {
@@ -409,6 +454,8 @@ impl Manager {
             pressure_armed: true,
             on_pressure: None,
             trace: Trace::new(Instant::now(), config.trace_capacity),
+            copies: CopyTotals::default(),
+            dry: None,
         }
     }
 
@@ -464,7 +511,7 @@ impl Manager {
         let shape = tensor.shape().iter().map(|&d| d as usize).collect();
         let backing = match backing {
             Backing::Spill => ErasedBacking::Spill,
-            Backing::Reconstruct(rebuild) => ErasedBacking::Reconstruct(Box::new(move || {
+            Backing::Reconstruct(rebuild) => ErasedBacking::Reconstruct(Rc::new(move || {
                 let rebuilt: Arc<Erased> = Arc::new(rebuild()?);
                 Ok(rebuilt)
             })),
@@ -526,7 +573,7 @@ impl Manager {
         self.reserve_host()?;
         let stream = self.stream_to_host()?;
         let bytes = size_of_val(data);
-        let mut host = self.alloc_host(bytes, &stream, true)?;
+        let mut host = self.alloc_host(bytes, Some(&stream), true)?;
         // SAFETY: the pointer and length cover exactly the memory of `data`,
         // which stays borrowed while the view is used, and `MaybeUninit<u8>`
         // has no alignment or validity requirement. It may hold uninitialized
@@ -705,7 +752,7 @@ impl Manager {
             }
             if self.needs_save(id) {
                 match self.start_save(id, false) {
-                    Ok(()) => {
+                    Ok(_) => {
                         self.stats.write_backs += 1;
                         started += 1;
                     }
@@ -1011,6 +1058,8 @@ impl Manager {
                 break;
             }
             if !self.entries[&victim].is_resident() {
+                // A load: had it finished, this would be a tensor to count.
+                self.note_planned_load(victim);
                 continue;
             }
             if self.needs_save(victim) {
@@ -1061,7 +1110,11 @@ impl Manager {
     /// nothing. Notices a copy to the host that has finished. A tensor whose
     /// reload is in flight is not free: evicting it waits for the reload.
     fn evicts_for_free(&mut self, id: TensorId) -> Result<bool, TierError> {
-        if self.poll_save(id)? || matches!(self.entries[&id].location, Location::Loading(_)) {
+        if self.poll_save(id)? {
+            return Ok(false);
+        }
+        if matches!(self.entries[&id].location, Location::Loading(_)) {
+            self.note_planned_load(id);
             return Ok(false);
         }
         Ok(!self.needs_save(id))
@@ -1074,6 +1127,7 @@ impl Manager {
     }
 
     fn stream_to_device(&mut self) -> Result<Arc<Stream>, TierError> {
+        assert!(self.dry.is_none(), "a dry run has no streams");
         if let Some(stream) = &self.stream_to_device {
             return Ok(stream.clone());
         }
@@ -1083,6 +1137,7 @@ impl Manager {
     }
 
     fn stream_to_host(&mut self) -> Result<Arc<Stream>, TierError> {
+        assert!(self.dry.is_none(), "a dry run has no streams");
         if self.config.copy_streams == 1 {
             return self.stream_to_device();
         }
@@ -1108,11 +1163,12 @@ impl Manager {
 
     /// A host block for `bytes` of contents. With `reclaim`, room is made if
     /// the pool has none; without it only memory nobody is using is taken,
-    /// which is what a copy made ahead of need is allowed.
+    /// which is what a copy made ahead of need is allowed. `stream` is the one
+    /// the block will be copied on; a dry run has none.
     fn alloc_host(
         &mut self,
         bytes: usize,
-        stream: &Arc<Stream>,
+        stream: Option<&Arc<Stream>>,
         reclaim: bool,
     ) -> Result<HostBlock, TierError> {
         // Nothing could ever make room for it, so nothing is given up trying.
@@ -1125,7 +1181,10 @@ impl Manager {
         }
         let grow = self.config.host_alloc == HostAlloc::Lazy;
         loop {
-            let block = self.host_pool.alloc(stream.device(), bytes, grow);
+            let block = match stream {
+                Some(stream) => self.host_pool.alloc(stream.device(), bytes, grow),
+                None => self.host_pool.alloc_shadow(bytes, grow),
+            };
             if let Some(block) = block.map_err(dev)? {
                 return Ok(block);
             }
@@ -1143,6 +1202,11 @@ impl Manager {
     /// `bytes` that found no block. Returns false when there is nothing left
     /// to free.
     fn reclaim_host(&mut self, bytes: usize) -> Result<bool, TierError> {
+        // What can be given up here depends on which copies have finished.
+        let unfinished = self.dry.is_some() && (self.has_save() || self.has_planned_load());
+        if let Some(dry) = &mut self.dry {
+            dry.timing_dependent |= unfinished;
+        }
         // A write-back that has finished holds a clean copy like any other.
         let saving: Vec<TensorId> = self
             .entries
@@ -1213,11 +1277,22 @@ impl Manager {
     /// Notices a copy to the host that has finished and makes its block the
     /// tensor's clean copy. Returns whether a copy is still running.
     fn poll_save(&mut self, id: TensorId) -> Result<bool, TierError> {
+        if let Some(dry) = &mut self.dry {
+            if self.entries[&id].save.is_some() {
+                // Whether the copy has finished is unknown.
+                dry.timing_dependent = true;
+                if !dry.save_has_finished() {
+                    return Ok(true);
+                }
+                self.finish_shadow_save(id);
+            }
+            return Ok(false);
+        }
         let entry = self.entries.get_mut(&id).unwrap();
-        let Some(save) = &mut entry.save else {
+        let Some(Save::Copy { pending, .. }) = &mut entry.save else {
             return Ok(false);
         };
-        match save.poll() {
+        match pending.poll() {
             Poll::Pending => Ok(true),
             Poll::Ready(result) => {
                 entry.save = None;
@@ -1237,33 +1312,58 @@ impl Manager {
 
     /// Submits a copy of a resident tensor to the host and returns without
     /// waiting. The tensor must need one (see [`Self::needs_save`]).
-    /// `reclaim` is passed to [`Self::alloc_host`].
-    fn start_save(&mut self, id: TensorId, reclaim: bool) -> Result<(), TierError> {
+    /// `reclaim` is passed to [`Self::alloc_host`]. Returns when the copy was
+    /// submitted, after the host block was found and page-locked.
+    fn start_save(&mut self, id: TensorId, reclaim: bool) -> Result<Instant, TierError> {
         let start = self.trace.now();
-        let stream = self.stream_to_host()?;
+        let stream = if self.dry.is_some() {
+            None
+        } else {
+            Some(self.stream_to_host()?)
+        };
         let bytes = self.entries[&id].bytes;
-        let host = self.alloc_host(bytes, &stream, reclaim)?;
+        let host = self.alloc_host(bytes, stream.as_ref(), reclaim)?;
         let entry = self.entries.get_mut(&id).unwrap();
         let Location::Device(tensor) = &entry.location else {
             unreachable!("only a resident tensor is copied to the host");
         };
-        let keep = tensor.clone();
-        let src = (entry.ops.device_ptr)(&*keep);
-        let save = SaveToHost {
-            keep,
-            src,
-            bytes,
-            host,
-        };
-        match copy::start(save, &stream).map_err(dev)? {
-            Started::Done(host) => entry.clean_copy = Some(Arc::new(host)),
-            Started::Pending(pending) => entry.save = Some(pending),
+        let submitted = Instant::now();
+        match &stream {
+            None => {
+                if self
+                    .dry
+                    .as_mut()
+                    .is_some_and(DryRun::save_done_at_submission)
+                {
+                    entry.clean_copy = Some(Arc::new(host));
+                } else {
+                    entry.save = Some(Save::Shadow(host));
+                }
+            }
+            Some(stream) => {
+                let keep = tensor.clone();
+                let src = (entry.ops.device_ptr)(&*keep);
+                let range = host.range();
+                let save = SaveToHost {
+                    keep,
+                    src,
+                    bytes,
+                    host,
+                };
+                match copy::start(save, stream).map_err(dev)? {
+                    Started::Done(host) => entry.clean_copy = Some(Arc::new(host)),
+                    Started::Pending(pending) => {
+                        let pending = Box::new(pending);
+                        entry.save = Some(Save::Copy { pending, range });
+                    }
+                }
+            }
         }
         self.stats.host_bytes += bytes;
         self.stats.bytes_to_host += bytes as u64;
         self.trace
             .span(EventKind::WriteBack, Some(id), bytes, start);
-        Ok(())
+        Ok(submitted)
     }
 
     /// Waits for a copy to the host that is in flight, if there is one, and
@@ -1272,9 +1372,15 @@ impl Manager {
         if self.entries[&id].save.is_none() {
             return Ok(());
         }
+        if self.dry.is_some() {
+            self.finish_shadow_save(id);
+            return Ok(());
+        }
         let stream = self.stream_to_host()?;
         let entry = self.entries.get_mut(&id).unwrap();
-        let pending = entry.save.take().unwrap();
+        let Some(Save::Copy { pending, .. }) = entry.save.take() else {
+            unreachable!("only a dry run has shadow saves");
+        };
         match pending.wait(&stream) {
             Ok(host) => {
                 entry.clean_copy = Some(Arc::new(host));
@@ -1288,21 +1394,76 @@ impl Manager {
         }
     }
 
+    /// [`Self::finish_save`] in a dry run.
+    fn finish_shadow_save(&mut self, id: TensorId) {
+        let entry = self.entries.get_mut(&id).unwrap();
+        match entry.save.take() {
+            Some(Save::Shadow(host)) => entry.clean_copy = Some(Arc::new(host)),
+            other => entry.save = other,
+        }
+    }
+
+    /// Records, in a dry run, that something now depends on whether a load the
+    /// run started has finished. Does nothing for any other tensor, and
+    /// nothing outside a dry run.
+    fn note_planned_load(&mut self, id: TensorId) {
+        let planned = matches!(
+            self.entries[&id].location,
+            Location::Loading(Load::Shadow { planned: true })
+        );
+        if let Some(dry) = &mut self.dry {
+            dry.timing_dependent |= planned;
+        }
+    }
+
+    fn has_save(&self) -> bool {
+        self.entries.values().any(|e| e.save.is_some())
+    }
+
+    /// Whether a load that a dry run started has not been waited for.
+    fn has_planned_load(&self) -> bool {
+        self.entries.values().any(|e| {
+            matches!(
+                e.location,
+                Location::Loading(Load::Shadow { planned: true })
+            )
+        })
+    }
+
+    /// Whether any copy has been started and not waited for, so that waiting
+    /// for another copy now could wait for it too.
+    fn has_copy_in_flight(&self) -> bool {
+        self.entries
+            .values()
+            .any(|e| e.save.is_some() || matches!(e.location, Location::Loading(_)))
+    }
+
     fn evict(&mut self, id: TensorId) -> Result<(), TierError> {
         let start = self.trace.now();
+        // A load that had finished would be evicted as a clean copy, and
+        // counted differently.
+        self.note_planned_load(id);
         // Everything that can fail happens before the tensor is taken off
         // the device, so a failed eviction loses nothing.
         let copied = self.needs_save(id);
         if copied {
-            self.start_save(id, true)?;
+            // Timed for `copy_rates` if the wait is for this copy alone.
+            let alone =
+                self.dry.is_none() && self.copies.sample_to_host() && !self.has_copy_in_flight();
+            let submitted = self.start_save(id, true)?;
+            self.finish_save(id)?;
+            if alone {
+                let bytes = self.entries[&id].bytes;
+                self.copies.add_to_host(bytes, submitted.elapsed());
+            }
         }
         self.finish_save(id)?;
         let entry = self.entries.get_mut(&id).unwrap();
         let bytes = entry.bytes;
         let outcome = match std::mem::replace(&mut entry.location, Location::Dropped) {
-            Location::Loading(pending) => {
+            Location::Loading(load) => {
                 // Waits for the copy, then frees the device memory.
-                drop(pending);
+                drop(load);
                 let host = entry.clean_copy.take();
                 entry.location = Location::Host(host.expect("a loading tensor keeps its source"));
                 Evicted::Cancelled
@@ -1349,15 +1510,23 @@ impl Manager {
     fn reload(&mut self, id: TensorId) -> Result<(), TierError> {
         let start = self.trace.now();
         let was_spilled = matches!(self.entries[&id].location, Location::Host(_));
-        let stream = if was_spilled {
+        let dry = self.dry.is_some();
+        let stream = if was_spilled && !dry {
             Some(self.stream_to_device()?)
         } else {
             None
         };
+        // Timed for `copy_rates` if the wait is for this copy alone.
+        let alone =
+            stream.is_some() && self.copies.sample_to_device() && !self.has_copy_in_flight();
+        let since = Instant::now();
         let entry = self.entries.get_mut(&id).unwrap();
         let bytes = entry.bytes;
         let tensor = match (&entry.location, &entry.backing) {
             (Location::Device(_) | Location::Loading(_), _) => return Ok(()),
+            (Location::Host(_), _) | (Location::Dropped, ErasedBacking::Reconstruct(_)) if dry => {
+                shadow_tensor()
+            }
             (Location::Host(host), _) => {
                 let loaded = (LoadFromHost {
                     host: host.clone(),
@@ -1392,6 +1561,9 @@ impl Manager {
         if let Location::Host(host) = old {
             // Kept as a clean copy, so host_bytes is unchanged.
             entry.clean_copy = Some(host);
+        }
+        if alone {
+            self.copies.add_to_device(bytes, since.elapsed());
         }
         let kind = if was_spilled {
             self.stats.spilled_bytes -= bytes;
@@ -1469,7 +1641,11 @@ impl Manager {
         if let Room::Blocked { .. } = room {
             return Ok(Fetch::NoRoom);
         }
-        let stream = self.stream_to_device()?;
+        let stream = if self.dry.is_some() {
+            None
+        } else {
+            Some(self.stream_to_device()?)
+        };
         let start = self.trace.now();
         self.clock += 1;
         let entry = self.entries.get_mut(&id).unwrap();
@@ -1478,16 +1654,33 @@ impl Manager {
             unreachable!("making room does not reload anything");
         };
         let host = host.clone();
-        let load = LoadFromHost {
-            host: host.clone(),
-            ops: entry.ops,
-        };
-        let (location, done) = match copy::start(load, &stream).map_err(dev)? {
-            Started::Done(loaded) => (
-                Location::Device((entry.ops.reshape)(loaded, &entry.shape)?),
-                true,
-            ),
-            Started::Pending(pending) => (Location::Loading(Box::new(pending)), false),
+        let (location, done) = match &stream {
+            None => {
+                if self
+                    .dry
+                    .as_mut()
+                    .is_some_and(DryRun::load_done_at_submission)
+                {
+                    (Location::Device(shadow_tensor()), true)
+                } else {
+                    (Location::Loading(Load::Shadow { planned: true }), false)
+                }
+            }
+            Some(stream) => {
+                let load = LoadFromHost {
+                    host: host.clone(),
+                    ops: entry.ops,
+                };
+                match copy::start(load, stream).map_err(dev)? {
+                    Started::Done(loaded) => (
+                        Location::Device((entry.ops.reshape)(loaded, &entry.shape)?),
+                        true,
+                    ),
+                    Started::Pending(pending) => {
+                        (Location::Loading(Load::Copy(Box::new(pending))), false)
+                    }
+                }
+            }
         };
         entry.location = location;
         entry.clean_copy = Some(host);
@@ -1507,12 +1700,19 @@ impl Manager {
     /// Waits for a prefetched tensor's copy and makes it resident.
     fn finish_load(&mut self, id: TensorId) -> Result<(), TierError> {
         let start = self.trace.now();
+        if self.dry.is_some() {
+            let entry = self.entries.get_mut(&id).unwrap();
+            entry.location = Location::Device(shadow_tensor());
+            self.stats.reloads += 1;
+            return Ok(());
+        }
         let stream = self.stream_to_device()?;
         let entry = self.entries.get_mut(&id).unwrap();
         let bytes = entry.bytes;
-        let Location::Loading(pending) = std::mem::replace(&mut entry.location, Location::Dropped)
+        let Location::Loading(Load::Copy(pending)) =
+            std::mem::replace(&mut entry.location, Location::Dropped)
         else {
-            unreachable!("finish_load is only called on a loading tensor");
+            unreachable!("finish_load is only called on a tensor whose copy is loading it");
         };
         let loaded = pending
             .wait(&stream)
