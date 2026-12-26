@@ -253,3 +253,35 @@ What else this shows:
 
 **Verdict: Task 3 is kept.** It passes the existing limits and gains more than
 10% everywhere.
+
+## 2026-12-26: Task 4, the cost estimate (GREEN)
+
+`Manager::estimate` (`5872df1`, `e606434`) says what an access plan would cost
+without running it. It runs the manager's own policy code on a copy of its
+bookkeeping, and says `exact: false` when a decision depended on how far a copy
+had got.
+
+| Compared, counter by counter | Plans | Called exact | Exact but wrong |
+|---|---|---|---|
+| ARC's trunk pass, 240 and 120 MiB, LRU, lookahead, prefetch 14 and 28 | 48 | 48 | 0 |
+| Random plans on the GPU | 800 | 776 | 0 |
+| Random plans without a GPU, copies finishing at once, never or at random | 6000 | 5838 | 0 |
+| The same tests, run longer once: GPU, at each of three spin budgets | 36,000 | | 0 |
+| The same, without a GPU | 600,000 | | 0 |
+
+- One estimate of ARC's trunk pass takes 0.3 to 0.9 ms of CPU time.
+- Five planted errors were each caught by at least 2 tests without a GPU and 3
+  with one.
+- Its time figure is how long the copies would keep the copy engine busy. It was
+  not compared with a measured wait, and is not a latency.
+
+**Reviews (RED).** Design 55/100, code before its first build 74/100. RED's best
+point became a test: the flag `exact` is checked against copies that finish at
+once, never, or at random.
+
+## 2026-12-26: Task 3, after the review
+
+BLUE tried summing at a smaller scale, so that rows close to the largest F32
+value cannot overflow midway. Today's kernel overflows on the same rows, in all
+that were tried, so the change was taken out again and the edge is documented.
+The kernel is the one that was measured.
