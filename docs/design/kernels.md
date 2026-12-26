@@ -335,9 +335,12 @@ output, that is an open question, not a number to loosen.
 One such open question (2026-12-26, RTX 5080 Laptop, driver 621.47):
 `linear::<bf16>` misses the linear limit on long rows whose terms share a
 sign. With all-positive `x` and `w` the error is 2.3, 5.3 and 12.1 times the
-limit at `k` = 1024, 2048 and 3584: the tensor cores' accumulator truncates,
-and a single accumulator is carried along the whole row. `linear_bf16w`
-(0.31 to 0.55 on the same rows) and `linear_bf16w_split` (below) pass.
+limit at `k` = 1024, 2048 and 3584. It grows with `k`, and that kernel carries
+one `mma` accumulator along the whole row; the likely cause is that the tensor
+cores' accumulator truncates, which is inferred from the errors, not shown.
+`linear_bf16w` (0.31 to 0.55 on the same rows) and `linear_bf16w_split`
+(below) pass. Issue #42; the ignored test in `tests/same_sign.rs` fails until
+it is fixed.
 
 ## The kernels
 
@@ -609,12 +612,21 @@ the other two pieces 0. Rounding to nearest instead would need a clamp to
 keep `f32::MAX` finite and can overflow a partial sum; `ftof` with
 `rounding::Zero` to `bf16` is rejected by Tile IR 13.3, hence the bit mask.
 
-**The accumulation.** The `mma` accumulator truncates. Each `k` tile gets its
-own accumulator from zero (`x3`, then `x2`, then `x1`), and the tiles are
-added in F32 with Knuth's two-sum, which carries what each addition rounds
-away. Measured on the all-positive rows of `tests/same_sign.rs`, at
-`k = 3584`, as error over the limit: one accumulator along the row 42, an
-accumulator per tile added plainly 0.70, with the two-sum 0.10.
+**The accumulation.** With one accumulator carried along the row, the error of
+same-sign rows grows with `k` (likely because the tensor cores' accumulator
+truncates; inferred, not shown). So each `k` tile gets its own accumulator
+from zero (`x3`, then `x2`, then `x1`), and the tiles are added in F32 with
+Knuth's two-sum, which carries what each addition rounds away. Measured with a
+throwaway probe of the variants on all-positive rows at `k = 3584`, as error
+over the limit: one accumulator along the row 42, an accumulator per tile
+added plainly 0.70, with the two-sum 0.10
+([raw](../benchmarks/2026-12-26-m2.5-split-variants.txt)). Of the three,
+`tests/same_sign.rs` runs only the built kernel.
+
+**The ends of F32.** Where a running sum of the tile sums passes `f32::MAX`,
+also by rounding up, the result is `inf` although the whole sum may be finite;
+`linear_bf16w` gave `inf` on the same rows (`tests/linear_split.rs`), so the
+sums are not scaled to avoid it.
 
 This is held by tests, not proved: what the tensor cores' accumulator does is
 not documented. Non-finite weights are out of scope and nothing checks for
@@ -625,7 +637,8 @@ Tests (`tests/linear_split.rs`, `tests/same_sign.rs`, and the bit tests of
 `tests/queue.rs`): the reference at the tile edges and at ARC's row lengths,
 with and without bias; negative, cancelling and wide-range rows; a same-sign
 row of `k = 16384`; an identity `w`, which returns `x` bit for bit only if all
-three pieces arrive; `inf`, NaN and `f32::MAX` in `x`.
+three pieces arrive; `inf`, NaN and `f32::MAX` in `x`; and sums at the ends of
+F32 over several `k` tiles.
 
 ## The queue (`src/queue.rs`, Milestone 2.5)
 
