@@ -207,3 +207,49 @@ design does not happen; RED withdrew it. Rulings:
 - "The sum truncates" is a likely cause, not a measured one: reworded.
 - The known miss of `linear::<bf16>` (issue #42) becomes an ignored test.
 - More tests for `inf`, NaN and very large sums over several tiles.
+
+## 2026-12-26: Task 3 and the whole milestone, before and after (GRAY)
+
+Same method as for Task 2. Medians of the processes' medians, in ms, computed
+again by ORANGE from the raw outputs
+([Task 3](../benchmarks/2026-12-26-m2.5-task3-before-after/),
+[milestone](../benchmarks/2026-12-26-m2.5-milestone-before-after/)). Run by an
+agent, not by the user.
+
+**Task 3 alone** (`a0d48b8` against `09502f4`):
+
+| Everything fits | Before | After | Change |
+|---|---|---|---|
+| Trunk, 64 tokens | 26.8 (26.7 to 27.2) | 15.6 (15.4 to 15.7) | -42% |
+| Trunk, 512 tokens | 139.2 (138.8 to 153.4) | 92.0 (91.5 to 94.1) | -34% |
+| Question path, 64 tokens | 53.6 (53.6 to 53.9) | 31.1 (31.1 to 31.1) | -42% |
+| Question path, 512 tokens | 283.8 (278.2 to 289.6) | 182.7 (182.7 to 184.5) | -36% |
+
+**The milestone so far** (`41325ca` against `09502f4`, 3 processes each):
+
+| Configuration | Before | After | Change |
+|---|---|---|---|
+| Trunk, 64 tokens, fits | 40.0 (38.6 to 44.4) | 15.7 (15.5 to 15.8) | -61% |
+| Trunk, 64 tokens, 120 MiB, lookahead, prefetch 14 | 49.3 (49.1 to 50.3) | 24.7 (24.7 to 25.2) | -50% |
+| Trunk, 512 tokens, fits | 154.6 (154.3 to 157.6) | 92.0 (91.3 to 95.4) | -40% |
+| Trunk, 512 tokens, 120 MiB, lookahead, prefetch 14 | 164.1 (163.6 to 165.6) | 100.1 (99.5 to 105.2) | -39% |
+| Question path, 64 tokens, fits | 84.5 (82.1 to 95.1) | 31.1 (30.8 to 33.6) | -63% |
+| Question path, 512 tokens, fits | 314.6 (313.1 to 319.6) | 185.9 (185.9 to 190.0) | -41% |
+
+All 36 configurations are faster, by 31 to 63%, and in none do the ranges
+overlap. Reloads, bytes moved and prefetches are the same before and after.
+
+What else this shows:
+
+- **Prefetching hides less now.** At 64 tokens the wait for reloads with
+  prefetch 28 went from 2.0 to 4.1-4.4 ms, since there is less compute to hide
+  copies behind. At 512 tokens it stayed at about 2 ms.
+- **At 64 tokens prefetch 14 is now at least as good as 28.**
+- **What is left is kernels.** In the trace the convolution takes 37% of a pass
+  at 64 tokens and 45% at 512, `gated_delta` 21 and 25%, the products 19 and
+  14%.
+- **Warm-up is unchanged**, 41 to 43 s, nearly all of it compiling.
+- Peak device memory at 512 tokens did not change with Task 3.
+
+**Verdict: Task 3 is kept.** It passes the existing limits and gains more than
+10% everywhere.
