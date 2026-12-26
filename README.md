@@ -591,6 +591,48 @@ What this shows:
 
 The default stays 0.
 
+## Estimating an access plan
+
+`Manager::estimate(&declared, &calls)` says what
+`clear_expected`, `expect_accesses(&declared)` and one `ensure_resident` per
+entry of `calls` would cost from the manager's present state, without moving or
+changing anything. It runs the manager's own eviction and prefetch code on a
+copy of its bookkeeping, so there is no second version of the policy. The result
+holds a `Stats` (evictions, reloads, rebuilds, bytes each way, the peak
+residency of the plan, and the other counters), the call that would fail with
+`BudgetExceeded` or `HostBudgetExceeded` if one would, and a flag, `exact`.
+
+- **`exact` is not always true.** A decision can depend on whether an
+  asynchronous copy has finished, which no estimate knows. When one does,
+  `exact` is false and the numbers rest on an assumption (write-backs finished,
+  prefetches still in flight); they are not bounds. With `prefetch_depth` 0 and
+  no `write_back` outstanding it is true.
+- **The time figure is not a latency.** `Estimate::copy_engine_busy_time` is
+  how long the copy engine would be busy, from rates the caller gives or
+  `Manager::copy_rates` measured. Kernels running meanwhile can hide it.
+
+`tiermem/tests/estimate.rs` compares estimates with real runs, counter by
+counter. ARC's trunk pass (the order `arcmodel::trunk_with` declares, copied
+into a throwaway program; embedding rows read on the host; 64 tokens) was also
+estimated and then run at 240 and 120 MiB with LRU, lookahead, and lookahead
+with `prefetch_depth` 14 and 28: all 48 estimates were exact and equal to the
+run on every counter.
+
+Median time of one `estimate` of that pass, in microseconds:
+
+| Budget (MiB) | Tensors registered | LRU | lookahead | prefetch 14 | prefetch 28 |
+|---|---|---|---|---|---|
+| 240 | 581 (all that `arc::load` registers) | 881 | 645 | 478 | 532 |
+| 120 | 581 | 719 | 632 | 439 | 490 |
+| 240 | 161 (the trunk's) | 768 | 491 | 335 | 378 |
+| 120 | 161 | 545 | 489 | 308 | 358 |
+
+What this shows: the counts for a trunk pass can be had before it runs, for under
+a millisecond of CPU time (2001 calls each, release build, Core Ultra 9 275HX
+under WSL2). Most of that is the decision code: an estimate of an empty plan,
+which only copies the bookkeeping, took 101 to 125 us with 581 tensors and 30 to
+36 us with 161. No routing decision is built on it yet.
+
 ## Loading safetensors files
 
 `weights::load_file(&mut manager, path, &hint)` registers every tensor of a
@@ -1531,6 +1573,13 @@ What this does not show:
 
 ## Limitations
 
+- `Manager::estimate` covers a sequence of `ensure_resident` calls only: not
+  writes through `tensor_mut`, or `prefetch`, `write_back` or registration in
+  between. It does not predict device or driver failures. Where it depends on
+  copy timing it says so (`exact` false) and gives no bounds. Its time figure
+  leaves out page-locking and rebuilding. `copy_rates` looks at the first 256
+  copies each way that had to be waited for, and has no rate for a direction if
+  none of them was alone, which may be so for a workload that prefetches.
 - The budget is the manager's own accounting, not the driver's free-memory
   counter, and unmanaged allocations (the benchmark's two accumulators, the
   trunk's activations) are outside it.
