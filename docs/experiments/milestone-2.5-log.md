@@ -169,3 +169,41 @@ Rulings:
   alternative, splitting toward zero, has to be tried all the same.
 - Weights that are `inf` or NaN are out of scope, and the wrapper says so. If
   wrong: such a weight gives NaN where today's kernel gives `inf`.
+
+## 2026-12-26: Task 3, code and review
+
+`linear_bf16w_split` (BLUE, `fab6111`): each activation is cut into three exact
+BF16 pieces, multiplied on the BF16 hardware, and summed in F32. `arcmodel` uses
+it for its layers since `09502f4`, a commit that can be reverted alone.
+
+Error divided by the limit, rows of one sign
+([all variants](../benchmarks/2026-12-26-m2.5-split-variants.txt)):
+
+| K | Before | Split, one sum along the row | Split, as built |
+|---|---|---|---|
+| 1024 | 0.31 | 13.0 | 0.13 |
+| 2048 | 0.45 | 23.8 | 0.12 |
+| 3584 | 0.55 | 42.1 | 0.10 |
+
+What makes the difference is a fresh sum for every 32 columns, and carrying
+along what each addition of those sums rounds away.
+
+| Check on ARC | Limit | Before | After |
+|---|---|---|---|
+| Trunk, worst relative error | 1e-4 | 3.3e-6 | 4.0e-6 |
+| Signal heads | 1e-4 | 3.5e-6 | 3.8e-6 |
+| Question logits, relative | 1e-4 | 4.5e-6 | 5.5e-6 |
+| Question probabilities, absolute | 1e-4 | 1.1e-6 | 7.8e-7 |
+
+The 93 products of a pass, called one by one, take 0.30 to 0.32 of the time
+before at 64 tokens and 0.25 to 0.26 at 512 (host time, 3 processes). What a
+whole pass gains is measured next, and decides whether ARC keeps it.
+
+**Review (RED): 78/100**, nothing critical. The overflow RED expected at the
+design does not happen; RED withdrew it. Rulings:
+
+- "The switch came before the trunk was timed": right. If the trunk gains less
+  than 10%, `09502f4` is reverted.
+- "The sum truncates" is a likely cause, not a measured one: reworded.
+- The known miss of `linear::<bf16>` (issue #42) becomes an ignored test.
+- More tests for `inf`, NaN and very large sums over several tiles.
