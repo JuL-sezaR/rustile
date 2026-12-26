@@ -78,3 +78,28 @@ Reviews of the designs (RED): Task 2 72/100, Task 4 55/100. Rulings:
   exceed the budget for the length of a wait.
 - The harness flagged RED's Task 2 report. RED had changed only its own review
   file, and the lines it cites were checked against the source before use.
+
+## 2026-12-26: Task 2, code and review
+
+One stream and one wait per decoder layer, and no zero-filled outputs
+(`bba9f02` to `a0d48b8`, BLUE).
+
+**Results are the same bits.** The example `outputbits` was built from the same
+file at `41325ca` and at `a0d48b8`: 28 hashes over the trunk and the signals (1
+to 512 tokens) and the question path (64 and 512 tokens), with both ways of
+reading the embedding, are identical. Run by BLUE and again by ORANGE. Raw:
+[before](../benchmarks/2026-12-26-m2.5-41325ca-outputbits.txt),
+[after](../benchmarks/2026-12-26-m2.5-a0d48b8-outputbits.txt).
+
+**Review (RED): 70/100**, nothing critical. RED compared the launches before and
+after argument by argument and found no difference. Rulings:
+
+- "The bit tests in the repo do not run the old code": right. Their wording is
+  corrected; the comparison with the old code is the one above. It stays outside
+  the test suite because it needs a build of the old commit.
+- "The default tests cannot catch a layer put together wrongly": right, and it
+  was so before. Those tests need ARC's weights and were run for this change.
+- "A caller could let the manager evict an input while a kernel reads it": stays
+  as ruled at the design. The memory is safe, `arcmodel` does not do it, and the
+  documentation of `Queue` says not to. If wrong: the budget is exceeded until
+  the wait.
