@@ -1,0 +1,44 @@
+   Compiling arcmodel v0.1.0 (~/rustile-wt/m2.5/arcmodel)
+    Finished `release` profile [optimized] target(s) in 0.48s
+     Running tests/question.rs (target/release/build/arcmodel/025d7fe3f8f702e4/out/question-025d7fe3f8f702e4)
+
+running 6 tests
+test a_tight_budget_gives_the_same_bits_as_room_for_everything ... after request 1: evictions 120, clean 120, reloads 323, bytes_to_device 1506888388, bytes_to_host 0, peak_resident_bytes 628501120
+after request 2: evictions 404, clean 404, reloads 607, bytes_to_device 2899125864, bytes_to_host 0, peak_resident_bytes 628501120
+ok
+test all_24_layers_chained_from_the_ids_match_the_reference ... layers 0 to 11 chained: max error 1.192e-6, relative 1.007e-6 (largest value 1.183e0)
+all 24 layers chained: max error 7.324e-4, relative 1.166e-6 (largest value 6.283e2)
+ok
+test every_question_matches_the_reference ... row  0 Noul 57 tokens: logits 2.04e-7 relative (smallest 3.931), probabilities 6.28e-8 absolute, top option 0
+row  1 Choice 69 tokens: logits 3.71e-6 relative (smallest 3.950), probabilities 4.54e-8 absolute, top option 0
+row  2 Score 70 tokens: logits 5.49e-6 relative (smallest 4.417), probabilities 7.09e-7 absolute, top option 1
+row  3 Noul 104 tokens: logits 2.45e-7 relative (smallest 4.261), probabilities 2.34e-7 absolute, top option 0
+row  4 Choice 116 tokens: logits 9.10e-7 relative (smallest 4.822), probabilities 3.68e-7 absolute, top option 0
+row  5 Score 117 tokens: logits 1.47e-6 relative (smallest 4.941), probabilities 7.80e-7 absolute, top option 0
+row  6 Noul 198 tokens: logits 2.25e-6 relative (smallest 3.882), probabilities 2.16e-7 absolute, top option 0
+row  7 Choice 210 tokens: logits 3.31e-6 relative (smallest 4.017), probabilities 1.50e-7 absolute, top option 0
+row  8 Score 211 tokens: logits 1.35e-6 relative (smallest 4.275), probabilities 4.44e-7 absolute, top option 0
+row  9 Noul 355 tokens: logits 1.98e-6 relative (smallest 2.654), probabilities 3.08e-8 absolute, top option 1
+row 10 Choice 367 tokens: logits 1.40e-6 relative (smallest 3.698), probabilities 1.84e-7 absolute, top option 0
+row 11 Score 368 tokens: logits 2.90e-6 relative (smallest 1.843), probabilities 2.86e-7 absolute, top option 0
+largest over 12 rows: logits 5.49e-6 relative (limit 1e-4), probabilities 7.80e-7 absolute (limit 1e-4)
+ok
+test every_upper_layer_matches_the_reference ... layer 12: max error 9.537e-7, relative 3.524e-7 (largest value 2.706e0)
+layer 13: max error 4.768e-7, relative 1.325e-7 (largest value 3.600e0)
+layer 14: max error 2.146e-6, relative 4.278e-7 (largest value 5.016e0)
+layer 15: max error 9.537e-7, relative 1.409e-7 (largest value 6.769e0)
+layer 16: max error 1.907e-6, relative 1.544e-7 (largest value 1.235e1)
+layer 17: max error 9.537e-7, relative 6.272e-8 (largest value 1.521e1)
+layer 18: max error 3.338e-6, relative 1.739e-7 (largest value 1.919e1)
+layer 19: max error 1.907e-6, relative 8.751e-8 (largest value 2.179e1)
+layer 20: max error 3.815e-6, relative 1.452e-7 (largest value 2.627e1)
+layer 21: max error 3.815e-6, relative 1.251e-7 (largest value 3.050e1)
+layer 22: max error 1.621e-5, relative 9.044e-7 (largest value 1.793e1)
+layer 23: max error 7.324e-4, relative 1.166e-6 (largest value 6.283e2)
+ok
+test host_rows_give_the_bits_of_the_device_table_for_a_question ... peak resident 133422276 bytes
+ok
+test the_question_prefetches_its_weights_in_the_order_it_uses_them ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 214.32s
+
