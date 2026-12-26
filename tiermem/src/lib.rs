@@ -474,6 +474,12 @@ impl Manager {
     /// Returns [`TierError::InvalidArgument`] if the tensor has more than
     /// `i32::MAX` elements: it could be spilled but not reloaded. On failure
     /// the tensor is dropped and its device memory freed.
+    ///
+    /// The tensor may be one that a queue of kernels has still to write. Until
+    /// the queue has been waited for, a call that would copy it to the host,
+    /// to evict it or in [`Manager::write_back`], fails with
+    /// [`TierError::Device`] and leaves it resident; a write-behind only
+    /// counts the failure.
     pub fn register<T: DType>(
         &mut self,
         tensor: Tensor<T>,
@@ -744,6 +750,9 @@ impl Manager {
     /// is using is taken: under a host limit, writing back stops at the first
     /// tensor there is no free block for, rather than give up another
     /// tensor's clean copy. Returns how many copies were started.
+    ///
+    /// Returns [`TierError::Device`] for a tensor that work on another stream
+    /// may still be writing: it is not copied. Copies started before it go on.
     pub fn write_back(&mut self, ids: &[TensorId]) -> Result<usize, TierError> {
         let mut started = 0;
         for &id in ids {
@@ -1346,6 +1355,7 @@ impl Manager {
                 let range = host.range();
                 let save = SaveToHost {
                     keep,
+                    ops: entry.ops,
                     src,
                     bytes,
                     host,

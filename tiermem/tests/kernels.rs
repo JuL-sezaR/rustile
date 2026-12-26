@@ -4,8 +4,9 @@
 use cutile::api;
 use cutile::half::bf16;
 use cutile::prelude::*;
-use tiermem::{Config, Hint, Manager, Policy};
-use tilekernels::reference;
+use std::time::Duration;
+use tiermem::{Config, Hint, Manager, Policy, Stats, TensorId, TierError};
+use tilekernels::{KernelError, one_wait, reference};
 
 /// Deterministic values in [-1, 1): xorshift64, as in the `tilekernels` tests.
 fn rnd(n: usize, seed: u64) -> Vec<f32> {
@@ -188,4 +189,145 @@ fn a_kernel_write_through_tensor_mut_survives_eviction() {
         size_of_val(&zeros[..]) as u64,
         "the output"
     );
+}
+
+const SIDE: usize = 1024;
+const BYTES: usize = SIDE * SIDE * size_of::<f32>();
+
+/// What cutile says when a copy would read what another stream may be writing.
+fn assert_refused<T: std::fmt::Debug>(result: Result<T, TierError>) {
+    let error = result.expect_err("a copy of a tensor being written must be refused");
+    assert!(matches!(error, TierError::Device(_)), "{error}");
+    assert!(
+        error.to_string().contains("conflicting in-flight access"),
+        "{error}"
+    );
+}
+
+fn filled(value: f32, side: usize) -> Tensor<f32> {
+    upload(vec![value; side * side], &[side, side])
+}
+
+// Without the read access both copies succeed, and the tensor comes back from
+// the host holding what was in its memory before the kernel wrote it.
+#[test]
+fn a_tensor_a_queue_may_still_be_writing_is_refused_not_copied() {
+    // Kernels ahead of the sum on the queue, so that it has not run when a
+    // copy of its output is asked for.
+    let x = upload(vec![0.5f32; 2048 * 2048], &[2048, 2048]);
+    let w = upload(rnd_bf16(2048 * 2048, 1), &[2048, 2048]);
+    let (a, b) = (filled(1.25, SIDE), filled(2.0, SIDE));
+    tilekernels::linear_bf16w(&x, &w, None).unwrap();
+    tilekernels::add(&a, &b).unwrap();
+
+    // Room for two copies in host memory, so that a block a refused copy kept
+    // would fail the eviction after the wait.
+    let mut m = Manager::new(Config {
+        host_limit_bytes: 2 * BYTES,
+        ..Config::new(BYTES, Policy::EvictLru)
+    });
+    let other = m
+        .register_host(&vec![0.0f32; SIDE * SIDE], &[SIDE, SIDE], Hint::Evictable)
+        .unwrap();
+    let unpinned = |s: Stats| Stats {
+        pin_time: Duration::ZERO,
+        ..s
+    };
+    let id = one_wait(|q| {
+        for _ in 0..12 {
+            q.linear_bf16w(&x, &w, None)?;
+        }
+        let y = q.add(&a, &b)?;
+        let id = m.register(y, Hint::Evictable).unwrap();
+        let before = m.stats();
+
+        assert_refused(m.write_back(&[id]));
+        // The same copy, made to evict.
+        assert_refused(m.ensure_resident(&[other]));
+
+        assert!(m.is_resident(id) && !m.is_resident(other));
+        // Gives back the chunk the refused copies' blocks used.
+        m.release_host_memory();
+        assert_eq!(unpinned(m.stats()), unpinned(before));
+        Ok::<_, KernelError>(id)
+    })
+    .unwrap();
+
+    m.ensure_resident(&[other]).unwrap();
+    assert!(!m.is_resident(id));
+    let stats = m.stats();
+    assert_eq!((stats.evictions, stats.bytes_to_host), (1, BYTES as u64));
+    m.ensure_resident(&[id]).unwrap();
+    let got = read_back(m.tensor::<f32>(id).unwrap());
+    assert!(got.iter().all(|&v| v == 3.25), "{:?}", &got[..4]);
+    // Nothing still holds it.
+    m.tensor_mut::<f32>(id).unwrap();
+}
+
+#[test]
+fn a_write_behind_of_a_tensor_being_written_is_counted_not_returned() {
+    let (a, b) = (filled(1.25, SIDE), filled(2.0, SIDE));
+    let mut m = Manager::new(Config {
+        prefetch_depth: 1,
+        ..Config::new(2 * BYTES, Policy::EvictLookahead)
+    });
+    let zeros = vec![0.0f32; SIDE * SIDE];
+    let [first, next] = [(); 2].map(|()| {
+        m.register_host(&zeros, &[SIDE, SIDE], Hint::Evictable)
+            .unwrap()
+    });
+    one_wait(|q| {
+        let y = q.add(&a, &b)?;
+        let id = m.register(y, Hint::Evictable).unwrap();
+        m.expect_accesses(&[first, next]).unwrap();
+        // No room to prefetch `next` without copying `id`, which is tried.
+        m.ensure_resident(&[first]).unwrap();
+        let stats = m.stats();
+        assert_eq!((stats.prefetch_failures, stats.bytes_to_host), (1, 0));
+        assert!(m.is_resident(id));
+        Ok::<_, KernelError>(())
+    })
+    .unwrap();
+}
+
+// A copy to the host holds its read access until the manager has waited for it,
+// however long ago the copy itself finished.
+#[test]
+fn a_write_back_in_flight_gets_in_the_way_of_no_kernel_and_no_call() {
+    // Large enough that no copy has finished when its submission returns.
+    const SIDE: usize = 4096;
+    const BYTES: usize = SIDE * SIDE * size_of::<f32>();
+    let zeros = filled(0.0, SIDE);
+    let mut m = Manager::new(Config::new(4 * BYTES, Policy::EvictLru));
+    let ids: [TensorId; 4] = std::array::from_fn(|i| {
+        m.register(filled(i as f32 + 1.0, SIDE), Hint::Evictable)
+            .unwrap()
+    });
+    let [read, written, taken, left] = ids;
+    assert_eq!(m.write_back(&ids).unwrap(), 4);
+
+    let held = m.tensor::<f32>(read).unwrap();
+    let twice = tilekernels::add(held, held).unwrap();
+    assert!(read_back(&twice).iter().all(|&v| v == 2.0));
+
+    // A kernel may write it once the manager has handed it out to be written.
+    tilekernels::softmax_into(m.tensor_mut::<f32>(written).unwrap(), &zeros).unwrap();
+
+    // Evicts `read`, the least recently used, whose copy is still held.
+    m.register(filled(5.0, SIDE), Hint::Evictable).unwrap();
+    let stats = m.stats();
+    assert_eq!((stats.evictions, stats.clean_evictions), (1, 1));
+    m.ensure_resident(&[read]).unwrap();
+    assert!(
+        read_back(m.tensor::<f32>(read).unwrap())
+            .iter()
+            .all(|&v| v == 1.0)
+    );
+
+    let mut owned = m.unregister::<f32>(taken).unwrap().expect("resident");
+    tilekernels::softmax_into(&mut owned, &zeros).unwrap();
+
+    // `left` may still have its copy in flight; dropping the manager waits.
+    assert!(m.is_resident(left));
+    drop(m);
 }

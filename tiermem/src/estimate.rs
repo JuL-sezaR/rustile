@@ -267,6 +267,8 @@ impl Manager {
     /// Writes through [`tensor_mut`](Manager::tensor_mut) between the calls,
     /// and other `&mut` calls, are not modelled. What the manager holds when
     /// this is called is, including modified tensors and copies in flight.
+    /// Kernels in flight are not seen: in a run, copying to the host a tensor
+    /// that one may still be writing fails.
     ///
     /// Returns [`TierError::UnknownTensor`] for an id that is not registered.
     /// A plan that would not fit is not an error: see [`Estimate::failure`].
