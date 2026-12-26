@@ -169,11 +169,15 @@ pub trait Float: sealed::Launch<<Self as Float>::Out> {
 }
 ```
 
-Every kernel has two entry points: `name(..) -> Result<Tensor<Out>, _>`, which
-allocates the output with `api::zeros` and calls the second, and
+The first four kernels have two entry points: `name(..) ->
+Result<Tensor<Out>, _>`, which allocates the output and calls the second, and
 `name_into(y, ..) -> Result<(), _>`, which writes into a tensor the caller
 owns. `_into` overwrites every element of `y` and does not read it. The
 benchmark uses `_into` so that allocation is not timed.
+
+No output is filled before its kernel runs (see "The queue"). The one fill
+left is the zero bias `linear_into` allocates for `bias: None`, which the
+kernel reads.
 
 All tensors are 2-D (`[rows, columns]`) except vectors named below. A caller
 with `[batch, seq, d]` reshapes to `[batch * seq, d]` first. Every wrapper
@@ -576,6 +580,47 @@ tolerance:
 
 Benchmark baselines: `reference::linear`, and the kernel itself at tiles
 `(16, 16, 16)` as the naive tile shape.
+
+## The queue (`src/queue.rs`, Milestone 2.5)
+
+`one_wait(|queue| ..)` runs kernels on one stream and waits for them once,
+when the body is done: on success, on an error and on a panic. `Queue` has a
+method for every kernel ARC's decoder layers use; the free wrappers call them
+with a queue of their own, so there is one copy of each check and launch.
+`arcmodel` puts a whole decoder layer on one queue.
+
+**Every element of an output must be stored.** A queue's outputs, and those
+of the other allocating wrappers, start uninitialized. With a direct partition
+the grid is `ceil(shape / tile)` per axis and each block stores its own tile,
+clipped, outside any branch, so the tiles cover the tensor. `gated_delta`,
+with a mapped partition, stores every chunk of every head. A new kernel has to
+keep this, or be given a filled output. An output with no elements is a
+`Shape` error.
+
+Why not waiting is safe (cutile and cuda-async 0.4.0, read in their source):
+
+- A launch registers every tensor argument with the execution context, which
+  keeps the memory allocated and refuses a conflicting access from another
+  stream until the context is finished or dropped. So dropping an intermediate
+  frees nothing early, and reading an output on the host before the wait is an
+  error, not a race.
+- Dropping a context waits for its stream, and keeps the memory if it cannot.
+- The queue owns its context until it has waited, and returns nothing if the
+  wait failed. `Queue::wait` synchronizes and starts a new context, which is
+  what releases the registrations.
+- `DeviceOp::async_on` is not used: it releases them as soon as the work is
+  submitted, and a tensor's memory is freed on a stream of its own.
+
+Weights are borrowed for the whole `one_wait` call, so a `tiermem::Manager`
+whose tensors a queue reads cannot be called mutably before the wait. The
+other arguments are not tied that way: a managed tensor passed as one must not
+be evicted before the wait.
+
+`tests/queue.rs` and `arcmodel/tests/waits.rs` compare the results bit for bit
+with the old behaviour (outputs filled with zeros, a wait after every step),
+and again with outputs filled with NaN, which is what shows an element no
+kernel stored. `tilekernels::testing` holds that switch; it is hidden and not
+part of the API.
 
 ## The benchmark (`examples/kernelbench.rs`)
 

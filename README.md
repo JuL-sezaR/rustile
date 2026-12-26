@@ -1672,8 +1672,13 @@ What this does not show:
   and of the whole question path, each under a budget, at 64 and 512 tokens
   (layers 0 to 11 at 64 only): 2 or 3 processes per table, 20 timed requests
   each, all on one laptop on 2026-12-24 with 2.4 to 3.0 GiB of its GPU in use by
-  other programs. There is no whole-model number. A pass launches one kernel per
-  step and waits for each, and has not been tuned.
+  other programs. There is no whole-model number. They were taken when a pass
+  waited for every kernel, and for a zero-fill of every output before it.
+- A pass launches one kernel per step. A decoder layer now waits once for all
+  of its kernels and fills no output first; the embedding, the final norm and
+  the heads still wait for each call. A layer's intermediate tensors stay
+  allocated until that wait, outside the manager's budget; the extra memory
+  has not been measured.
 
 ## Building
 
