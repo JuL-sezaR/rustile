@@ -297,4 +297,20 @@ loosely than the runs allow; corrected.
 nothing critical, no fault found in the queue, the split product or the estimate.
 It found one hole between Task 2 and `tiermem` that the reviews of single tasks
 had missed: a result given to a manager before the wait could be copied to the
-host while a kernel still writes it. ARC does not do that. Being fixed.
+host while a kernel still writes it. ARC does not do that. GREEN reproduced it
+(1,048,576 values came back as 0.0 instead of 3.25, with no error) and fixed it:
+the copy now takes cutile's read access and fails until the kernel has been
+waited for (`00560fb`).
+
+## 2026-12-26: final check
+
+On `20294bb`: fmt and clippy clean, 481 tests passed and 0 failed, the 28 tests on
+ARC's files passed, the ignored test of issue #42 fails as intended, and
+`outputbits` gives the hashes of `09502f4`.
+
+`09502f4` against `20294bb`, trunk, 3 processes each
+([raw](../benchmarks/2026-12-26-m2.5-final-check/)): at 64 tokens every median is
+within 2%. At 512 tokens the ranges are wide (93 to 154 ms for the older version
+with room for everything), most likely because the PC was in use, so no
+difference can be read from them. The newer version was not slower in any
+configuration there.
