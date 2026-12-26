@@ -879,6 +879,7 @@ BF16. None of them is timed.
 | Function | What it computes | Test limit per element |
 |---|---|---|
 | `linear_bf16w` | `x @ wᵀ + bias` with F32 `x` and BF16 `w` | `16 × 2⁻²⁴ × Σ\|terms\|` |
+| `linear_bf16w_split` | the same from three BF16 products, so on the tensor cores | `16 × 2⁻²⁴ × Σ\|terms\|` |
 | `rmsnorm_zero_centered` | RMSNorm whose gain is `1 + w` | `1e-6 + 1e-5 × \|reference\|` |
 | `silu_mul`, `sigmoid_mul`, `add` | gates and residual connections | `1e-6 + 1e-5 × \|reference\|` |
 | `take_blocks`, `rotate_pairs` | splitting heads; rotary positions | `1e-5 + 1e-5 × \|reference\|` |

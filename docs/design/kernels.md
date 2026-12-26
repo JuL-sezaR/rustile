@@ -332,6 +332,13 @@ The probe's largest errors, for orientation: softmax `1.5e-8` (F32),
 (BF16 in), 0 (F64). If a tolerance in the table fails on correct-looking
 output, that is an open question, not a number to loosen.
 
+One such open question (2026-12-26, RTX 5080 Laptop, driver 621.47):
+`linear::<bf16>` misses the linear limit on long rows whose terms share a
+sign. With all-positive `x` and `w` the error is 2.3, 5.3 and 12.1 times the
+limit at `k` = 1024, 2048 and 3584: the tensor cores' accumulator truncates,
+and a single accumulator is carried along the whole row. `linear_bf16w`
+(0.31 to 0.55 on the same rows) and `linear_bf16w_split` (below) pass.
+
 ## The kernels
 
 The bodies below compiled and ran in the probe. Copy them; rename freely.
@@ -580,6 +587,44 @@ tolerance:
 
 Benchmark baselines: `reference::linear`, and the kernel itself at tiles
 `(16, 16, 16)` as the naive tile shape.
+
+#### `linear_bf16w_split`
+
+`linear_bf16w_split(x: &Tensor<f32>, w: &Tensor<bf16>,
+bias: Option<&Tensor<f32>>) -> Tensor<f32>`, also on `Queue`: the same
+operation, shapes, tiles (`LinearTiles::for_shape`) and limit as
+`linear_bf16w`, from three BF16 `mma`s where that one has one F32 `mma`, so
+the products run on the tensor cores. The bits differ from `linear_bf16w`'s.
+The entries are `linear_split` and `linear_split_no_bias`.
+
+**The split.** Clearing the low 16 bits of an `f32` leaves 8 significant bits
+and the same exponent range, which `bf16` holds exactly. Each `x` tile is cut
+into three such pieces inside the kernel: `high` from `x`, `mid` from
+`x - high`, and `x - high - mid`. For `|x| >= 2^-110` they are exact and add
+up to `x`, all have the sign of `x` and none is larger than `x`. So each
+product with a `bf16` weight is exact in F32, and no partial sum of the three
+overflows before the whole does. A non-finite `x` stays whole in `high`, with
+the other two pieces 0. Rounding to nearest instead would need a clamp to
+keep `f32::MAX` finite and can overflow a partial sum; `ftof` with
+`rounding::Zero` to `bf16` is rejected by Tile IR 13.3, hence the bit mask.
+
+**The accumulation.** The `mma` accumulator truncates. Each `k` tile gets its
+own accumulator from zero (`x3`, then `x2`, then `x1`), and the tiles are
+added in F32 with Knuth's two-sum, which carries what each addition rounds
+away. Measured on the all-positive rows of `tests/same_sign.rs`, at
+`k = 3584`, as error over the limit: one accumulator along the row 42, an
+accumulator per tile added plainly 0.70, with the two-sum 0.10.
+
+This is held by tests, not proved: what the tensor cores' accumulator does is
+not documented. Non-finite weights are out of scope and nothing checks for
+them: a zero piece times an `inf` weight gives NaN, where `linear_bf16w` gives
+`inf`.
+
+Tests (`tests/linear_split.rs`, `tests/same_sign.rs`, and the bit tests of
+`tests/queue.rs`): the reference at the tile edges and at ARC's row lengths,
+with and without bias; negative, cancelling and wide-range rows; a same-sign
+row of `k = 16384`; an identity `w`, which returns `x` bit for bit only if all
+three pieces arrive; `inf`, NaN and `f32::MAX` in `x`.
 
 ## The queue (`src/queue.rs`, Milestone 2.5)
 
