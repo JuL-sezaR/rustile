@@ -4,59 +4,59 @@
 use cutile::half::bf16;
 use cutile::prelude::*;
 use tiermem::Manager;
-use tilekernels::{
-    causal_conv_silu, delta_decay, gated_delta, linear_bf16w, rmsnorm, sigmoid, silu_mul,
-    take_blocks,
-};
+use tilekernels::Queue;
 use weights::arc::ArcWeights;
 
-use crate::{EPS, ModelError, Tap, layer_weight};
+use crate::mixer::Taps;
+use crate::{EPS, ModelError, layer_weight};
 
 const HEADS: usize = 16;
 const HEAD: usize = 128;
 
 /// The linear attention of a resident layer on its normed input `h`,
 /// `[tokens, 1024]`.
-pub(crate) fn resident(
-    mgr: &Manager,
+pub(crate) fn resident<'env>(
+    queue: &mut Queue<'env>,
+    mgr: &'env Manager,
     arc: &ArcWeights,
     layer: usize,
     h: &Tensor<f32>,
-    tap: Tap<'_>,
+    taps: &mut Taps<'_>,
 ) -> Result<Tensor<f32>, ModelError> {
     let id = |name: &str| layer_weight(arc, layer, &format!("linear_attn.{name}"));
-    let w = |name: &str| -> Result<&Tensor<bf16>, ModelError> { Ok(mgr.tensor(id(name)?)?) };
+    let w = |name: &str| -> Result<&'env Tensor<bf16>, ModelError> { Ok(mgr.tensor(id(name)?)?) };
     // `A_log` and the gated norm's weight are the layer's two F32 tensors.
-    let f = |name: &str| -> Result<&Tensor<f32>, ModelError> { Ok(mgr.tensor(id(name)?)?) };
+    let f = |name: &str| -> Result<&'env Tensor<f32>, ModelError> { Ok(mgr.tensor(id(name)?)?) };
     let tokens = h.shape()[0] as usize;
 
-    let qkv = linear_bf16w(h, w("in_proj_qkv.weight")?, None)?;
-    tap("qkv_proj", &qkv);
-    let qkv = causal_conv_silu(&qkv, w("conv1d.weight")?)?;
+    let qkv = queue.linear_bf16w(h, w("in_proj_qkv.weight")?, None)?;
+    taps.show(queue, "qkv_proj", &qkv)?;
+    let qkv = queue.causal_conv_silu(&qkv, w("conv1d.weight")?)?;
     // 16 heads of q, then 16 of k, then 16 of v.
-    let q = take_blocks(&qkv, HEAD, 0, 1, HEADS)?;
-    tap("query", &q);
-    let k = take_blocks(&qkv, HEAD, HEADS, 1, HEADS)?;
-    tap("key", &k);
-    let v = take_blocks(&qkv, HEAD, 2 * HEADS, 1, HEADS)?;
-    tap("value", &v);
+    let q = queue.take_blocks(&qkv, HEAD, 0, 1, HEADS)?;
+    taps.show(queue, "query", &q)?;
+    let k = queue.take_blocks(&qkv, HEAD, HEADS, 1, HEADS)?;
+    taps.show(queue, "key", &k)?;
+    let v = queue.take_blocks(&qkv, HEAD, 2 * HEADS, 1, HEADS)?;
+    taps.show(queue, "value", &v)?;
 
-    let a = linear_bf16w(h, w("in_proj_a.weight")?, None)?;
-    let decay = delta_decay(&a, f("A_log")?, w("dt_bias")?)?;
-    tap("decay", &decay);
-    let beta = sigmoid(&linear_bf16w(h, w("in_proj_b.weight")?, None)?)?;
-    tap("beta", &beta);
-    let out = gated_delta(&q, &k, &v, &decay, &beta, HEAD)?;
-    tap("recurrence", &out);
+    let a = queue.linear_bf16w(h, w("in_proj_a.weight")?, None)?;
+    let decay = queue.delta_decay(&a, f("A_log")?, w("dt_bias")?)?;
+    taps.show(queue, "decay", &decay)?;
+    let b = queue.linear_bf16w(h, w("in_proj_b.weight")?, None)?;
+    let beta = queue.sigmoid(&b)?;
+    taps.show(queue, "beta", &beta)?;
+    let out = queue.gated_delta(&q, &k, &v, &decay, &beta, HEAD)?;
+    taps.show(queue, "recurrence", &out)?;
 
     // The gated norm, head by head: rmsnorm(out) * weight * silu(z).
-    let z = linear_bf16w(h, w("in_proj_z.weight")?, None)?;
-    tap("z", &z);
+    let z = queue.linear_bf16w(h, w("in_proj_z.weight")?, None)?;
+    taps.show(queue, "z", &z)?;
     let width = HEADS * HEAD;
     let out = out.reshape(&[tokens * HEADS, HEAD])?;
     let z = z.reshape(&[tokens * HEADS, HEAD])?;
-    let normed = rmsnorm(&out, f("norm.weight")?, f64::from(EPS))?;
-    let gated = silu_mul(&z, &normed)?.reshape(&[tokens, width])?;
-    tap("gated_norm", &gated);
-    Ok(linear_bf16w(&gated, w("out_proj.weight")?, None)?)
+    let normed = queue.rmsnorm(&out, f("norm.weight")?, f64::from(EPS))?;
+    let gated = queue.silu_mul(&z, &normed)?.reshape(&[tokens, width])?;
+    taps.show(queue, "gated_norm", &gated)?;
+    Ok(queue.linear_bf16w(&gated, w("out_proj.weight")?, None)?)
 }

@@ -6,9 +6,10 @@ use cutile::api;
 use cutile::half::bf16;
 use cutile::prelude::*;
 use tiermem::{Manager, TensorId};
-use tilekernels::{gather, rmsnorm_zero_centered};
+use tilekernels::{gather, one_wait, rmsnorm_zero_centered};
 use weights::arc::{ArcWeights, EMBEDDING};
 
+use crate::mixer::Taps;
 use crate::rope::Rope;
 use crate::{EPS, HIDDEN, LAYERS, MAX_TOKENS, ModelError, check_mixer_input, mixer, mlp, weight};
 
@@ -43,7 +44,7 @@ pub(crate) fn embedding(arc: &ArcWeights) -> Result<TensorId, ModelError> {
 }
 
 /// Decoder layer `i` (0 to 23) on `x`, `[tokens, 1024]`: both halves, with the
-/// layer's weights made resident once.
+/// layer's weights made resident once and its kernels waited for once.
 pub fn layer(
     mgr: &mut Manager,
     arc: &ArcWeights,
@@ -62,9 +63,18 @@ pub(crate) fn layer_with(
     rope: Option<&Rope>,
 ) -> Result<Tensor<f32>, ModelError> {
     check_mixer_input(i, x)?;
+    let built = match rope {
+        Some(_) => None,
+        None => mixer::rope_for(i, x)?,
+    };
+    let rope = rope.or(built.as_ref());
     mgr.ensure_resident(&arc.layer(i))?;
-    let mid = mixer::resident(mgr, arc, i, x, rope, &mut |_, _| {})?;
-    mlp::resident(mgr, arc, i, &mid)
+    // Shared from here to the wait: nothing can be evicted under a kernel.
+    let mgr = &*mgr;
+    one_wait(|queue| {
+        let mid = mixer::resident(queue, mgr, arc, i, x, rope, &mut Taps::none())?;
+        mlp::resident(queue, mgr, arc, i, &mid)
+    })
 }
 
 /// Where a pass takes the embedding rows of its token ids from. Both give the

@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use cutile::api;
 use cutile::prelude::*;
-use tilekernels::rotate_pairs;
+use tilekernels::Queue;
 
 use crate::ModelError;
 
@@ -128,8 +128,12 @@ impl Rope {
     }
 
     /// Turns every head of `x`, `[tokens, heads * 256]`.
-    pub(crate) fn apply(&self, x: &Tensor<f32>) -> Result<Tensor<f32>, ModelError> {
-        Ok(rotate_pairs(x, &self.cos, &self.sin, HALF)?)
+    pub(crate) fn apply(
+        &self,
+        queue: &mut Queue<'_>,
+        x: &Tensor<f32>,
+    ) -> Result<Tensor<f32>, ModelError> {
+        Ok(queue.rotate_pairs(x, &self.cos, &self.sin, HALF)?)
     }
 }
 
