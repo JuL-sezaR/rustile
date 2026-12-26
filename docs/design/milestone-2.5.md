@@ -103,6 +103,78 @@ Used by ARC only if the goals above are met.
 bytes each way, peak resident bytes, and a time from measured copy rates.
 Tests run the plan afterwards and compare the counts with `Stats` exactly.
 
+## Task 4: how the estimate works
+
+`Manager::estimate(&self, declared, calls)` answers for `clear_expected()`,
+`expect_accesses(declared)` and then one `ensure_resident` per entry of
+`calls`. It returns `Stats` (counters: what the plan adds; byte levels: what it
+leaves; the plan's own peak), `exact`, and the call that would fail, if one
+would. The code is `tiermem/src/estimate.rs`.
+
+**One policy.** The estimate runs the real `ensure_resident` on a *shadow*
+manager: a copy of the bookkeeping with `dry` set, where the leaves that touch
+the device or host memory (`start_save`, `poll_save`, `finish_save`,
+`start_prefetch`, `finish_load`, `reload`, `alloc_host`) do the accounting
+only. `estimate` takes `&self`, and the shadow shares nothing it can change
+with the real manager.
+
+**The shadow owns its host blocks.** The host pool's decisions depend on
+ownership: dropping the last `Arc<HostBlock>` frees its range, and
+`compact_host` moves blocks only if it holds each one exclusively. A shadow that
+shared the real `Arc`s would free nothing when it drops a clean copy and could
+not compact, and would report `HostBudgetExceeded` for a plan that succeeds.
+So the shadow pool copies the free lists, with no memory behind them, and each
+real block (including one inside a copy in flight) gets one shadow block at the
+same chunk, offset and length.
+
+**When it is exact.** Only the progress of asynchronous copies is unknown: a
+write-back may or may not have finished when it is looked at, and a prefetch may
+finish at submission (cuda-async spins 20 us for it) or stay loading. The dry
+run assumes write-backs finished and prefetches still loading, and sets
+`exact = false` as soon as a decision depends on either: a save is polled; room
+is made in the host pool with a save or a load of the run's own outstanding;
+such a load is considered for eviction or write-behind, or evicted; or the plan
+ends with it not waited for. No bounds are given for the other case: eviction is
+not monotonic in copy timing. **A new place that learns how far a copy has got
+must join this list.**
+
+So a plan is always exact with `prefetch_depth == 0` and no `write_back`
+outstanding. A read-only pass with prefetch is exact if each load it starts is
+waited for and none is weighed for eviction; ARC's trunk pass was, in every
+configuration tried (below).
+
+**Time.** `copy_engine_busy_time(rates)` is bytes over rate, the two directions
+added because this GPU has one async copy engine. It is not a latency.
+`copy_rates()` uses, of the first 256 copies each way that were waited for from
+submission to end, those with no other copy outstanding; the trace cannot
+serve, since a prefetched tensor's `Reload` event covers only the remaining
+wait.
+
+**Not modelled:** `tensor_mut`, `prefetch`, `write_back`, `register` and
+`unregister` inside a plan; device and driver failures; a failing `rebuild`.
+
+**Checks.** `tiermem/tests/estimate.rs` estimates, runs and compares every
+counter, on fixed and random plans, three times over (spin budget as is, 0 and
+1000000). Without a GPU, `tiermem/src/estimate.rs` runs random plans on
+managers that only keep accounts, with copies finishing at once, never, or at random, and requires
+an exact estimate to hold in every case. To show that the tests can fail, each
+of these planted errors must break one: the shadow starting with `clock` 0; the
+shadow sharing the entries' `Arc`s; `shadow.expected` left empty; the check for
+an outstanding load dropped from the end of `estimate`; and `note_planned_load`
+doing nothing, which the test without a GPU must catch.
+
+**Seen (2026-12-26).** All of `tiermem`'s tests pass, the existing ones
+unchanged, and each of the five planted errors fails several of the new ones.
+No plan called exact differed from its run, also with the random tests run
+temporarily over 600000 plans without a GPU and 36000 on it at each of the three
+spin budgets. ARC's trunk pass (the order `trunk_with` declares, copied into a
+throwaway program, since `arcmodel` does not expose it; embedding rows read on
+the host; 64 tokens) was estimated and then run at 240 and 120 MiB, with LRU,
+lookahead, and lookahead with prefetch 14 and 28, six passes each: all 48 were
+exact and equal on every counter. One estimate of that pass took a median of
+0.44 to 0.88 ms with all 581 tensors that `arc::load` registers, and 0.31 to
+0.77 ms with the trunk's 161 (README).
+
 ## Decisions made without the user
 
 The user approved the four tasks and asked for the rest to be decided while
