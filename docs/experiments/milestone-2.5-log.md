@@ -314,3 +314,11 @@ within 2%. At 512 tokens the ranges are wide (93 to 154 ms for the older version
 with room for everything), most likely because the PC was in use, so no
 difference can be read from them. The newer version was not slower in any
 configuration there.
+
+## 2026-12-27: the user's own runs
+
+The user ran the four benchmarks on `m2.5` (`a6bb9b3`) and on `41325ca`, one
+process each. The change is 35 to 69% less time in all 36 configurations, with
+the same reloads and MiB moved. Their times are higher than the agents' for both
+versions. The README's tables for the question path and the trunk with host rows
+are now these runs (raw: `docs/benchmarks/2026-12-27-m2.5-*`).
