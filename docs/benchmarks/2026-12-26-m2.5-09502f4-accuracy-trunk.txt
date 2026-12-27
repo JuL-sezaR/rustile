@@ -1,0 +1,95 @@
+   Compiling arcmodel v0.1.0 (~/rustile-wt/m2.5/arcmodel)
+    Finished `release` profile [optimized] target(s) in 1.53s
+     Running tests/trunk.rs (target/release/build/arcmodel/31a8d17510635dff/out/trunk-31a8d17510635dff)
+
+running 17 tests
+test a_full_attention_layer_matches_the_reference_step_by_step ... layer 3 normed: max error 3.815e-6, relative 1.586e-7 (largest value 2.405e1)
+layer 3 q_normed: max error 5.722e-6, relative 5.128e-7 (largest value 1.116e1)
+layer 3 k_normed: max error 5.722e-6, relative 6.510e-7 (largest value 8.789e0)
+layer 3 v: max error 2.861e-6, relative 9.161e-7 (largest value 3.123e0)
+layer 3 q_rope: max error 6.676e-6, relative 5.254e-7 (largest value 1.271e1)
+layer 3 k_rope: max error 6.676e-6, relative 6.737e-7 (largest value 9.908e0)
+layer 3 attention: max error 3.576e-6, relative 1.239e-6 (largest value 2.886e0)
+layer 3 gated: max error 1.371e-6, relative 8.364e-7 (largest value 1.639e0)
+layer 3 mixer: max error 5.960e-7, relative 8.784e-7 (largest value 6.786e-1)
+layer 3 mixer half: max error 5.960e-7, relative 3.911e-7 (largest value 1.524e0)
+ok
+test a_linear_attention_layer_matches_the_reference_step_by_step ... layer 0 normed: max error 9.537e-7, relative 8.668e-8 (largest value 1.100e1)
+layer 0 qkv_proj: max error 3.815e-6, relative 1.350e-7 (largest value 2.826e1)
+layer 0 query: max error 1.431e-6, relative 1.725e-7 (largest value 8.292e0)
+layer 0 key: max error 7.749e-7, relative 2.854e-7 (largest value 2.715e0)
+layer 0 value: max error 1.431e-6, relative 2.849e-7 (largest value 5.022e0)
+layer 0 decay: max error 1.192e-7, relative 1.192e-7 (largest value 1.000e0)
+layer 0 beta: max error 1.788e-7, relative 1.799e-7 (largest value 9.938e-1)
+layer 0 recurrence: max error 4.470e-8, relative 2.784e-7 (largest value 1.606e-1)
+layer 0 z: max error 2.861e-6, relative 3.977e-7 (largest value 7.194e0)
+layer 0 gated_norm: max error 1.669e-6, relative 2.110e-7 (largest value 7.908e0)
+layer 0 mixer: max error 1.788e-7, relative 1.897e-7 (largest value 9.428e-1)
+layer 0 mixer half: max error 1.788e-7, relative 1.948e-7 (largest value 9.181e-1)
+ok
+test a_tight_budget_gives_the_same_bits_as_room_for_everything ... after request 1: evictions 1, clean 1, reloads 161, bytes_to_device 1006676320, bytes_to_host 0, peak_resident_bytes 803932736
+after request 2: evictions 66, clean 66, reloads 226, bytes_to_device 1717979264, bytes_to_host 0, peak_resident_bytes 803932736
+ok
+test a_tight_budget_gives_the_same_bits_at_512_tokens ... after request 1: evictions 1, clean 1, reloads 161, bytes_to_device 1006676320, bytes_to_host 0, peak_resident_bytes 803932736
+after request 2: evictions 66, clean 66, reloads 226, bytes_to_device 1717979264, bytes_to_host 0, peak_resident_bytes 803932736
+ok
+test every_layer_and_the_whole_trunk_match_the_reference ... layer 0: max error 3.874e-7, relative 6.580e-7 (largest value 5.888e-1)
+layer 1: max error 5.364e-7, relative 5.589e-7 (largest value 9.598e-1)
+layer 2: max error 5.960e-7, relative 4.311e-7 (largest value 1.383e0)
+layer 3: max error 1.311e-6, relative 1.307e-6 (largest value 1.003e0)
+layer 4: max error 4.768e-7, relative 4.259e-7 (largest value 1.120e0)
+layer 5: max error 7.153e-7, relative 6.001e-7 (largest value 1.192e0)
+layer 6: max error 4.768e-7, relative 1.183e-7 (largest value 4.031e0)
+layer 7: max error 1.669e-6, relative 8.136e-7 (largest value 2.051e0)
+layer 8: max error 5.364e-7, relative 2.661e-7 (largest value 2.016e0)
+layer 9: max error 2.384e-7, relative 1.213e-7 (largest value 1.965e0)
+layer 10: max error 3.576e-7, relative 1.670e-7 (largest value 2.141e0)
+layer 11: max error 2.384e-7, relative 2.097e-7 (largest value 1.137e0)
+trunk from ids: max error 2.551e-5, relative 6.203e-7 (largest value 4.113e1)
+ok
+test every_mixer_half_matches_the_reference ... layer 0 mixer half: max error 1.788e-7, relative 1.948e-7 (largest value 9.181e-1)
+layer 1 mixer half: max error 3.576e-7, relative 2.309e-7 (largest value 1.549e0)
+layer 2 mixer half: max error 5.364e-7, relative 3.222e-7 (largest value 1.665e0)
+layer 3 mixer half: max error 5.960e-7, relative 3.911e-7 (largest value 1.524e0)
+layer 4 mixer half: max error 3.576e-7, relative 2.325e-7 (largest value 1.538e0)
+layer 5 mixer half: max error 3.576e-7, relative 2.296e-7 (largest value 1.558e0)
+layer 6 mixer half: max error 4.768e-7, relative 1.191e-7 (largest value 4.005e0)
+layer 7 mixer half: max error 1.669e-6, relative 6.867e-7 (largest value 2.430e0)
+layer 8 mixer half: max error 3.576e-7, relative 1.741e-7 (largest value 2.054e0)
+layer 9 mixer half: max error 1.788e-7, relative 8.891e-8 (largest value 2.011e0)
+layer 10 mixer half: max error 2.384e-7, relative 1.164e-7 (largest value 2.049e0)
+layer 11 mixer half: max error 2.384e-7, relative 1.809e-7 (largest value 1.318e0)
+ok
+test every_mlp_half_matches_the_reference ... layer 0 mlp half: max error 2.682e-7, relative 4.556e-7 (largest value 5.888e-1)
+layer 1 mlp half: max error 4.768e-7, relative 4.968e-7 (largest value 9.598e-1)
+layer 2 mlp half: max error 4.172e-7, relative 3.018e-7 (largest value 1.383e0)
+layer 3 mlp half: max error 1.311e-6, relative 1.307e-6 (largest value 1.003e0)
+layer 4 mlp half: max error 2.384e-7, relative 2.130e-7 (largest value 1.120e0)
+layer 5 mlp half: max error 2.980e-7, relative 2.500e-7 (largest value 1.192e0)
+layer 6 mlp half: max error 4.172e-7, relative 1.035e-7 (largest value 4.031e0)
+layer 7 mlp half: max error 1.192e-7, relative 5.812e-8 (largest value 2.051e0)
+layer 8 mlp half: max error 2.384e-7, relative 1.183e-7 (largest value 2.016e0)
+layer 9 mlp half: max error 1.192e-7, relative 6.066e-8 (largest value 1.965e0)
+layer 10 mlp half: max error 2.384e-7, relative 1.114e-7 (largest value 2.141e0)
+layer 11 mlp half: max error 1.192e-7, relative 1.049e-7 (largest value 1.137e0)
+ok
+test host_rows_give_the_bits_of_the_device_table_and_never_make_it_resident ... 23 tokens: peak resident 66186336 bytes
+321 tokens: peak resident 66186336 bytes
+ok
+test host_rows_without_a_host_copy_is_an_error_not_a_fallback ... ok
+test the_longest_sequence_runs_and_its_first_tokens_still_match ... the first 23 rows of 512 tokens: max error 2.670e-5, relative 6.493e-7 (largest value 4.113e1)
+ok
+test the_rotary_tables_match_the_reference ... dbg.cos: max error 8.941e-7, relative 7.852e-7 (largest value 1.139e0)
+dbg.sin: max error 5.662e-7, relative 4.973e-7 (largest value 1.139e0)
+ok
+test the_trunk_gives_the_bits_of_its_layers_run_one_by_one ... ok
+test the_trunk_leaves_no_access_plan_behind ... ok
+test the_trunk_matches_the_reference_at_321_tokens ... trunk at 321 tokens: max error 1.850e-4, relative 3.974e-6 (largest value 4.655e1)
+ok
+test the_trunk_matches_the_reference_at_512_tokens ... trunk at 512 tokens: max error 1.266e-4, relative 2.902e-6 (largest value 4.363e1)
+ok
+test the_trunk_prefetches_its_weights_in_the_order_it_uses_them ... ok
+test the_trunk_with_host_rows_prefetches_its_layers_and_never_the_table ... ok
+
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 131.52s
+

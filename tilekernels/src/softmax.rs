@@ -1,6 +1,7 @@
 //! Softmax along the columns of a `[rows, cols]` tensor.
 
 use crate::kernels::entries;
+use crate::queue::allocate;
 use crate::{Float, KernelError, dims_2d, tiles};
 use cutile::prelude::*;
 
@@ -13,7 +14,7 @@ use cutile::prelude::*;
 pub fn softmax<E: Float>(x: &Tensor<E>) -> Result<Tensor<E::Out>, KernelError> {
     let (rows, cols) = dims_2d("x", x.shape())?;
     tiles::row_tiles(rows, cols)?;
-    let mut y = api::zeros::<E::Out>(&[rows, cols]).sync()?;
+    let mut y = allocate::<E::Out>(&[rows, cols])?;
     softmax_into(&mut y, x)?;
     Ok(y)
 }

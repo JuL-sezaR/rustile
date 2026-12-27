@@ -18,10 +18,12 @@ use std::pin::Pin;
 use std::task::{Context, Poll, Waker};
 
 /// Copies a tensor's bytes into `host`. The tensor is only read, and is kept
-/// alive until the copy has completed. A copy needs no element type, only
-/// the bytes.
+/// alive until the copy has completed, with cutile's read access held on it:
+/// if work on another stream may still be writing it, the copy is refused
+/// rather than made. A copy needs no element type, only the bytes.
 pub(crate) struct SaveToHost {
     pub keep: Arc<Erased>,
+    pub ops: DTypeOps,
     pub src: sys::CUdeviceptr,
     pub bytes: usize,
     pub host: HostBlock,
@@ -36,6 +38,8 @@ impl DeviceOp for SaveToHost {
                 "host buffer and tensor differ in size".into(),
             ));
         }
+        // First, so that a refused copy has retained nothing.
+        (self.ops.retain_read)(&*self.keep, ctx)?;
         // The device memory must outlive the copy; the host block is the
         // output, which the future holds until the copy has completed.
         ctx.retain(self.keep)?;

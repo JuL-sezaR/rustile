@@ -169,11 +169,15 @@ pub trait Float: sealed::Launch<<Self as Float>::Out> {
 }
 ```
 
-Every kernel has two entry points: `name(..) -> Result<Tensor<Out>, _>`, which
-allocates the output with `api::zeros` and calls the second, and
+The first four kernels have two entry points: `name(..) ->
+Result<Tensor<Out>, _>`, which allocates the output and calls the second, and
 `name_into(y, ..) -> Result<(), _>`, which writes into a tensor the caller
 owns. `_into` overwrites every element of `y` and does not read it. The
 benchmark uses `_into` so that allocation is not timed.
+
+No output is filled before its kernel runs (see "The queue"). The one fill
+left is the zero bias `linear_into` allocates for `bias: None`, which the
+kernel reads.
 
 All tensors are 2-D (`[rows, columns]`) except vectors named below. A caller
 with `[batch, seq, d]` reshapes to `[batch * seq, d]` first. Every wrapper
@@ -327,6 +331,16 @@ The probe's largest errors, for orientation: softmax `1.5e-8` (F32),
 `1.1e-14` (F64); linear `1.9e-6` with a scale of about 25 (F32), `9.5e-7`
 (BF16 in), 0 (F64). If a tolerance in the table fails on correct-looking
 output, that is an open question, not a number to loosen.
+
+One such open question (2026-12-26, RTX 5080 Laptop, driver 621.47):
+`linear::<bf16>` misses the linear limit on long rows whose terms share a
+sign. With all-positive `x` and `w` the error is 2.3, 5.3 and 12.1 times the
+limit at `k` = 1024, 2048 and 3584. It grows with `k`, and that kernel carries
+one `mma` accumulator along the whole row; the likely cause is that the tensor
+cores' accumulator truncates, which is inferred from the errors, not shown.
+`linear_bf16w` (0.31 to 0.55 on the same rows) and `linear_bf16w_split`
+(below) pass. Issue #42; the ignored test in `tests/same_sign.rs` fails until
+it is fixed.
 
 ## The kernels
 
@@ -576,6 +590,110 @@ tolerance:
 
 Benchmark baselines: `reference::linear`, and the kernel itself at tiles
 `(16, 16, 16)` as the naive tile shape.
+
+#### `linear_bf16w_split`
+
+`linear_bf16w_split(x: &Tensor<f32>, w: &Tensor<bf16>,
+bias: Option<&Tensor<f32>>) -> Tensor<f32>`, also on `Queue`: the same
+operation, shapes, tiles (`LinearTiles::for_shape`) and limit as
+`linear_bf16w`, from three BF16 `mma`s where that one has one F32 `mma`, so
+the products run on the tensor cores. The bits differ from `linear_bf16w`'s.
+The entries are `linear_split` and `linear_split_no_bias`. `arcmodel` calls
+it for all of its linear layers since 2026-12-26.
+
+**The split.** Clearing the low 16 bits of an `f32` leaves 8 significant bits
+and the same exponent range, which `bf16` holds exactly. Each `x` tile is cut
+into three such pieces inside the kernel: `high` from `x`, `mid` from
+`x - high`, and `x - high - mid`. For `|x| >= 2^-110` they are exact and add
+up to `x`, all have the sign of `x` and none is larger than `x`. So each
+product with a `bf16` weight is exact in F32, and no partial sum of the three
+overflows before the whole does. A non-finite `x` stays whole in `high`, with
+the other two pieces 0. Rounding to nearest instead would need a clamp to
+keep `f32::MAX` finite and can overflow a partial sum; `ftof` with
+`rounding::Zero` to `bf16` is rejected by Tile IR 13.3, hence the bit mask.
+
+**The accumulation.** With one accumulator carried along the row, the error of
+same-sign rows grows with `k` (likely because the tensor cores' accumulator
+truncates; inferred, not shown). So each `k` tile gets its own accumulator
+from zero (`x3`, then `x2`, then `x1`), and the tiles are added in F32 with
+Knuth's two-sum, which carries what each addition rounds away. Measured with a
+throwaway probe of the variants on all-positive rows at `k = 3584`, as error
+over the limit: one accumulator along the row 42, an accumulator per tile
+added plainly 0.70, with the two-sum 0.10
+([raw](../benchmarks/2026-12-26-m2.5-split-variants.txt)). Of the three,
+`tests/same_sign.rs` runs only the built kernel.
+
+**The ends of F32.** Where a running sum of the tile sums passes `f32::MAX`,
+also by rounding up, the result is `inf` although the whole sum may be finite;
+`linear_bf16w` gave `inf` on the same rows (`tests/linear_split.rs`), so the
+sums are not scaled to avoid it.
+
+This is held by tests, not proved: what the tensor cores' accumulator does is
+not documented. Non-finite weights are out of scope and nothing checks for
+them: a zero piece times an `inf` weight gives NaN, where `linear_bf16w` gives
+`inf`.
+
+Tests (`tests/linear_split.rs`, `tests/same_sign.rs`, and the bit tests of
+`tests/queue.rs`): the reference at the tile edges and at ARC's row lengths,
+with and without bias; negative, cancelling and wide-range rows; a same-sign
+row of `k = 16384`; an identity `w`, which returns `x` bit for bit only if all
+three pieces arrive; `inf`, NaN and `f32::MAX` in `x`; and sums at the ends of
+F32 over several `k` tiles.
+
+## The queue (`src/queue.rs`, Milestone 2.5)
+
+`one_wait(|queue| ..)` runs kernels on one stream and waits for them once,
+when the body is done: on success, on an error and on a panic. `Queue` has a
+method for every kernel ARC's decoder layers use; the free wrappers call them
+with a queue of their own, so there is one copy of each check and launch.
+`arcmodel` puts a whole decoder layer on one queue.
+
+**Every element of an output must be stored.** A queue's outputs, and those
+of the other allocating wrappers, start uninitialized. With a direct partition
+the grid is `ceil(shape / tile)` per axis and each block stores its own tile,
+clipped, outside any branch, so the tiles cover the tensor. `gated_delta`,
+with a mapped partition, stores every chunk of every head. A new kernel has to
+keep this, or be given a filled output. An output with no elements is a
+`Shape` error.
+
+Why not waiting is safe (cutile and cuda-async 0.4.0, read in their source):
+
+- A launch registers every tensor argument with the execution context, which
+  keeps the memory allocated and refuses a conflicting access from another
+  stream until the context is finished or dropped. So dropping an intermediate
+  frees nothing early, and reading an output on the host before the wait is an
+  error, not a race.
+- Dropping a context waits for its stream, and keeps the memory if it cannot.
+- The refusal is cutile's, for accesses made through it. `tiermem`'s copy to
+  the host takes cutile's read access too, so **a result is given to a
+  `tiermem::Manager` only after the wait**: until then the copy, to evict it or
+  to write it back, fails with `TierError::Device` and the tensor stays
+  resident. A raw copy from a tensor's pointer by other code is not checked;
+  that code has to wait first.
+- The queue owns its context until it has waited, and returns nothing if the
+  wait failed. `Queue::wait` synchronizes and starts a new context, which is
+  what releases the registrations.
+- `DeviceOp::async_on` is not used: it releases them as soon as the work is
+  submitted, and a tensor's memory is freed on a stream of its own.
+
+Weights are borrowed for the whole `one_wait` call, so a `tiermem::Manager`
+whose tensors a queue reads cannot be called mutably before the wait. The
+other arguments are not tied that way: a managed tensor passed as one must not
+be evicted before the wait.
+
+`tests/queue.rs` and `arcmodel/tests/waits.rs` run the present code three ways
+and compare the results bit for bit: with outputs filled with zeros and a wait
+after every step, as production does, and with outputs filled with NaN. They
+show that results do not depend on an output's initial contents or on waiting,
+and the NaN run is what shows an element no kernel stored. They do not run the
+code from before the queue. Equality with it was checked by running
+`arcmodel/examples/outputbits.rs` (the trunk, the signal heads and the question
+path) on `41325ca` and on `a0d48b8`, whose hash lines are the same:
+`docs/benchmarks/2026-12-26-m2.5-41325ca-outputbits.txt` and
+`docs/benchmarks/2026-12-26-m2.5-a0d48b8-outputbits.txt`.
+
+`tilekernels::testing` holds the switch between the three ways; it is hidden
+and not part of the API.
 
 ## The benchmark (`examples/kernelbench.rs`)
 

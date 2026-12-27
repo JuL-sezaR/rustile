@@ -1,6 +1,7 @@
 //! Embedding gather: rows of a `[v, d]` table picked by a vector of ids.
 
 use crate::kernels::entries;
+use crate::queue::allocate;
 use crate::tiles::{self, MAX_TILE_ELEMENTS};
 use crate::{KernelError, dims_2d};
 use cutile::prelude::*;
@@ -13,7 +14,7 @@ use cutile::prelude::*;
 pub fn gather<E: DType>(table: &Tensor<E>, ids: &Tensor<i32>) -> Result<Tensor<E>, KernelError> {
     let (n, d) = check(table, ids)?;
     tiles::gather_tiles(n, d)?;
-    let mut y = api::zeros::<E>(&[n, d]).sync()?;
+    let mut y = allocate::<E>(&[n, d])?;
     gather_into(&mut y, table, ids)?;
     Ok(y)
 }

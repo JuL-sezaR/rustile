@@ -26,6 +26,11 @@ pub(crate) struct DTypeOps {
     pub device_ptr: fn(&Erased) -> sys::CUdeviceptr,
     /// The tensor's shape.
     pub shape: fn(&Erased) -> &[i32],
+    /// Takes cutile's read access to the tensor for the submission of the
+    /// context, as a kernel does for an input, so it is held until that
+    /// submission completes. An error if work on another stream may still be
+    /// writing the tensor.
+    pub retain_read: fn(&Erased, &ExecutionContext) -> Result<(), DeviceError>,
     /// A 1-D tensor of this many elements, **not initialized**.
     ///
     /// # Safety
@@ -52,6 +57,12 @@ pub(crate) fn ops<T: DType>() -> DTypeOps {
             t.downcast_ref::<Tensor<T>>()
                 .expect("the entry holds a tensor of its own type")
                 .shape()
+        },
+        retain_read: |t, ctx| {
+            let tensor = t
+                .downcast_ref::<Tensor<T>>()
+                .expect("the entry holds a tensor of its own type");
+            KernelInputStored::retain(&tensor, ctx)
         },
         alloc: |ctx, elements| {
             // SAFETY: `execute` is given the context it will run on. The

@@ -1,8 +1,9 @@
 //! A linear layer: `x @ w^T + bias`, with `w` stored one row per output.
 
 use crate::kernels::entries;
+use crate::queue::allocate;
 use crate::tiles::{LinearTiles, MAX_TILE_ELEMENTS};
-use crate::{Float, KernelError, dims_2d};
+use crate::{Float, KernelError, Queue, dims_2d, one_wait};
 use cutile::half::bf16;
 use cutile::prelude::*;
 
@@ -21,7 +22,7 @@ pub fn linear<E: Float>(
 ) -> Result<Tensor<E::Out>, KernelError> {
     let (m, k, n) = check(x, w, bias)?;
     let tiles = LinearTiles::for_shape(m, k, n)?;
-    let mut y = api::zeros::<E::Out>(&[m, n]).sync()?;
+    let mut y = allocate::<E::Out>(&[m, n])?;
     linear_into(&mut y, x, w, bias, tiles)?;
     Ok(y)
 }
@@ -61,29 +62,75 @@ pub fn linear_bf16w(
     w: &Tensor<bf16>,
     bias: Option<&Tensor<f32>>,
 ) -> Result<Tensor<f32>, KernelError> {
-    let (m, k, n) = check(x, w, bias)?;
-    let t = LinearTiles::for_shape(m, k, n)?;
-    let mut y = api::zeros::<f32>(&[m, n]).sync()?;
-    let generics = vec![
-        bf16::DTYPE.as_str().to_string(),
-        t.bm.to_string(),
-        t.bn.to_string(),
-        t.bk.to_string(),
-    ];
-    let out = (&mut y).partition([t.bm, t.bn]);
-    match bias {
-        Some(b) => {
-            entries::linear_mixed_f32(out, x, w, b)
-                .generics(generics)
-                .sync()?;
+    one_wait(|queue| queue.linear_bf16w(x, w, bias))
+}
+
+/// [`linear_bf16w`] computed with three BF16 products instead of one F32
+/// product, on the tensor cores. Same shapes, checks and F32 output, and
+/// results within the same limit of the exact ones, but not the same bits.
+///
+/// The weights must be finite: with an `inf` or a NaN weight a result can be
+/// NaN where [`linear_bf16w`] gives `inf`. The limit is held by tests, not by
+/// a proof: the accumulation of the tensor cores is not documented.
+pub fn linear_bf16w_split(
+    x: &Tensor<f32>,
+    w: &Tensor<bf16>,
+    bias: Option<&Tensor<f32>>,
+) -> Result<Tensor<f32>, KernelError> {
+    one_wait(|queue| queue.linear_bf16w_split(x, w, bias))
+}
+
+impl<'env> Queue<'env> {
+    /// [`linear_bf16w_split`] on this queue.
+    pub fn linear_bf16w_split(
+        &mut self,
+        x: &Tensor<f32>,
+        w: &'env Tensor<bf16>,
+        bias: Option<&'env Tensor<f32>>,
+    ) -> Result<Tensor<f32>, KernelError> {
+        let (m, k, n) = check(x, w, bias)?;
+        let t = LinearTiles::for_shape(m, k, n)?;
+        let mut y = self.output::<f32>(&[m, n])?;
+        let generics = vec![t.bm.to_string(), t.bn.to_string(), t.bk.to_string()];
+        let out = (&mut y).partition([t.bm, t.bn]);
+        match bias {
+            Some(b) => {
+                self.run(entries::linear_split(out, x, w, b).generics(generics))?;
+            }
+            None => {
+                self.run(entries::linear_split_no_bias(out, x, w).generics(generics))?;
+            }
         }
-        None => {
-            entries::linear_mixed_f32_no_bias(out, x, w)
-                .generics(generics)
-                .sync()?;
-        }
+        Ok(y)
     }
-    Ok(y)
+
+    /// [`linear_bf16w`] on this queue.
+    pub fn linear_bf16w(
+        &mut self,
+        x: &Tensor<f32>,
+        w: &'env Tensor<bf16>,
+        bias: Option<&'env Tensor<f32>>,
+    ) -> Result<Tensor<f32>, KernelError> {
+        let (m, k, n) = check(x, w, bias)?;
+        let t = LinearTiles::for_shape(m, k, n)?;
+        let mut y = self.output::<f32>(&[m, n])?;
+        let generics = vec![
+            bf16::DTYPE.as_str().to_string(),
+            t.bm.to_string(),
+            t.bn.to_string(),
+            t.bk.to_string(),
+        ];
+        let out = (&mut y).partition([t.bm, t.bn]);
+        match bias {
+            Some(b) => {
+                self.run(entries::linear_mixed_f32(out, x, w, b).generics(generics))?;
+            }
+            None => {
+                self.run(entries::linear_mixed_f32_no_bias(out, x, w).generics(generics))?;
+            }
+        }
+        Ok(y)
+    }
 }
 
 /// `x` is `[m, k]`, `w` is `[n, k]` and `bias` is `[n]`, all non-empty;

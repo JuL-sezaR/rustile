@@ -4,7 +4,7 @@
 //! that are stored in BF16.
 
 use crate::kernels::entries;
-use crate::{KernelError, dims_2d, tiles};
+use crate::{KernelError, Queue, dims_2d, one_wait, tiles};
 use cutile::half::bf16;
 use cutile::prelude::*;
 use cutile::tile_kernel::CompileOptions;
@@ -26,32 +26,7 @@ const CONV_COLUMNS: usize = 64;
 /// window holds it, and there the result is NaN (an `inf` does not stay
 /// `inf`). Earlier rows and other channels are unaffected.
 pub fn causal_conv_silu(x: &Tensor<f32>, w: &Tensor<bf16>) -> Result<Tensor<f32>, KernelError> {
-    let (tokens, channels) = dims_2d("x", x.shape())?;
-    let width = match w.shape() {
-        [c, 1, width] if *c as usize == channels && *width > 0 => *width as usize,
-        other => {
-            return Err(KernelError::shape(format!(
-                "the weight must be [{channels}, 1, width], got {other:?}"
-            )));
-        }
-    };
-    let bt = tiles::sequence_blocks(tokens)?;
-    if width > bt + 1 {
-        return Err(KernelError::shape(format!(
-            "a window of {width} tokens is over the limit of {} for {tokens} tokens",
-            bt + 1
-        )));
-    }
-    let (_, bc) = tiles::elementwise_tiles(tokens, channels.min(CONV_COLUMNS))?;
-    let mut y = api::zeros::<f32>(&[tokens, channels]).sync()?;
-    entries::causal_conv_silu((&mut y).partition([bt, bc]), x, w)
-        .generics(vec![
-            bf16::DTYPE.as_str().to_string(),
-            bt.to_string(),
-            bc.to_string(),
-        ])
-        .sync()?;
-    Ok(y)
+    one_wait(|queue| queue.causal_conv_silu(x, w))
 }
 
 /// The gated delta rule's decay, per token and head:
@@ -62,24 +37,7 @@ pub fn delta_decay(
     a_log: &Tensor<f32>,
     dt_bias: &Tensor<bf16>,
 ) -> Result<Tensor<f32>, KernelError> {
-    let (tokens, heads) = dims_2d("a", a.shape())?;
-    if a_log.shape() != [heads as i32] || dt_bias.shape() != [heads as i32] {
-        return Err(KernelError::shape(format!(
-            "a_log and dt_bias must be [{heads}], got {:?} and {:?}",
-            a_log.shape(),
-            dt_bias.shape()
-        )));
-    }
-    let (bm, bn) = tiles::elementwise_tiles(tokens, heads)?;
-    let mut y = api::zeros::<f32>(&[tokens, heads]).sync()?;
-    entries::delta_decay((&mut y).partition([bm, bn]), a, a_log, dt_bias)
-        .generics(vec![
-            bf16::DTYPE.as_str().to_string(),
-            bm.to_string(),
-            bn.to_string(),
-        ])
-        .sync()?;
-    Ok(y)
+    one_wait(|queue| queue.delta_decay(a, a_log, dt_bias))
 }
 
 /// The gated delta rule over a whole sequence: `q`, `k`, `v` are
@@ -107,56 +65,133 @@ pub fn gated_delta(
     beta: &Tensor<f32>,
     head_dim: usize,
 ) -> Result<Tensor<f32>, KernelError> {
-    let (tokens, cols) = dims_2d("q", q.shape())?;
-    if k.shape() != q.shape() || v.shape() != q.shape() {
-        return Err(KernelError::shape(format!(
-            "q, k and v must have one shape, got {:?}, {:?} and {:?}",
-            q.shape(),
-            k.shape(),
-            v.shape()
-        )));
+    one_wait(|queue| queue.gated_delta(q, k, v, decay, beta, head_dim))
+}
+
+impl<'env> Queue<'env> {
+    /// [`causal_conv_silu`] on this queue.
+    pub fn causal_conv_silu(
+        &mut self,
+        x: &Tensor<f32>,
+        w: &'env Tensor<bf16>,
+    ) -> Result<Tensor<f32>, KernelError> {
+        let (tokens, channels) = dims_2d("x", x.shape())?;
+        let width = match w.shape() {
+            [c, 1, width] if *c as usize == channels && *width > 0 => *width as usize,
+            other => {
+                return Err(KernelError::shape(format!(
+                    "the weight must be [{channels}, 1, width], got {other:?}"
+                )));
+            }
+        };
+        let bt = tiles::sequence_blocks(tokens)?;
+        if width > bt + 1 {
+            return Err(KernelError::shape(format!(
+                "a window of {width} tokens is over the limit of {} for {tokens} tokens",
+                bt + 1
+            )));
+        }
+        let (_, bc) = tiles::elementwise_tiles(tokens, channels.min(CONV_COLUMNS))?;
+        let mut y = self.output::<f32>(&[tokens, channels])?;
+        self.run(
+            entries::causal_conv_silu((&mut y).partition([bt, bc]), x, w).generics(vec![
+                bf16::DTYPE.as_str().to_string(),
+                bt.to_string(),
+                bc.to_string(),
+            ]),
+        )?;
+        Ok(y)
     }
-    tiles::check_head("head_dim", head_dim, tiles::MAX_DELTA_HEAD)?;
-    if cols % head_dim != 0 {
-        return Err(KernelError::shape(format!(
-            "{cols} columns are not whole heads of {head_dim}"
-        )));
+
+    /// [`delta_decay`] on this queue.
+    pub fn delta_decay(
+        &mut self,
+        a: &Tensor<f32>,
+        a_log: &'env Tensor<f32>,
+        dt_bias: &'env Tensor<bf16>,
+    ) -> Result<Tensor<f32>, KernelError> {
+        let (tokens, heads) = dims_2d("a", a.shape())?;
+        if a_log.shape() != [heads as i32] || dt_bias.shape() != [heads as i32] {
+            return Err(KernelError::shape(format!(
+                "a_log and dt_bias must be [{heads}], got {:?} and {:?}",
+                a_log.shape(),
+                dt_bias.shape()
+            )));
+        }
+        let (bm, bn) = tiles::elementwise_tiles(tokens, heads)?;
+        let mut y = self.output::<f32>(&[tokens, heads])?;
+        self.run(
+            entries::delta_decay((&mut y).partition([bm, bn]), a, a_log, dt_bias).generics(vec![
+                bf16::DTYPE.as_str().to_string(),
+                bm.to_string(),
+                bn.to_string(),
+            ]),
+        )?;
+        Ok(y)
     }
-    let heads = cols / head_dim;
-    let gates = [tokens as i32, heads as i32];
-    if decay.shape() != gates || beta.shape() != gates {
-        return Err(KernelError::shape(format!(
-            "decay and beta must be [{tokens}, {heads}], got {:?} and {:?}",
-            decay.shape(),
-            beta.shape()
-        )));
+
+    /// [`gated_delta`] on this queue.
+    pub fn gated_delta(
+        &mut self,
+        q: &Tensor<f32>,
+        k: &Tensor<f32>,
+        v: &Tensor<f32>,
+        decay: &Tensor<f32>,
+        beta: &Tensor<f32>,
+        head_dim: usize,
+    ) -> Result<Tensor<f32>, KernelError> {
+        let (tokens, cols) = dims_2d("q", q.shape())?;
+        if k.shape() != q.shape() || v.shape() != q.shape() {
+            return Err(KernelError::shape(format!(
+                "q, k and v must have one shape, got {:?}, {:?} and {:?}",
+                q.shape(),
+                k.shape(),
+                v.shape()
+            )));
+        }
+        tiles::check_head("head_dim", head_dim, tiles::MAX_DELTA_HEAD)?;
+        if cols % head_dim != 0 {
+            return Err(KernelError::shape(format!(
+                "{cols} columns are not whole heads of {head_dim}"
+            )));
+        }
+        let heads = cols / head_dim;
+        let gates = [tokens as i32, heads as i32];
+        if decay.shape() != gates || beta.shape() != gates {
+            return Err(KernelError::shape(format!(
+                "decay and beta must be [{tokens}, {heads}], got {:?} and {:?}",
+                decay.shape(),
+                beta.shape()
+            )));
+        }
+        let bt = tiles::sequence_blocks(tokens)?;
+        let mut y = self.output::<f32>(&[tokens, cols])?;
+        // Without device debug information, which cutile adds in a debug profile:
+        // `ptxas` then takes about 4 GiB of host memory for this kernel, once per
+        // new mix of shapes.
+        let options = CompileOptions::new().device_debug(false);
+        self.run(
+            entries::gated_delta(
+                // The token axis is owned: one block per head, over all its tiles.
+                (&mut y)
+                    .partition([bt, head_dim])
+                    .map([OWNED, 1], heads as u32),
+                q,
+                k,
+                v,
+                decay,
+                beta,
+                1e-6,
+                1.0 / (head_dim as f32).sqrt(),
+            )
+            .generics(vec![
+                bt.to_string(),
+                head_dim.to_string(),
+                OWNED.to_string(),
+                "1".to_string(),
+            ])
+            .compile_options(options),
+        )?;
+        Ok(y)
     }
-    let bt = tiles::sequence_blocks(tokens)?;
-    let mut y = api::zeros::<f32>(&[tokens, cols]).sync()?;
-    // Without device debug information, which cutile adds in a debug profile:
-    // `ptxas` then takes about 4 GiB of host memory for this kernel, once per
-    // new mix of shapes.
-    let options = CompileOptions::new().device_debug(false);
-    entries::gated_delta(
-        // The token axis is owned: one block per head, over all its tiles.
-        (&mut y)
-            .partition([bt, head_dim])
-            .map([OWNED, 1], heads as u32),
-        q,
-        k,
-        v,
-        decay,
-        beta,
-        1e-6,
-        1.0 / (head_dim as f32).sqrt(),
-    )
-    .generics(vec![
-        bt.to_string(),
-        head_dim.to_string(),
-        OWNED.to_string(),
-        "1".to_string(),
-    ])
-    .compile_options(options)
-    .sync()?;
-    Ok(y)
 }

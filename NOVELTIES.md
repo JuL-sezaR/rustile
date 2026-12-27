@@ -33,7 +33,11 @@ novelty, search for existing memory-aware or load-aware LLM routers.
 **What tiermem needs to expose.** A cheap, read-only estimate: "running model X
 now would need N bytes resident, cost M bytes of migration, and take about T
 ms of copies." This builds on `Stats` and the access plan, without changing
-eviction.
+eviction. *The tiermem side is in Milestone 2.5: `Manager::estimate` (README
+"Estimating an access plan"). It gives bytes and the copy engine's busy time,
+which is not the time added to a request. Still missing: a model's plan from
+`arcmodel`, so a router does not have to copy the order, and everything about
+routing itself.*
 
 **How we would know it works.** Under a varying VRAM budget, memory-aware
 routing should keep task quality close to the plain router while avoiding the

@@ -18,6 +18,11 @@
 //! written as bytes, by a driver copy, by [`HostBlock::fill_from`] or by
 //! [`Manager::host_rows`](crate::Manager::host_rows), none of which needs
 //! alignment.
+//!
+//! [`Manager::estimate`](crate::Manager::estimate) works on a **shadow** of a
+//! pool ([`HostPool::shadow`]): the same limit, chunks and free ranges, with no
+//! memory behind them. It does all the same accounting, and locks, unlocks,
+//! reads and writes nothing.
 
 use cutile::cuda_core::{Device, DriverError, sys};
 use std::mem::MaybeUninit;
@@ -28,7 +33,7 @@ use std::time::{Duration, Instant};
 /// The free byte ranges of one chunk as `(offset, len)`, sorted by offset.
 /// Neighbouring ranges are merged, so a chunk with nothing in use is one
 /// range.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 struct FreeList(Vec<(usize, usize)>);
 
 impl FreeList {
@@ -83,7 +88,8 @@ impl FreeList {
 /// One page-locked allocation.
 struct Chunk {
     id: u64,
-    ptr: NonNull<u8>,
+    /// `None` in a shadow pool, which has no memory.
+    ptr: Option<NonNull<u8>>,
     bytes: usize,
     free: FreeList,
 }
@@ -96,6 +102,8 @@ struct Inner {
     pin_time: Duration,
     /// The device whose context the chunks were allocated in.
     device: Option<Arc<Device>>,
+    /// The pool only keeps accounts: no chunk of it has memory.
+    shadow: bool,
 }
 
 // SAFETY: the chunks are plain host memory, and the pointers into them are
@@ -104,7 +112,19 @@ struct Inner {
 unsafe impl Send for Inner {}
 
 impl Inner {
-    fn pin(&mut self, device: &Arc<Device>, bytes: usize) -> Result<&mut Chunk, DriverError> {
+    fn add_chunk(&mut self, ptr: Option<NonNull<u8>>, bytes: usize) {
+        self.pinned_bytes += bytes;
+        let id = self.next_id;
+        self.next_id += 1;
+        self.chunks.push(Chunk {
+            id,
+            ptr,
+            bytes,
+            free: FreeList::whole(bytes),
+        });
+    }
+
+    fn pin(&mut self, device: &Arc<Device>, bytes: usize) -> Result<(), DriverError> {
         let start = Instant::now();
         device.bind_to_thread()?;
         let mut raw = std::ptr::null_mut();
@@ -117,29 +137,24 @@ impl Inner {
         let ptr = NonNull::new(raw.cast::<u8>())
             .ok_or(DriverError(sys::cudaError_enum_CUDA_ERROR_OUT_OF_MEMORY))?;
         self.pin_time += start.elapsed();
-        self.pinned_bytes += bytes;
         self.device.get_or_insert_with(|| device.clone());
-        let id = self.next_id;
-        self.next_id += 1;
-        self.chunks.push(Chunk {
-            id,
-            ptr,
-            bytes,
-            free: FreeList::whole(bytes),
-        });
-        Ok(self.chunks.last_mut().unwrap())
+        self.add_chunk(Some(ptr), bytes);
+        Ok(())
     }
 
     fn unpin(&mut self, index: usize) {
         let chunk = self.chunks.swap_remove(index);
         self.pinned_bytes -= chunk.bytes;
+        let Some(ptr) = chunk.ptr else {
+            return;
+        };
         if let Some(device) = &self.device {
             let _ = device.bind_to_thread();
         }
         // SAFETY: allocated by `cuMemAllocHost_v2` and freed exactly once.
         // The chunk has no block in use, so no copy can still be reading or
         // writing it.
-        unsafe { sys::cuMemFreeHost(chunk.ptr.as_ptr().cast()) };
+        unsafe { sys::cuMemFreeHost(ptr.as_ptr().cast()) };
     }
 }
 
@@ -170,7 +185,52 @@ impl HostPool {
             pinned_bytes: 0,
             pin_time: Duration::ZERO,
             device: None,
+            shadow: false,
         })))
+    }
+
+    /// A pool with no memory behind it that accounts as this one would from
+    /// here on: the same limit, chunks in the same order, and free ranges. The
+    /// ranges that are in use here are in use there, until a block made for one
+    /// with [`HostPool::shadow_block`] is dropped.
+    pub(crate) fn shadow(&self) -> HostPool {
+        let inner = lock(&self.0);
+        let chunks = inner
+            .chunks
+            .iter()
+            .map(|chunk| Chunk {
+                id: chunk.id,
+                ptr: None,
+                bytes: chunk.bytes,
+                free: chunk.free.clone(),
+            })
+            .collect();
+        HostPool(Arc::new(Mutex::new(Inner {
+            limit: inner.limit,
+            chunks,
+            next_id: inner.next_id,
+            pinned_bytes: inner.pinned_bytes,
+            pin_time: Duration::ZERO,
+            device: None,
+            shadow: true,
+        })))
+    }
+
+    /// The block of a shadow pool that stands for a block of the pool it was
+    /// made from, whose [`HostBlock::range`] is `range`. Its range is already
+    /// marked as used; dropping the block gives it back. Make one for each
+    /// block in use, and no more.
+    ///
+    /// Panics on a pool with memory: such a block would give back a range that
+    /// its real owner still uses.
+    pub(crate) fn shadow_block(&self, range: BlockRange) -> HostBlock {
+        assert!(lock(&self.0).shadow, "not a shadow pool");
+        HostBlock {
+            ptr: None,
+            bytes: range.bytes,
+            home: range.home,
+            pool: self.0.clone(),
+        }
     }
 
     /// Page-locks one chunk of `bytes` now, to be cut into blocks.
@@ -178,7 +238,7 @@ impl HostPool {
         if bytes == 0 {
             return Ok(());
         }
-        lock(&self.0).pin(device, bytes).map(|_| ())
+        lock(&self.0).pin(device, bytes)
     }
 
     /// A block of `bytes` bytes, or `None` if the pool has no room for it.
@@ -194,16 +254,41 @@ impl HostPool {
         bytes: usize,
         grow: bool,
     ) -> Result<Option<HostBlock>, DriverError> {
+        self.alloc_on(Some(device), bytes, grow)
+    }
+
+    /// [`HostPool::alloc`] on a shadow pool, which needs no device.
+    pub(crate) fn alloc_shadow(
+        &self,
+        bytes: usize,
+        grow: bool,
+    ) -> Result<Option<HostBlock>, DriverError> {
+        self.alloc_on(None, bytes, grow)
+    }
+
+    /// `device` is `None` for a shadow pool and only then.
+    fn alloc_on(
+        &self,
+        device: Option<&Arc<Device>>,
+        bytes: usize,
+        grow: bool,
+    ) -> Result<Option<HostBlock>, DriverError> {
         let block = |ptr, home| HostBlock {
             ptr,
             bytes,
             home,
             pool: self.0.clone(),
         };
-        if bytes == 0 {
-            return Ok(Some(block(NonNull::dangling(), None)));
-        }
         let mut inner = lock(&self.0);
+        assert_eq!(
+            inner.shadow,
+            device.is_none(),
+            "a shadow pool is used without a device, and no other pool is"
+        );
+        if bytes == 0 {
+            let ptr = (!inner.shadow).then(NonNull::dangling);
+            return Ok(Some(block(ptr, None)));
+        }
         let unused = |chunk: &Chunk| chunk.free.is_whole(chunk.bytes);
         let (index, range) = if grow {
             match inner
@@ -219,7 +304,10 @@ impl HostPool {
                             None => return Ok(None),
                         }
                     }
-                    inner.pin(device, bytes)?;
+                    match device {
+                        Some(device) => inner.pin(device, bytes)?,
+                        None => inner.add_chunk(None, bytes),
+                    }
                     (inner.chunks.len() - 1, 0)
                 }
             }
@@ -238,8 +326,17 @@ impl HostPool {
         let chunk = &mut inner.chunks[index];
         let offset = chunk.free.take(range, bytes);
         // SAFETY: `offset + bytes` lies within the chunk.
-        let ptr = unsafe { chunk.ptr.add(offset) };
+        let ptr = chunk.ptr.map(|base| unsafe { base.add(offset) });
         Ok(Some(block(ptr, Some((chunk.id, offset)))))
+    }
+
+    /// An arena in a shadow pool, for tests that build a manager's state
+    /// without a GPU.
+    #[cfg(test)]
+    pub(crate) fn reserve_shadow(&self, bytes: usize) {
+        let mut inner = lock(&self.0);
+        assert!(inner.shadow, "not a shadow pool");
+        inner.add_chunk(None, bytes);
     }
 
     /// Free bytes in chunks that are partly in use: room that exists but may
@@ -277,15 +374,17 @@ impl HostPool {
             for block in blocks.iter_mut().filter(|block| in_chunk(block, chunk)) {
                 let offset = block.home.map_or(0, |(_, offset)| offset);
                 if offset != end {
-                    // SAFETY: both ranges lie inside the chunk. The block is
-                    // borrowed exclusively and every other block of the chunk
-                    // is in `blocks` too (checked above), so no copy is
-                    // reading or writing either range. They may overlap,
-                    // which `copy` allows.
-                    unsafe {
-                        let base = chunk.ptr.as_ptr();
-                        std::ptr::copy(base.add(offset), base.add(end), block.bytes);
-                        block.ptr = chunk.ptr.add(end);
+                    if let Some(base) = chunk.ptr {
+                        // SAFETY: both ranges lie inside the chunk. The block
+                        // is borrowed exclusively and every other block of the
+                        // chunk is in `blocks` too (checked above), so no copy
+                        // is reading or writing either range. They may overlap,
+                        // which `copy` allows.
+                        unsafe {
+                            let at = base.as_ptr();
+                            std::ptr::copy(at.add(offset), at.add(end), block.bytes);
+                            block.ptr = Some(base.add(end));
+                        }
                     }
                     block.home = Some((chunk.id, end));
                 }
@@ -334,11 +433,20 @@ impl HostPool {
 /// tensor's host copy once the device or [`HostBlock::fill_from`] has filled
 /// it.
 pub(crate) struct HostBlock {
-    ptr: NonNull<u8>,
+    /// `None` for a block of a shadow pool.
+    ptr: Option<NonNull<u8>>,
     bytes: usize,
     /// Chunk id and offset of the range; `None` for an empty block.
     home: Option<(u64, usize)>,
     pool: Arc<Mutex<Inner>>,
+}
+
+/// Where a block is in its pool, which is all a shadow pool needs to know
+/// about it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BlockRange {
+    home: Option<(u64, usize)>,
+    bytes: usize,
 }
 
 // SAFETY: plain host memory owned by this block; after it has been filled it
@@ -351,11 +459,23 @@ impl HostBlock {
         self.bytes
     }
 
+    pub(crate) fn range(&self) -> BlockRange {
+        BlockRange {
+            home: self.home,
+            bytes: self.bytes,
+        }
+    }
+
     /// The start of the block. It is not aligned for `T`: use it only as the
     /// host side of a driver copy or to copy bytes out, never to read or
     /// write a `T` directly.
+    ///
+    /// Panics for a block of a shadow pool, which has no memory.
     pub(crate) fn as_ptr<T>(&self) -> *mut T {
-        self.ptr.as_ptr().cast()
+        self.ptr
+            .expect("a shadow block has no memory")
+            .as_ptr()
+            .cast()
     }
 
     /// Copies `bytes` into the block, which must be exactly as long. The bytes
@@ -377,7 +497,7 @@ impl HostBlock {
         unsafe {
             std::ptr::copy_nonoverlapping(
                 bytes.as_ptr(),
-                self.ptr.as_ptr().cast::<MaybeUninit<u8>>(),
+                self.as_ptr::<MaybeUninit<u8>>(),
                 self.bytes,
             )
         };
@@ -508,6 +628,75 @@ mod tests {
         drop(b);
         assert_eq!(pool.release_unused(), 2 * S);
         assert_eq!(pool.pinned_bytes(), 0);
+    }
+
+    // The `shadow_` tests use pools made by `shadow` only, lock nothing and
+    // need no GPU.
+
+    fn empty_shadow(limit: usize) -> HostPool {
+        HostPool::new(limit).shadow()
+    }
+
+    #[test]
+    fn shadow_chunks_count_against_the_limit_and_are_reused() {
+        let pool = empty_shadow(2 * S);
+        let a = pool.alloc_shadow(S, true).unwrap().unwrap();
+        let b = pool.alloc_shadow(S, true).unwrap().unwrap();
+        assert!(pool.alloc_shadow(S, true).unwrap().is_none());
+        assert_eq!(pool.pinned_bytes(), 2 * S);
+        assert_eq!(pool.pin_time(), Duration::ZERO);
+
+        drop(a);
+        let c = pool.alloc_shadow(S / 2, true).unwrap().unwrap();
+        assert_eq!(
+            pool.pinned_bytes(),
+            S + S / 2,
+            "the unused chunk was given up"
+        );
+        drop((b, c));
+        assert_eq!(pool.release_unused(), S + S / 2);
+        assert_eq!(pool.pinned_bytes(), 0);
+    }
+
+    #[test]
+    fn shadow_arena_compacts_by_offsets_alone() {
+        let pool = empty_shadow(4 * S);
+        pool.reserve_shadow(4 * S);
+        let cut = || pool.alloc_shadow(S, false).unwrap().unwrap();
+        let (a, mut b, c, mut d) = (cut(), cut(), cut(), cut());
+        drop((a, c));
+        assert_eq!(pool.fragmented_free_bytes(), 2 * S);
+        assert!(pool.alloc_shadow(2 * S, false).unwrap().is_none());
+        assert!(pool.compact(&mut [&mut d, &mut b]));
+        assert_eq!(
+            (b.range().home, d.range().home),
+            (Some((0, 0)), Some((0, S)))
+        );
+        assert!(pool.alloc_shadow(2 * S, false).unwrap().is_some());
+    }
+
+    #[test]
+    fn shadow_block_stands_for_a_used_range_and_gives_it_back_once_dropped() {
+        let source = empty_shadow(2 * S);
+        let a = source.alloc_shadow(S, true).unwrap().unwrap();
+        let _b = source.alloc_shadow(S, true).unwrap().unwrap();
+
+        let shadow = source.shadow();
+        assert!(shadow.alloc_shadow(S, true).unwrap().is_none(), "both used");
+        let stand_in = shadow.shadow_block(a.range());
+        drop(stand_in);
+        let again = shadow.alloc_shadow(S, true).unwrap().unwrap();
+        assert_eq!(again.range().home, a.range().home);
+        // The pool the shadow was made from has not changed.
+        assert!(source.alloc_shadow(S, true).unwrap().is_none());
+    }
+
+    #[test]
+    #[should_panic(expected = "a shadow block has no memory")]
+    fn shadow_blocks_cannot_be_read_or_written() {
+        let pool = empty_shadow(S);
+        let block = pool.alloc_shadow(S, true).unwrap().unwrap();
+        block.as_ptr::<u8>();
     }
 
     #[test]

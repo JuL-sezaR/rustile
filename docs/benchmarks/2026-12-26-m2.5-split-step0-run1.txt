@@ -1,0 +1,35 @@
+warmup: 96 linear launches; then the blocks below, 100 launches each
+block  0 mixed m=64 k=1024 n=3584 tile=64x64x32 calls=24 host_us=118.3
+block  1 split m=64 k=1024 n=3584 tile=64x64x32 calls=24 host_us=41.7
+block  2 mixed m=64 k=1024 n=16 tile=64x16x32 calls=18 host_us=80.4
+block  3 split m=64 k=1024 n=16 tile=64x16x32 calls=18 host_us=33.8
+block  4 mixed m=64 k=3584 n=1024 tile=64x64x32 calls=12 host_us=369.4
+block  5 split m=64 k=3584 n=1024 tile=64x64x32 calls=12 host_us=87.1
+block  6 mixed m=64 k=2048 n=1024 tile=64x64x32 calls=12 host_us=213.5
+block  7 split m=64 k=2048 n=1024 tile=64x64x32 calls=12 host_us=55.9
+block  8 mixed m=64 k=1024 n=6144 tile=64x64x32 calls=9 host_us=232.1
+block  9 split m=64 k=1024 n=6144 tile=64x64x32 calls=9 host_us=84.4
+block 10 mixed m=64 k=1024 n=2048 tile=64x64x32 calls=9 host_us=137.8
+block 11 split m=64 k=1024 n=2048 tile=64x64x32 calls=9 host_us=55.0
+block 12 mixed m=64 k=1024 n=512 tile=64x64x32 calls=6 host_us=133.3
+block 13 split m=64 k=1024 n=512 tile=64x64x32 calls=6 host_us=60.4
+block 14 mixed m=64 k=1024 n=4096 tile=64x64x32 calls=3 host_us=233.6
+block 15 split m=64 k=1024 n=4096 tile=64x64x32 calls=3 host_us=76.8
+block 16 mixed m=512 k=1024 n=3584 tile=64x64x32 calls=24 host_us=836.8
+block 17 split m=512 k=1024 n=3584 tile=64x64x32 calls=24 host_us=216.1
+block 18 mixed m=512 k=1024 n=16 tile=64x16x32 calls=18 host_us=97.6
+block 19 split m=512 k=1024 n=16 tile=64x16x32 calls=18 host_us=48.8
+block 20 mixed m=512 k=3584 n=1024 tile=64x64x32 calls=12 host_us=1075.9
+block 21 split m=512 k=3584 n=1024 tile=64x64x32 calls=12 host_us=263.4
+block 22 mixed m=512 k=2048 n=1024 tile=64x64x32 calls=12 host_us=624.9
+block 23 split m=512 k=2048 n=1024 tile=64x64x32 calls=12 host_us=161.1
+block 24 mixed m=512 k=1024 n=6144 tile=64x64x32 calls=9 host_us=1318.0
+block 25 split m=512 k=1024 n=6144 tile=64x64x32 calls=9 host_us=318.6
+block 26 mixed m=512 k=1024 n=2048 tile=64x64x32 calls=9 host_us=528.3
+block 27 split m=512 k=1024 n=2048 tile=64x64x32 calls=9 host_us=138.3
+block 28 mixed m=512 k=1024 n=512 tile=64x64x32 calls=6 host_us=220.4
+block 29 split m=512 k=1024 n=512 tile=64x64x32 calls=6 host_us=63.8
+block 30 mixed m=512 k=1024 n=4096 tile=64x64x32 calls=3 host_us=922.3
+block 31 split m=512 k=1024 n=4096 tile=64x64x32 calls=3 host_us=218.2
+m=64: host time per pass, mixed 16111 us, split 5171 us, ratio 0.321
+m=512: host time per pass, mixed 62956 us, split 16308 us, ratio 0.259

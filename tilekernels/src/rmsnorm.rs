@@ -1,7 +1,8 @@
 //! RMSNorm along the columns of a `[rows, d]` tensor.
 
 use crate::kernels::entries;
-use crate::{Float, KernelError, dims_2d, tiles};
+use crate::queue::allocate;
+use crate::{Float, KernelError, Queue, dims_2d, one_wait, tiles};
 use cutile::half::bf16;
 use cutile::prelude::*;
 
@@ -16,7 +17,7 @@ pub fn rmsnorm<E: Float>(
 ) -> Result<Tensor<E::Out>, KernelError> {
     let (rows, d) = check(x, gain)?;
     tiles::row_tiles(rows, d)?;
-    let mut y = api::zeros::<E::Out>(&[rows, d]).sync()?;
+    let mut y = allocate::<E::Out>(&[rows, d])?;
     rmsnorm_into(&mut y, x, gain, eps)?;
     Ok(y)
 }
@@ -49,17 +50,45 @@ pub fn rmsnorm_zero_centered(
     w: &Tensor<bf16>,
     eps: f32,
 ) -> Result<Tensor<f32>, KernelError> {
-    let (rows, d) = check(x, w)?;
-    let (bm, bd) = tiles::row_tiles(rows, d)?;
-    let mut y = api::zeros::<f32>(&[rows, d]).sync()?;
-    entries::rmsnorm_zero_centered_f32((&mut y).partition([bm, bd]), x, w, eps)
-        .generics(vec![
-            bf16::DTYPE.as_str().to_string(),
-            bm.to_string(),
-            bd.to_string(),
-        ])
-        .sync()?;
-    Ok(y)
+    one_wait(|queue| queue.rmsnorm_zero_centered(x, w, eps))
+}
+
+impl<'env> Queue<'env> {
+    /// [`rmsnorm`] on this queue, for F32.
+    pub fn rmsnorm(
+        &mut self,
+        x: &Tensor<f32>,
+        gain: &'env Tensor<f32>,
+        eps: f64,
+    ) -> Result<Tensor<f32>, KernelError> {
+        let (rows, d) = check(x, gain)?;
+        let (bm, bd) = tiles::row_tiles(rows, d)?;
+        let mut y = self.output::<f32>(&[rows, d])?;
+        self.run(op_f32(&mut y, x, gain, eps, bm, bd))?;
+        Ok(y)
+    }
+
+    /// [`rmsnorm_zero_centered`] on this queue.
+    pub fn rmsnorm_zero_centered(
+        &mut self,
+        x: &Tensor<f32>,
+        w: &'env Tensor<bf16>,
+        eps: f32,
+    ) -> Result<Tensor<f32>, KernelError> {
+        let (rows, d) = check(x, w)?;
+        let (bm, bd) = tiles::row_tiles(rows, d)?;
+        let mut y = self.output::<f32>(&[rows, d])?;
+        self.run(
+            entries::rmsnorm_zero_centered_f32((&mut y).partition([bm, bd]), x, w, eps).generics(
+                vec![
+                    bf16::DTYPE.as_str().to_string(),
+                    bm.to_string(),
+                    bd.to_string(),
+                ],
+            ),
+        )?;
+        Ok(y)
+    }
 }
 
 /// `x` is 2-D and `gain` has one element per column.
@@ -87,14 +116,24 @@ pub(crate) fn launch_f32<E: DType>(
     bm: usize,
     bd: usize,
 ) -> Result<(), KernelError> {
-    entries::rmsnorm_f32((&mut *y).partition([bm, bd]), x, gain, eps as f32)
-        .generics(vec![
-            E::DTYPE.as_str().to_string(),
-            bm.to_string(),
-            bd.to_string(),
-        ])
-        .sync()?;
+    op_f32(y, x, gain, eps, bm, bd).sync()?;
     Ok(())
+}
+
+/// The launch of the F32 entry, not yet run.
+fn op_f32<'a, E: DType>(
+    y: &'a mut Tensor<f32>,
+    x: &'a Tensor<E>,
+    gain: &'a Tensor<E>,
+    eps: f64,
+    bm: usize,
+    bd: usize,
+) -> impl DeviceOp + 'a {
+    entries::rmsnorm_f32(y.partition([bm, bd]), x, gain, eps as f32).generics(vec![
+        E::DTYPE.as_str().to_string(),
+        bm.to_string(),
+        bd.to_string(),
+    ])
 }
 
 pub(crate) fn launch_f64(

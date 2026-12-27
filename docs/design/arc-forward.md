@@ -146,6 +146,8 @@ weight of the trunk is BF16.
    store is unprobed, and it would add BF16 rounding the reference would also
    have to copy), and converting the weights to F32 at load (doubles their
    bytes under the budget).
+   Since 2026-12-26 `arcmodel` calls `linear_bf16w_split` instead: the same
+   operation and limit from three BF16 `mma`s (`kernels.md`).
 2. **The reference runs in F32 on the CPU** with the BF16 weights upcast to
    F32. Then the Rust path and the reference compute the same arithmetic up
    to summation order, and the tolerance can be tight. CPU only, so no CUDA

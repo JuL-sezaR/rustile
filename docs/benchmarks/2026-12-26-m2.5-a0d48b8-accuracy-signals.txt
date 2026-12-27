@@ -1,0 +1,65 @@
+   Compiling arcmodel v0.1.0 (~/rustile-wt/m2.5/arcmodel)
+    Finished `release` profile [optimized] target(s) in 0.40s
+     Running tests/signals.rs (target/release/build/arcmodel/4d52e89b48e7cbbb/out/signals-4d52e89b48e7cbbb)
+
+running 1 test
+test the_signal_heads_match_the_reference_and_the_published_results ... row 0 (23 tokens) norm: max error 2.706e-5, relative 1.011e-6 (largest value 2.676e1)
+row 0: largest difference from ours 1.04e-6, from golden 0.0085
+row 1 (258 tokens) norm: max error 2.527e-5, relative 7.573e-7 (largest value 3.337e1)
+row 1: largest difference from ours 1.47e-6, from golden 0.0110
+row 2 (38 tokens) norm: max error 3.076e-5, relative 1.174e-6 (largest value 2.619e1)
+row 2: largest difference from ours 2.72e-6, from golden 0.0070
+row 3 (273 tokens) norm: max error 2.691e-5, relative 8.006e-7 (largest value 3.361e1)
+row 3: largest difference from ours 1.31e-6, from golden 0.0229
+row 4 (29 tokens) norm: max error 3.290e-5, relative 1.260e-6 (largest value 2.612e1)
+row 4: largest difference from ours 1.51e-6, from golden 0.0087
+row 5 (264 tokens) norm: max error 2.706e-5, relative 7.912e-7 (largest value 3.420e1)
+row 5: largest difference from ours 2.25e-6, from golden 0.0082
+row 6 (39 tokens) norm: max error 3.068e-5, relative 1.121e-6 (largest value 2.736e1)
+row 6: largest difference from ours 2.39e-6, from golden 0.0095
+row 7 (274 tokens) norm: max error 2.623e-5, relative 7.522e-7 (largest value 3.487e1)
+row 7: largest difference from ours 9.69e-7, from golden 0.0089
+row 8 (93 tokens) norm: max error 3.272e-5, relative 1.165e-6 (largest value 2.808e1)
+row 8: largest difference from ours 1.46e-6, from golden 0.0063
+row 9 (26 tokens) norm: max error 3.433e-5, relative 1.446e-6 (largest value 2.375e1)
+row 9: largest difference from ours 1.06e-6, from golden 0.0061
+row 10 (31 tokens) norm: max error 3.362e-5, relative 1.439e-6 (largest value 2.336e1)
+row 10: largest difference from ours 3.39e-7, from golden 0.0042
+row 11 (26 tokens) norm: max error 3.433e-5, relative 1.446e-6 (largest value 2.375e1)
+row 11: largest difference from ours 1.06e-6, from golden 0.0061
+row 12 (26 tokens) norm: max error 3.433e-5, relative 1.446e-6 (largest value 2.375e1)
+row 12: largest difference from ours 1.06e-6, from golden 0.0061
+row 13 (27 tokens) norm: max error 2.861e-5, relative 1.170e-6 (largest value 2.445e1)
+row 13: largest difference from ours 6.21e-7, from golden 0.0046
+row 14 (57 tokens) norm: max error 2.909e-5, relative 8.842e-7 (largest value 3.290e1)
+row 14: largest difference from ours 3.51e-6, from golden 0.0098
+row 15 (61 tokens) norm: max error 3.052e-5, relative 1.279e-6 (largest value 2.386e1)
+row 15: largest difference from ours 1.75e-6, from golden 0.0154
+row 16 (66 tokens) norm: max error 2.670e-5, relative 9.576e-7 (largest value 2.788e1)
+row 16: largest difference from ours 3.38e-6, from golden 0.0154
+row 17 (61 tokens) norm: max error 3.242e-5, relative 1.289e-6 (largest value 2.516e1)
+row 17: largest difference from ours 1.31e-6, from golden 0.0166
+row 18 (55 tokens) norm: max error 4.649e-5, relative 2.036e-6 (largest value 2.283e1)
+row 18: largest difference from ours 1.63e-6, from golden 0.0071
+row 19 (57 tokens) norm: max error 2.646e-5, relative 8.553e-7 (largest value 3.094e1)
+row 19: largest difference from ours 2.33e-6, from golden 0.0041
+row 20 (33 tokens) norm: max error 2.322e-5, relative 8.916e-7 (largest value 2.604e1)
+row 20: largest difference from ours 6.79e-7, from golden 0.0114
+row 21 (46 tokens) norm: max error 3.815e-5, relative 1.266e-6 (largest value 3.012e1)
+row 21: largest difference from ours 1.08e-6, from golden 0.0148
+row 22 (44 tokens) norm: max error 4.005e-5, relative 1.374e-6 (largest value 2.916e1)
+row 22: largest difference from ours 2.45e-6, from golden 0.0066
+row 23 (54 tokens) norm: max error 3.652e-5, relative 1.448e-6 (largest value 2.523e1)
+row 23: largest difference from ours 1.84e-6, from golden 0.0254
+row 24 (41 tokens) norm: max error 2.289e-5, relative 8.605e-7 (largest value 2.660e1)
+row 24: largest difference from ours 1.37e-6, from golden 0.0170
+row 25 (45 tokens) norm: max error 6.819e-5, relative 2.852e-6 (largest value 2.391e1)
+row 25: largest difference from ours 2.80e-6, from golden 0.0102
+26 requests, 780 probabilities:
+  largest difference from the reference's heads 3.51e-6 (limit 1e-4)
+  largest difference from the published results 0.0254 (limit 0.04), mean 0.0012 (limit 0.003)
+  the most likely class is the published one in 78 of 78 head outputs
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 177.88s
+

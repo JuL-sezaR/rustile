@@ -1,0 +1,93 @@
+cut: 1.0117197e0 -> 1.0078125e0, bits 1.0078125e0, true
+cut: -1.0058594e0 -> -1e0, bits -1e0, true
+cut: 3.4028235e38 -> 3.3895314e38, bits 3.3895314e38, true
+cut: -3.4028235e38 -> -3.3895314e38, bits -3.3895314e38, true
+cut: inf -> inf, bits inf, true
+cut: -inf -> -inf, bits -inf, true
+cut: 1.5e-40 -> 9.1835e-41, bits 9.1835e-41, true
+cut: 1e-1 -> 9.9609375e-2, bits 9.9609375e-2, true
+error / limit, columns: K = [32, 1024, 2048, 3584]
+positive today               0.328    0.310    0.449    0.551
+positive bf16 one mma        0.160    2.327    5.324   12.125
+positive near plain bk32     0.168    4.119    8.418   16.482
+positive near plain bk16     0.317    4.136    8.418   16.482
+positive near fresh bk32     0.168    0.331    0.449    0.702
+positive near fresh bk16     0.164    0.453    0.685    0.855
+positive near comp  bk32     0.168    0.127    0.123    0.096
+positive near comp  bk16     0.164    0.112    0.112    0.085
+positive zero plain bk32     0.163   13.006   23.826   42.081
+positive zero plain bk16     0.549   13.006   23.946   42.081
+positive zero fresh bk32     0.163    0.331    0.449    0.702
+positive zero fresh bk16     0.164    0.453    0.685    0.855
+positive zero comp  bk32     0.163    0.127    0.123    0.096
+positive zero comp  bk16     0.164    0.113    0.114    0.086
+negative today               0.328    0.310    0.449    0.551
+negative bf16 one mma        0.160    2.327    5.324   12.125
+negative near plain bk32     0.168    4.119    8.418   16.482
+negative near plain bk16     0.317    4.136    8.418   16.482
+negative near fresh bk32     0.168    0.331    0.449    0.702
+negative near fresh bk16     0.164    0.453    0.685    0.855
+negative near comp  bk32     0.168    0.127    0.123    0.096
+negative near comp  bk16     0.164    0.112    0.112    0.085
+negative zero plain bk32     0.163   13.006   23.826   42.081
+negative zero plain bk16     0.549   13.006   23.946   42.081
+negative zero fresh bk32     0.163    0.331    0.449    0.702
+negative zero fresh bk16     0.164    0.453    0.685    0.855
+negative zero comp  bk32     0.163    0.127    0.123    0.096
+negative zero comp  bk16     0.164    0.113    0.114    0.086
+cancel   today               0.161    0.158    0.219    0.296
+cancel   bf16 one mma        0.047    0.734    1.351    2.470
+cancel   near plain bk32     0.047    1.776    2.735    4.686
+cancel   near plain bk16     0.234    1.718    2.796    4.658
+cancel   near fresh bk32     0.047    0.148    0.219    0.275
+cancel   near fresh bk16     0.000    0.249    0.306    0.403
+cancel   near comp  bk32     0.047    0.000    0.000    0.000
+cancel   near comp  bk16     0.000    0.000    0.000    0.000
+cancel   zero plain bk32     0.046    1.887    3.566    6.238
+cancel   zero plain bk16     0.248    1.930    3.675    6.335
+cancel   zero fresh bk32     0.046    0.159    0.219    0.275
+cancel   zero fresh bk16     0.000    0.249    0.306    0.403
+cancel   zero comp  bk32     0.046    0.000    0.000    0.000
+cancel   zero comp  bk16     0.000    0.000    0.000    0.000
+mixed    today               0.152    0.031    0.029    0.038
+mixed    bf16 one mma        0.089    0.229    0.233    0.414
+mixed    near plain bk32     0.092    0.649    0.745    1.087
+mixed    near plain bk16     0.195    0.649    0.730    1.104
+mixed    near fresh bk32     0.092    0.031    0.032    0.031
+mixed    near fresh bk16     0.101    0.041    0.046    0.049
+mixed    near comp  bk32     0.092    0.015    0.009    0.006
+mixed    near comp  bk16     0.101    0.014    0.009    0.007
+mixed    zero plain bk32     0.092    0.750    0.830    1.252
+mixed    zero plain bk16     0.224    0.766    0.831    1.279
+mixed    zero fresh bk32     0.092    0.031    0.032    0.029
+mixed    zero fresh bk16     0.101    0.041    0.046    0.049
+mixed    zero comp  bk32     0.092    0.015    0.009    0.009
+mixed    zero comp  bk16     0.101    0.014    0.009    0.007
+full     today               0.000    0.000    0.000    0.009
+full     bf16 one mma        0.000    0.000    0.000    0.000
+full     near plain bk32     0.000    0.000    0.000    0.009
+full     near plain bk16     0.000    0.000    0.000    0.009
+full     near fresh bk32     0.000    0.000    0.000    0.009
+full     near fresh bk16     0.000    0.000    0.000    0.009
+full     near comp  bk32     0.000    0.000    0.000    0.009
+full     near comp  bk16     0.000    0.000    0.000    0.009
+full     zero plain bk32     0.000   10.165   21.020   39.234
+full     zero plain bk16     0.126   10.416   21.145   39.449
+full     zero fresh bk32     0.000    0.000    0.000    0.009
+full     zero fresh bk16     0.000    0.000    0.000    0.009
+full     zero comp  bk32     0.000    0.000    0.000    0.009
+full     zero comp  bk16     0.000    0.000    0.000    0.009
+spread   today               0.406    0.345    0.449    0.711
+spread   bf16 one mma        0.345    6.115   12.788   19.911
+spread   near plain bk32     0.356    8.415   16.472   24.991
+spread   near plain bk16     0.488    8.507   16.472   24.991
+spread   near fresh bk32     0.356    0.444    0.546    0.657
+spread   near fresh bk16     0.218    0.499    0.750    0.881
+spread   near comp  bk32     0.356    0.212    0.188    0.186
+spread   near comp  bk16     0.218    0.138    0.134    0.133
+spread   zero plain bk32     0.353   13.948   25.924   39.730
+spread   zero plain bk16     0.729   14.139   26.021   39.758
+spread   zero fresh bk32     0.353    0.444    0.546    0.729
+spread   zero fresh bk16     0.223    0.499    0.651    0.881
+spread   zero comp  bk32     0.353    0.200    0.194    0.192
+spread   zero comp  bk16     0.223    0.141    0.135    0.136
