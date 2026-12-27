@@ -1092,10 +1092,6 @@ What this does not show:
 
 ### ARC's trunk under a budget (trunk only)
 
-**The `trunk` and `layers` tables in this section are older than Milestone 2.5**,
-which made the same pass much faster; they have not been rerun. The host-rows
-trunk and the question path further down have.
-
 **Scope: the trunk alone, not the whole model.** `arcmodel/examples/trunkbench.rs`
 times a request when the weights do not fit the budget. The embedding table
 (485 MiB) moves whole, so there are two series. `trunk` runs `arcmodel::trunk`
@@ -1109,120 +1105,123 @@ export ARC_DIR=$HOME/models/arc-1.0-20261111
 cargo run --release -p arcmodel --example trunkbench -- --series trunk
 cargo run --release -p arcmodel --example trunkbench -- --series trunk --tokens 512
 cargo run --release -p arcmodel --example trunkbench -- --series layers
+cargo run --release -p arcmodel --example trunkbench -- --series layers --tokens 512
 ```
 
-RTX 5080 Laptop (driver 621.47), WSL2, 2026-12-24, commit `e636548`, run by the
-user, the nine commands taking turns, with 2.4 to 3.0 GiB of the GPU in use by
-other programs before each run. 3 processes per table at 64 tokens, except 2 for
-`layers`; 2 at 512 tokens. Times are each process's median request, lowest to
-highest; [the script](tools/trunkbench_tables.py) makes the tables from the raw
-outputs. Nothing was copied to the host, so that column is left out. "Stall" is
-the time per request spent waiting for copies (the `Reload` events). "Evicting"
-and "Starting prefetches" are host time outside the stall. "Hidden" is
-`(lookahead - prefetch) / (lookahead - fits)`, one figure per process; "none" is
-below 10%.
+RTX 5080 Laptop, WSL2, 2026-12-27, commit `03197e1` (Milestone 2.5 merged), run
+by the user, **one process per table**. Each time is the median request. Nothing
+was copied to the host, so that column is left out. "Stall" is the time per
+request spent waiting for copies (the `Reload` events). "Evicting" and "Starting
+prefetches" are host time outside the stall. "Hidden" is
+`(lookahead - prefetch) / (lookahead - fits)`; "none" is below 10%.
 
 Series `trunk`, 64 tokens:
 
-| Budget (MiB) | Configuration | Median per request (ms), over the processes | Reloads | To device (MiB) | Prefetches (cancelled) | Stall (ms) | Hidden (share of the overhead), over the processes | Peak resident (MiB) | Evicting (ms) | Starting prefetches (ms) |
+| Budget (MiB) | Configuration | Median per request (ms) | Reloads | To device (MiB) | Prefetches (cancelled) | Stall (ms) | Hidden (share of the overhead) | Peak resident (MiB) | Evicting (ms) | Starting prefetches (ms) |
 |---|---|---|---|---|---|---|---|---|---|---|
-| 1024 | fits | 44 to 55 | 0 | 0.0 | 0 (0) | 0.0 | — | 960 | 0.0 | 0.0 |
-| 768 | LRU | 75 to 79 | 66 | 677.5 | 0 (0) | 27.4 to 27.8 | — | 767 | 0.1 | 0.0 |
-| 768 | lookahead | 76 to 85 | 65 | 678.4 | 0 (0) | 27.9 to 28.1 | — | 766 | 0.1 | 0.0 |
-| 768 | lookahead, prefetch 14 | 70 to 78 | 65 | 678.4 | 64 (0) | 17.9 to 18.6 | 18%, 26%, 15% | 766 | 0.1 | 2.2 to 2.6 |
-| 768 | lookahead, prefetch 28 | 72 to 80 | 65 | 678.4 | 64 (0) | 18.0 to 19.2 | none, 26%, 16% | 766 | 0.1 | 2.2 to 2.7 |
-| 512 | LRU | 96 to 100 | 152 | 939.0 | 0 (0) | 41.5 to 42.1 | — | 506 | 0.2 to 0.3 | 0.0 |
-| 512 | lookahead | 89 to 97 | 151 | 939.9 | 0 (0) | 41.0 to 41.3 | — | 505 | 0.2 | 0.0 |
-| 512 | lookahead, prefetch 14 | 78 to 87 | 151 | 939.9 | 146 (0) | 19.0 to 19.1 | 20%, 41%, 24% | 505 | 0.2 to 0.3 | 5.0 to 6.1 |
-| 512 | lookahead, prefetch 28 | 76 to 88 | 151 | 939.9 | 146 (0) | 19.1 to 19.2 | 18%, 40%, 28% | 505 | 0.2 | 4.7 to 6.2 |
+| 1024 | fits | 18.1 | 0 | 0.0 | 0 (0) | 0.0 | — | 960 | 0.0 | 0.0 |
+| 768 | LRU | 48.0 | 66 | 677.5 | 0 (0) | 28.9 | — | 767 | 0.1 | 0.0 |
+| 768 | lookahead | 49.6 | 65 | 678.4 | 0 (0) | 29.8 | — | 766 | 0.1 | 0.0 |
+| 768 | lookahead, prefetch 14 | 43.4 | 65 | 678.4 | 64 (0) | 19.3 | 20% | 766 | 0.1 | 2.8 |
+| 768 | lookahead, prefetch 28 | 41.5 | 65 | 678.4 | 64 (0) | 18.5 | 26% | 766 | 0.1 | 3.5 |
+| 512 | LRU | 62.1 | 152 | 939.0 | 0 (0) | 43.2 | — | 506 | 0.2 | 0.0 |
+| 512 | lookahead | 62.4 | 151 | 939.9 | 0 (0) | 42.9 | — | 505 | 0.2 | 0.0 |
+| 512 | lookahead, prefetch 14 | 45.8 | 151 | 939.9 | 146 (0) | 20.1 | 37% | 505 | 0.2 | 5.8 |
+| 512 | lookahead, prefetch 28 | 49.2 | 151 | 939.9 | 146 (0) | 21.3 | 30% | 505 | 0.2 | 6.8 |
 
-Raw: [1](docs/benchmarks/2026-12-24-m2-e636548-trunkbench-trunk-device-64-run1.txt), [2](docs/benchmarks/2026-12-24-m2-e636548-trunkbench-trunk-device-64-run2.txt), [3](docs/benchmarks/2026-12-24-m2-e636548-trunkbench-trunk-device-64-run3.txt).
+Raw: [output](docs/benchmarks/2026-12-27-main-03197e1-trunkbench-trunk-device-64-run1.txt).
 
 Series `trunk`, 512 tokens:
 
-| Budget (MiB) | Configuration | Median per request (ms), over the processes | Reloads | To device (MiB) | Prefetches (cancelled) | Stall (ms) | Hidden (share of the overhead), over the processes | Peak resident (MiB) | Evicting (ms) | Starting prefetches (ms) |
+| Budget (MiB) | Configuration | Median per request (ms) | Reloads | To device (MiB) | Prefetches (cancelled) | Stall (ms) | Hidden (share of the overhead) | Peak resident (MiB) | Evicting (ms) | Starting prefetches (ms) |
 |---|---|---|---|---|---|---|---|---|---|---|
-| 1024 | fits | 177 to 189 | 0 | 0.0 | 0 (0) | 0.0 | — | 960 | 0.0 | 0.0 |
-| 768 | LRU | 211 to 212 | 66 | 677.5 | 0 (0) | 28.1 to 28.3 | — | 767 | 0.1 to 0.2 | 0.0 |
-| 768 | lookahead | 202 to 211 | 65 | 678.4 | 0 (0) | 28.0 | — | 766 | 0.1 | 0.0 |
-| 768 | lookahead, prefetch 14 | 194 to 205 | 65 | 678.4 | 64 (0) | 18.0 to 18.1 | 29%, 25% | 766 | 0.1 | 2.5 to 2.9 |
-| 768 | lookahead, prefetch 28 | 198 to 203 | 65 | 678.4 | 64 (0) | 18.1 | 14%, 36% | 766 | 0.1 | 2.5 to 2.8 |
-| 512 | LRU | 226 to 239 | 152 | 939.0 | 0 (0) | 41.9 to 42.5 | — | 506 | 0.3 | 0.0 |
-| 512 | lookahead | 227 to 235 | 151 | 939.9 | 0 (0) | 41.9 to 42.4 | — | 505 | 0.3 | 0.0 |
-| 512 | lookahead, prefetch 14 | 207 to 211 | 151 | 939.9 | 146 (0) | 19.1 | 48%, 41% | 505 | 0.2 to 0.3 | 6.0 to 6.3 |
-| 512 | lookahead, prefetch 28 | 207 to 211 | 151 | 939.9 | 146 (0) | 19.1 to 19.3 | 48%, 42% | 505 | 0.3 | 5.9 to 6.3 |
+| 1024 | fits | 109.3 | 0 | 0.0 | 0 (0) | 0.0 | — | 960 | 0.0 | 0.0 |
+| 768 | LRU | 140.2 | 66 | 677.5 | 0 (0) | 29.6 | — | 767 | 0.1 | 0.0 |
+| 768 | lookahead | 140.1 | 65 | 678.4 | 0 (0) | 29.3 | — | 766 | 0.1 | 0.0 |
+| 768 | lookahead, prefetch 14 | 133.7 | 65 | 678.4 | 64 (0) | 18.2 | 21% | 766 | 0.1 | 3.1 |
+| 768 | lookahead, prefetch 28 | 136.9 | 65 | 678.4 | 64 (0) | 18.1 | 10% | 766 | 0.1 | 3.3 |
+| 512 | LRU | 157.8 | 152 | 939.0 | 0 (0) | 45.9 | — | 506 | 0.3 | 0.0 |
+| 512 | lookahead | 157.2 | 151 | 939.9 | 0 (0) | 45.8 | — | 505 | 0.3 | 0.0 |
+| 512 | lookahead, prefetch 14 | 138.0 | 151 | 939.9 | 146 (0) | 19.2 | 40% | 505 | 0.3 | 6.8 |
+| 512 | lookahead, prefetch 28 | 138.1 | 151 | 939.9 | 146 (0) | 19.2 | 40% | 505 | 0.2 | 6.6 |
 
-Raw: [1](docs/benchmarks/2026-12-24-m2-e636548-trunkbench-trunk-device-512-run1.txt), [2](docs/benchmarks/2026-12-24-m2-e636548-trunkbench-trunk-device-512-run2.txt).
+Raw: [output](docs/benchmarks/2026-12-27-main-03197e1-trunkbench-trunk-device-512-run1.txt).
 
 Series `layers`, 64 tokens:
 
-| Budget (MiB) | Configuration | Median per request (ms), over the processes | Reloads | To device (MiB) | Prefetches (cancelled) | Stall (ms) | Hidden (share of the overhead), over the processes | Peak resident (MiB) | Evicting (ms) | Starting prefetches (ms) |
+| Budget (MiB) | Configuration | Median per request (ms) | Reloads | To device (MiB) | Prefetches (cancelled) | Stall (ms) | Hidden (share of the overhead) | Peak resident (MiB) | Evicting (ms) | Starting prefetches (ms) |
 |---|---|---|---|---|---|---|---|---|---|---|
-| 512 | fits | 47 | 0 | 0.0 | 0 (0) | 0.0 | — | 475 | 0.0 | 0.0 |
-| 240 | LRU | 71 to 74 | 159 | 475.0 | 0 (0) | 24.0 to 25.0 | — | 239 | 0.4 | 0.0 |
-| 240 | lookahead | 58 to 64 | 53.3 | 266.4 | 0 (0) | 12.2 to 12.6 | — | 239 | 0.1 | 0.0 |
-| 240 | lookahead, prefetch 14 | 52 to 54 | 67.8 | 289.4 | 67.8 (0) | 0.1 | 61%, 53% | 239 | 0.1 | 2.6 to 2.8 |
-| 240 | lookahead, prefetch 28 | 51 to 53 | 70.8 | 319.4 | 70.8 (0) | 0.1 | 65%, 68% | 239 | 0.1 | 2.6 to 2.9 |
-| 120 | LRU | 73 to 74 | 159 | 475.0 | 0 (0) | 24.0 to 25.6 | — | 119 | 0.3 | 0.0 |
-| 120 | lookahead | 64 to 67 | 78.2 | 394.8 | 0 (0) | 18.1 to 18.6 | — | 119 | 0.1 | 0.0 |
-| 120 | lookahead, prefetch 14 | 52 to 58 | 87.6 | 433.2 | 87.6 (0) | 0.1 | 44%, 70% | 119 | 0.1 to 0.2 | 3.3 to 3.9 |
-| 120 | lookahead, prefetch 28 | 53 to 56 | 93 | 474.0 | 93 (0) | 0.1 | 53%, 64% | 119 | 0.1 to 0.2 | 3.6 to 3.9 |
+| 512 | fits | 17.9 | 0 | 0.0 | 0 (0) | 0.0 | — | 475 | 0.0 | 0.0 |
+| 240 | LRU | 49.0 | 159 | 475.0 | 0 (0) | 27.7 | — | 239 | 0.3 | 0.0 |
+| 240 | lookahead | 31.9 | 53.3 | 266.4 | 0 (0) | 13.0 | — | 239 | 0.1 | 0.0 |
+| 240 | lookahead, prefetch 14 | 23.3 | 67.8 | 289.4 | 67.8 (0) | 0.7 | 61% | 239 | 0.1 | 2.7 |
+| 240 | lookahead, prefetch 28 | 23.5 | 70.8 | 319.4 | 70.8 (0) | 0.7 | 60% | 239 | 0.1 | 2.9 |
+| 120 | LRU | 48.4 | 159 | 475.0 | 0 (0) | 27.3 | — | 119 | 0.2 | 0.0 |
+| 120 | lookahead | 38.3 | 78.2 | 394.8 | 0 (0) | 19.2 | — | 119 | 0.1 | 0.0 |
+| 120 | lookahead, prefetch 14 | 25.4 | 87.6 | 433.2 | 87.6 (0) | 0.7 | 63% | 119 | 0.1 | 3.9 |
+| 120 | lookahead, prefetch 28 | 25.8 | 93 | 474.0 | 93 (0) | 1.1 | 61% | 119 | 0.1 | 3.8 |
 
-Raw: [1](docs/benchmarks/2026-12-24-m2-e636548-trunkbench-layers-64-run1.txt), [2](docs/benchmarks/2026-12-24-m2-e636548-trunkbench-layers-64-run2.txt).
+Raw: [output](docs/benchmarks/2026-12-27-main-03197e1-trunkbench-layers-64-run1.txt).
 
-The tables these replace: `trunk` and `layers` from 2026-12-15, commit `d41565f`
-(`trunk` [1](docs/benchmarks/2026-12-15-trunkbench-trunk-run1.txt),
-[2](docs/benchmarks/2026-12-15-trunkbench-trunk-run2.txt),
-[3](docs/benchmarks/2026-12-15-trunkbench-trunk-run3.txt),
-[4](docs/benchmarks/2026-12-15-trunkbench-trunk-run4.txt); `layers`
-[1](docs/benchmarks/2026-12-15-trunkbench-layers-run1.txt),
-[2](docs/benchmarks/2026-12-15-trunkbench-layers-run2.txt)). One later `trunk` run is from
-2026-12-22, commit `9c35ae1` ([raw](docs/benchmarks/2026-12-22-trunkbench-trunk-run1.txt)).
+Series `layers`, 512 tokens:
+
+| Budget (MiB) | Configuration | Median per request (ms) | Reloads | To device (MiB) | Prefetches (cancelled) | Stall (ms) | Hidden (share of the overhead) | Peak resident (MiB) | Evicting (ms) | Starting prefetches (ms) |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 512 | fits | 115.6 | 0 | 0.0 | 0 (0) | 0.0 | — | 475 | 0.0 | 0.0 |
+| 240 | LRU | 145.4 | 159 | 475.0 | 0 (0) | 28.5 | — | 239 | 0.4 | 0.0 |
+| 240 | lookahead | 130.6 | 53.3 | 266.4 | 0 (0) | 14.6 | — | 239 | 0.1 | 0.0 |
+| 240 | lookahead, prefetch 14 | 119.4 | 67.8 | 289.4 | 67.8 (0) | 0.1 | 75% | 239 | 0.1 | 2.9 |
+| 240 | lookahead, prefetch 28 | 120.3 | 70.8 | 319.4 | 70.8 (0) | 0.2 | 69% | 239 | 0.2 | 3.3 |
+| 120 | LRU | 146.6 | 159 | 475.0 | 0 (0) | 29.4 | — | 119 | 0.3 | 0.0 |
+| 120 | lookahead | 137.9 | 78.2 | 394.8 | 0 (0) | 21.1 | — | 119 | 0.2 | 0.0 |
+| 120 | lookahead, prefetch 14 | 121.6 | 87.6 | 433.2 | 87.6 (0) | 0.2 | 73% | 119 | 0.2 | 4.0 |
+| 120 | lookahead, prefetch 28 | 121.2 | 93 | 474.0 | 93 (0) | 0.2 | 75% | 119 | 0.2 | 3.8 |
+
+Raw: [output](docs/benchmarks/2026-12-27-main-03197e1-trunkbench-layers-512-run1.txt).
 
 What this shows:
 
-- **Evicting does not change the answer.** All 63 configuration runs have the
-  bits of the run that fits, and the counters are the same in every process.
-- **The stall is the steady number.** A row's stall differs by at most 1.6 ms
-  between processes, its median by up to 14 ms.
+- **Evicting does not change the answer.** All 36 configuration runs have the
+  bits of the run that fits.
 - **Not fitting costs time, and prefetch wins back only part of it.** The trunk
-  takes 44 to 55 ms when it fits; under LRU or lookahead 75 to 85 at 768 MiB and
-  89 to 100 at 512, with prefetch 70 to 80 and 76 to 88. At 512 tokens: 177 to
-  189, then 202 to 212 and 226 to 239, with prefetch 194 to 205 and 207 to 211.
-  `layers` takes 47; at 240 MiB 58 to 74 without prefetch and 51 to 54 with, at
-  120 64 to 74 and 52 to 58. Every budgeted row is slower than the run that
-  fits, ranges apart.
-- **Prefetch shortens the wait**: from about 28 to 18 ms at 768 MiB and 42 to
-  19 ms at 512 in `trunk`, and from 12 to 19 ms down to 0.1 in `layers`. A depth
-  of 28 is no better than 14. At 768 MiB the request time ranges with and
-  without prefetch overlap.
-- **Prefetch has a cost the stall does not count**: starting the copies takes 2
-  to 6 ms per request, about 40 microseconds each, on the thread that launches
-  the kernels. (Without prefetch that is inside the stall.) Evicting takes at
+  takes 18 ms when it fits; under LRU or lookahead 48 to 50 at 768 MiB and 62 at
+  512, with prefetch 42 to 43 and 46 to 49. At 512 tokens: 109; then 140 and 157
+  to 158, with prefetch 134 to 137 and 138. `layers` takes 18; without prefetch
+  32 to 49 at 240 MiB and 38 to 48 at 120, with it 23 and 25 to 26. At 512
+  tokens: 116; then 131 to 147, with prefetch 119 to 122.
+- **Prefetch shortens the wait**: from about 29 to 18 or 19 ms at 768 MiB and
+  from 43 to 46 ms to 19 to 21 at 512 in `trunk`, and from 13 to 29 ms down to
+  about 1 ms or less in `layers`. A depth of 28 is no better than 14.
+- **What that does to the request depends on its length.** At 64 tokens prefetch
+  takes 13 to 27% off lookahead's time in `trunk` and 26 to 34% in `layers`; at
+  512 tokens 2 to 12%, mostly within run-to-run variation.
+- **Prefetch has a cost the stall does not count**: starting the copies takes 3
+  to 7 ms per request on the thread that launches the kernels. Evicting takes at
   most 0.4 ms.
 - **Lookahead beats LRU in `layers`**, where the order is declared across
   requests: 53 reloads against 159 at 240 MiB, 78 against 159 at 120, and faster
-  at both. In `trunk` it reloads one tensor fewer.
-- **512 tokens do not hide more of the copy time than 64.** The stall is the
-  same to within about 1.5 ms, while a request under a budget takes 2.2 to 2.9
-  times as long.
-- **With the table in the budget, 18 to 19 ms of stall stay with prefetch**, and
-  2 to 3 ms with the rows read on the host (the 2026-12-24 run of
-  that table, since replaced). The table is never
+  at 64 tokens. In `trunk` it reloads one tensor fewer and the times are within
+  3%.
+- **With the table in the budget, 18 to 21 ms of stall stay with prefetch**, and
+  2.5 to 5.3 ms with the rows read on the host
+  ([below](#trunkbench---series-trunk---embedding-host-rows)). The table is never
   prefetched, and 485 MiB takes about that long at 25 GB/s. This points to the
   table's copy but does not isolate it: the two have no budget with prefetch in
   common, and stall is not printed per tensor.
 
 What this does not show:
 
-- **A reliable "hidden" figure**: none to 48% in `trunk`, 44% to 70% in `layers`.
-- **Where the rest of the time goes.** A process's median, less its run that
-  fits, stall, evicting and starting prefetches, leaves -7 to 20 ms. In `trunk`
-  that changes sign, and the runs that fit alone differ by up to 12 ms. In
-  `layers` they differ by 0.1 ms, and with prefetch 1 to 7 ms are left in every
-  process. Why is not known.
+- **How much these figures vary between processes.** There is one per table.
+- **A reliable "hidden" figure**: 10 to 40% in `trunk`, 60 to 75% in `layers`.
+- **Where the rest of the time goes.** After the run that fits, stall, evicting
+  and starting prefetches, 0.3 to 6 ms is left. Why is not known.
 - **A whole-model number** (no vision tower, upper layers or heads), or a
   comparison with another implementation. One machine.
+
+Replaced: 2026-12-24, `e636548`, before Milestone 2.5
+(`trunk` [64](docs/benchmarks/2026-12-24-m2-e636548-trunkbench-trunk-device-64-run1.txt),
+[512](docs/benchmarks/2026-12-24-m2-e636548-trunkbench-trunk-device-512-run1.txt);
+`layers` [64](docs/benchmarks/2026-12-24-m2-e636548-trunkbench-layers-64-run1.txt)).
 
 ## The question head
 
@@ -1435,13 +1434,12 @@ question. The three checks above timed nothing.
 
 #### `questionbench --embedding host-rows`
 
-**Older than Milestone 2.5 and not rerun.**
-
 **Scope: the whole question path with the embedding rows read on the host.** Its
 working set is about 952 MiB, so its budgets are 1024, 480 and 240 MiB (a
 quarter). Do not set them beside the `device` tables': the weights in the budget
-differ, and so does the embedding path. The rest is as for those (2026-12-24,
-`e636548`).
+differ, and so does the embedding path. 3 warmup questions, then 20 timed ones.
+RTX 5080 Laptop, WSL2, 2026-12-27, commit `03197e1`, run by the user, **one
+process per table**.
 
 ```sh
 export ARC_DIR=$HOME/models/arc-1.0-20261111
@@ -1451,65 +1449,63 @@ cargo run --release -p arcmodel --example questionbench -- --embedding host-rows
 
 64 tokens:
 
-| Budget (MiB) | Configuration | Median per request (ms), over the processes | Reloads | To device (MiB) | Prefetches (cancelled) | Stall (ms) | Hidden (share of the overhead), over the processes | Peak resident (MiB) | Evicting (ms) | Starting prefetches (ms) |
+| Budget (MiB) | Configuration | Median per request (ms) | Reloads | To device (MiB) | Prefetches (cancelled) | Stall (ms) | Hidden (share of the overhead) | Peak resident (MiB) | Evicting (ms) | Starting prefetches (ms) |
 |---|---|---|---|---|---|---|---|---|---|---|
-| 1024 | fits | 91 to 109 | 0 | 0.0 | 0 (0) | 0.0 | — | 952 | 0.0 | 0.0 |
-| 480 | LRU | 126 to 136 | 176 | 518.2 | 0 (0) | 26.8 to 28.0 | — | 479 | 0.2 to 0.3 | 0.0 |
-| 480 | lookahead | 127 to 139 | 175 | 518.2 | 0 (0) | 26.6 to 28.2 | — | 479 | 0.2 to 0.3 | 0.0 |
-| 480 | lookahead, prefetch 14 | 112 to 134 | 189 | 559.3 | 175 (0) | 2.3 to 2.4 | 43%, 16%, 50% | 479 | 0.3 to 0.4 | 5.8 to 7.3 |
-| 480 | lookahead, prefetch 28 | 107 to 117 | 203 | 600.4 | 189 (0) | 2.4 to 2.6 | 55%, 74%, 47% | 479 | 0.3 to 0.5 | 6.0 to 8.9 |
-| 240 | LRU | 146 to 152 | 322 | 952.1 | 0 (0) | 48.7 to 50.9 | — | 239 | 0.5 to 0.7 | 0.0 |
-| 240 | lookahead | 136 to 142 | 256 | 758.7 | 0 (0) | 39.2 to 40.2 | — | 239 | 0.3 to 0.5 | 0.0 |
-| 240 | lookahead, prefetch 14 | 110 to 117 | 276 | 805.8 | 262 (0) | 2.4 | 48%, 95%, 53% | 239 | 0.3 to 0.4 | 8.5 to 9.6 |
-| 240 | lookahead, prefetch 28 | 113 to 120 | 290 | 847.0 | 276 (0) | 2.6 to 2.7 | 42%, 85%, 56% | 239 | 0.4 to 0.6 | 9.1 to 10.3 |
+| 1024 | fits | 37.0 | 0 | 0.0 | 0 (0) | 0.0 | — | 952 | 0.0 | 0.0 |
+| 480 | LRU | 71.0 | 176 | 518.2 | 0 (0) | 30.7 | — | 479 | 0.3 | 0.0 |
+| 480 | lookahead | 71.6 | 175 | 518.2 | 0 (0) | 31.5 | — | 479 | 0.3 | 0.0 |
+| 480 | lookahead, prefetch 14 | 52.6 | 189 | 559.3 | 175 (0) | 4.1 | 55% | 479 | 0.3 | 7.6 |
+| 480 | lookahead, prefetch 28 | 53.9 | 203 | 600.4 | 189 (0) | 5.1 | 51% | 479 | 0.3 | 8.0 |
+| 240 | LRU | 94.8 | 322 | 952.1 | 0 (0) | 54.3 | — | 239 | 0.6 | 0.0 |
+| 240 | lookahead | 81.4 | 256 | 758.7 | 0 (0) | 42.3 | — | 239 | 0.3 | 0.0 |
+| 240 | lookahead, prefetch 14 | 56.4 | 276 | 805.8 | 262 (0) | 4.3 | 56% | 239 | 0.4 | 11.4 |
+| 240 | lookahead, prefetch 28 | 61.0 | 290 | 847.0 | 276 (0) | 5.4 | 46% | 239 | 0.4 | 13.3 |
 
-Raw: [1](docs/benchmarks/2026-12-24-m2-e636548-questionbench-host-rows-64-run1.txt), [2](docs/benchmarks/2026-12-24-m2-e636548-questionbench-host-rows-64-run2.txt), [3](docs/benchmarks/2026-12-24-m2-e636548-questionbench-host-rows-64-run3.txt).
+Raw: [output](docs/benchmarks/2026-12-27-main-03197e1-questionbench-host-rows-64-run1.txt).
 
 512 tokens:
 
-| Budget (MiB) | Configuration | Median per request (ms), over the processes | Reloads | To device (MiB) | Prefetches (cancelled) | Stall (ms) | Hidden (share of the overhead), over the processes | Peak resident (MiB) | Evicting (ms) | Starting prefetches (ms) |
+| Budget (MiB) | Configuration | Median per request (ms) | Reloads | To device (MiB) | Prefetches (cancelled) | Stall (ms) | Hidden (share of the overhead) | Peak resident (MiB) | Evicting (ms) | Starting prefetches (ms) |
 |---|---|---|---|---|---|---|---|---|---|---|
-| 1024 | fits | 348 to 371 | 0 | 0.0 | 0 (0) | 0.0 | — | 952 | 0.0 | 0.0 |
-| 480 | LRU | 394 to 401 | 176 | 518.2 | 0 (0) | 29.2 to 29.9 | — | 479 | 0.4 | 0.0 |
-| 480 | lookahead | 387 to 395 | 175 | 518.2 | 0 (0) | 28.1 to 29.8 | — | 479 | 0.3 to 0.4 | 0.0 |
-| 480 | lookahead, prefetch 14 | 367 to 370 | 189 | 559.3 | 175 (0) | 2.6 to 2.7 | 44%, 117% | 479 | 0.4 | 6.2 to 6.3 |
-| 480 | lookahead, prefetch 28 | 365 to 369 | 203 | 600.4 | 189 (0) | 2.6 to 2.7 | 45%, 125% | 479 | 0.5 | 7.5 to 7.6 |
-| 240 | LRU | 403 to 423 | 322 | 952.1 | 0 (0) | 50.0 to 51.0 | — | 239 | 0.7 to 0.9 | 0.0 |
-| 240 | lookahead | 400 to 423 | 256 | 758.7 | 0 (0) | 39.9 to 40.9 | — | 239 | 0.6 | 0.0 |
-| 240 | lookahead, prefetch 14 | 398 to 405 | 276 | 805.8 | 262 (0) | 2.7 to 2.8 | 34%, none | 239 | 0.6 | 10.9 to 11.4 |
-| 240 | lookahead, prefetch 28 | 394 to 417 | 290 | 847.0 | 276 (0) | 3.0 | 39%, none | 239 | 0.6 to 0.7 | 9.9 to 12.0 |
+| 1024 | fits | 205.6 | 0 | 0.0 | 0 (0) | 0.0 | — | 952 | 0.0 | 0.0 |
+| 480 | LRU | 239.3 | 176 | 518.2 | 0 (0) | 31.2 | — | 479 | 0.3 | 0.0 |
+| 480 | lookahead | 241.8 | 175 | 518.2 | 0 (0) | 32.6 | — | 479 | 0.3 | 0.0 |
+| 480 | lookahead, prefetch 14 | 226.0 | 189 | 559.3 | 175 (0) | 2.9 | 44% | 479 | 0.3 | 7.6 |
+| 480 | lookahead, prefetch 28 | 234.9 | 203 | 600.4 | 189 (0) | 2.9 | 19% | 479 | 0.4 | 8.3 |
+| 240 | LRU | 282.1 | 322 | 952.1 | 0 (0) | 58.5 | — | 239 | 0.7 | 0.0 |
+| 240 | lookahead | 269.2 | 256 | 758.7 | 0 (0) | 46.0 | — | 239 | 0.4 | 0.0 |
+| 240 | lookahead, prefetch 14 | 239.0 | 276 | 805.8 | 262 (0) | 3.0 | 47% | 239 | 0.5 | 11.9 |
+| 240 | lookahead, prefetch 28 | 238.4 | 290 | 847.0 | 276 (0) | 2.9 | 48% | 239 | 0.5 | 12.0 |
 
-Raw: [1](docs/benchmarks/2026-12-24-m2-e636548-questionbench-host-rows-512-run1.txt), [2](docs/benchmarks/2026-12-24-m2-e636548-questionbench-host-rows-512-run2.txt).
-
-Replaced: one process, 2026-12-21, `9c35ae1`
-([raw](docs/benchmarks/2026-12-21-questionbench-host-rows-run1.txt)).
+Raw: [output](docs/benchmarks/2026-12-27-main-03197e1-questionbench-host-rows-512-run1.txt).
 
 What this shows:
 
-- **Every timed answer had the bits of the run that fits**, in all 45
+- **Every timed answer had the bits of the run that fits**, in all 18
   configuration runs.
-- **Not fitting costs time.** A question takes 91 to 109 ms when it fits and,
-  without prefetch, 126 to 139 at 480 MiB and 136 to 152 at 240; at 512 tokens
-  348 to 371, then 387 to 401 and 400 to 423. With prefetch 240 MiB stays slower
-  than fitting (110 to 120; 394 to 417), and the ranges at 480 MiB reach the run
-  that fits (107 to 134; 365 to 370).
-- **With prefetch the stall is 2 to 3 ms**, from 27 to 30 ms without it at
-  480 MiB and 39 to 51 ms at 240. Starting the copies costs 6 to 12 ms per
-  question, evicting at most 0.9 ms.
-- **Prefetch clearly shortens the request in two of four cases**, ranges apart:
-  240 MiB with 64 tokens and 480 MiB with 512. At 480 MiB with 64 only depth 28
-  is apart (107 to 117 against 126 to 139); at 240 MiB with 512 none is.
+- **Not fitting costs time, and prefetch wins back only part of it.** A question
+  takes 37 ms when it fits; without prefetch 71 to 72 at 480 MiB and 81 to 95 at
+  240, with it 53 to 54 and 56 to 61. At 512 tokens: 206; then 239 to 242 and 269
+  to 282, with prefetch 226 to 235 and 238 to 239.
+- **With prefetch the stall is 3 to 5 ms**, from 31 to 58 ms without it. Starting
+  the copies costs 8 to 13 ms per question, evicting at most 0.7 ms.
+- **At 64 tokens prefetch takes 25 to 31% off lookahead's time**; at 512 tokens 3
+  to 11%, mostly within run-to-run variation.
 - **Lookahead reloads fewer tensors than LRU at 240 MiB** (256 against 322), not
   at 480 (175 against 176).
 
 What this does not show:
 
-- **Why prefetch saves no clear time at 512 tokens and 240 MiB.** After stall,
-  evicting and starting prefetches, 20 to 35 ms are left in every prefetch run
-  there. The cause is not known. In the other rows -17 to 34 ms is left and changes sign.
-- **That `host-rows` is faster or slower than `device`.** The runs that fit
-  overlap, and no budget is in both sets of tables.
-- **A reliable "hidden" figure**: none to 125%.
+- **How much these figures vary between processes.** There is one per table.
+- **Where the rest of the time goes.** After the run that fits, stall, evicting
+  and starting prefetches, 2 to 5 ms is left at 64 tokens and 2 to 18 at 512.
+  The cause is not known.
+- **That `host-rows` is faster or slower than `device`.** No budget is in both
+  sets of tables.
+
+Replaced: 2026-12-24, `e636548`, before Milestone 2.5
+([64](docs/benchmarks/2026-12-24-m2-e636548-questionbench-host-rows-64-run1.txt),
+[512](docs/benchmarks/2026-12-24-m2-e636548-questionbench-host-rows-512-run1.txt)).
 
 #### `trunkbench --series trunk --embedding host-rows`
 
@@ -1587,8 +1583,8 @@ What this shows:
 What this does not show:
 
 - **How much these figures vary between processes.** There is one per table.
-- **A comparison with the `device` path**, whose tables are older than Milestone
-  2.5.
+- **That `host-rows` is faster than `device` when both fit**: 17.0 against 18.1
+  ms at 64 tokens is within run-to-run variation.
 - **Where the rest of the time goes.** After the run that fits, stall, evicting
   and starting prefetches, -1 to 2 ms is left at 64 tokens and 1 to 10 ms at
   512.
@@ -1630,7 +1626,7 @@ Replaced: 2026-12-24, `e636548`, before Milestone 2.5
 - With `Embedding::Device` (the default), ARC's embedding table (485 MiB) moves
   as a whole, although a request reads a few of its rows. `Embedding::HostRows`
   avoids that (see "Embedding rows read on the host"); it is checked bit for bit
-  on the trunk and the question path, and timed on both, in 2 or 3 processes each.
+  on the trunk and the question path, and timed on both, in one process per table.
 - The places where the trunk, the signal heads and the question head depart
   from what Rayline publishes, or assume what it does not say (F32 activations,
   token ids instead of requests, the 512-token limit, the inferred activation,
@@ -1748,14 +1744,9 @@ Replaced: 2026-12-24, `e636548`, before Milestone 2.5
   only at 23), and through the signal heads on all 26 published requests (23
   to 274 tokens); not with a BF16 run.
 - The timings of ARC here are of the trunk (and of its layers 0 to 11 alone)
-  and of the whole question path, each under a budget, at 64 and 512 tokens
-  (layers 0 to 11 at 64 only), 20 timed requests per process, all on one laptop.
-  There is no whole-model number.
-- **Some of those tables are out of date.** The trunk with the embedding rows on
-  the host and the question path are from 2026-12-27, one process each. The
-  other three (`trunk`, `layers`, and the question path with host rows) are from
-  2026-12-24, when a pass waited for every kernel, filled every output with zeros
-  first and multiplied its matrices in F32.
+  and of the whole question path, each under a budget, at 64 and 512 tokens:
+  one process per table, 20 timed requests each, all on one laptop on
+  2026-12-27. There is no whole-model number.
 - The accuracy tables of ARC were also made with the F32 product. With
   `linear_bf16w_split` the largest differences are 4.0e-6 for the trunk, 3.8e-6
   for the signal heads and 5.5e-6 for the question's logits, against the same
