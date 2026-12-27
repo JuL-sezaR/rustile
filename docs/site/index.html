@@ -246,7 +246,7 @@
 <section class="plate plate--light" id="status" aria-labelledby="status-title">
   <div class="wrap">
     <div class="grid intro">
-      <h2 class="h2" id="status-title">Milestones 1 and 2 are done.</h2>
+      <h2 class="h2" id="status-title">Milestones 1, 2 and 2.5 are done.</h2>
       <div class="intro-copy">
         <p>What is built and measured is in the README. What is only an idea is in NOVELTIES.md. This page keeps the same line between them.</p>
       </div>
@@ -298,6 +298,14 @@
         <div>
           <h3 class="title">Milestone 2: ARC under a budget</h3>
           <p>The trunk and the question path are timed at 64 and 512 tokens, and every timed output matched the run that fits.</p>
+        </div>
+        <p class="state">Done</p>
+      </li>
+      <li>
+        <span class="mark mark--done" aria-hidden="true"></span>
+        <div>
+          <h3 class="title">Milestone 2.5: faster passes and a cost estimate</h3>
+          <p>One wait per layer, matrix products on BF16 hardware, and a way to price a run before it starts. Checked <span class="nb">2026-12-27</span>.</p>
         </div>
         <p class="state">Done</p>
       </li>
@@ -394,6 +402,16 @@
         </div>
         <p class="fine">RTX 5080 Laptop, WSL2, <span class="nb">2026-12-27</span>, one process each, <span class="nb">41325ca</span> against <span class="nb">a6bb9b3</span>. Bars are scaled within each setting. <a href="https://github.com/JuL-sezaR/rustile#arcs-question-path-under-a-budget-whole-question-path">Full numbers in the README</a>.</p>
       </figure>
+
+      <div class="findings">
+        <h3 class="h2">What changed</h3>
+        <ul>
+          <li><h4 class="h3">One wait per layer</h4><p>A layer's kernels run back to back, and no output is filled with zeros first.</p></li>
+          <li><h4 class="h3">BF16 hardware, F32 math</h4><p>Each matrix product is now three BF16 products. ARC stays within 5.5e-6 of its reference. The limit is 1e-4.</p></li>
+          <li><h4 class="h3">Cost before you run</h4><p><code>Manager::estimate</code> counts reloads and bytes without moving anything. On ARC's trunk, 48 of 48 estimates matched the real run.</p></li>
+          <li><h4 class="h3">No silent garbage</h4><p>A result that a kernel may still be writing is not copied to the host. It is an error.</p></li>
+        </ul>
+      </div>
     </div>
 
     <div class="block" id="arc-results">
