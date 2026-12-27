@@ -187,7 +187,7 @@ impl Total {
 
     fn rate(self) -> Option<f64> {
         (self.bytes > 0 && !self.time.is_zero())
-            .then(|| self.bytes as f64 / self.time.as_secs_f64())
+            .then_some(self.bytes as f64 / self.time.as_secs_f64())
     }
 }
 
