@@ -319,11 +319,88 @@
       </li>
     </ol>
 
+    <div class="block" id="m25-results">
+      <div class="grid intro">
+        <h3 class="h2">Milestone 2.5: the same work in less time</h3>
+        <div class="intro-copy">
+          <p>35 to 69% less time in every setting of these two paths, with the same reloads.</p>
+          <ul class="bar-key plate--dark">
+            <li><i class="key key--wait" aria-hidden="true"></i>Waiting on copies</li>
+            <li><i class="key key--rest" aria-hidden="true"></i>Everything else</li>
+          </ul>
+        </div>
+      </div>
+
+      <figure class="result plate--dark">
+        <figcaption class="result-head"><h4 class="h3">The trunk alone, before and after</h4><p>The embedding rows are read on the host. Not the whole model.</p></figcaption>
+        <div class="result-scroll" role="region" aria-label="The trunk alone, before and after: before and after Milestone 2.5" tabindex="0">
+          <table class="data results">
+            <thead>
+              <tr><th scope="col">Code</th><th scope="col">Time per request, ms</th><th scope="col" class="num">Waiting, ms</th><th scope="col" class="num reloads">Reloads</th></tr>
+            </thead>
+            <tbody style="--max:46.3">
+              <tr><th scope="rowgroup" colspan="4">64 tokens, everything fits</th></tr>
+              <tr><th scope="row">Before</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:46.3;--w:0.0"><i></i><s></s></span><b>46.3</b></span></td><td class="num">0.0</td><td class="num reloads">0</td></tr>
+              <tr><th scope="row">After</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:17.0;--w:0.0"><i></i><s></s></span><b>17.0</b></span></td><td class="num">0.0</td><td class="num reloads">0</td></tr>
+            </tbody>
+            <tbody style="--max:66.8">
+              <tr><th scope="rowgroup" colspan="4">64 tokens, 120 MiB</th></tr>
+              <tr><th scope="row">Before</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:66.8;--w:2.4"><i></i><s></s></span><b>66.8</b></span></td><td class="num">2.4</td><td class="num reloads">147</td></tr>
+              <tr><th scope="row">After</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:29.1;--w:4.2"><i></i><s></s></span><b>29.1</b></span></td><td class="num">4.2</td><td class="num reloads">147</td></tr>
+            </tbody>
+            <tbody style="--max:182.5">
+              <tr><th scope="rowgroup" colspan="4">512 tokens, everything fits</th></tr>
+              <tr><th scope="row">Before</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:182.5;--w:0.0"><i></i><s></s></span><b>182.5</b></span></td><td class="num">0.0</td><td class="num reloads">0</td></tr>
+              <tr><th scope="row">After</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:98.0;--w:0.0"><i></i><s></s></span><b>98.0</b></span></td><td class="num">0.0</td><td class="num reloads">0</td></tr>
+            </tbody>
+            <tbody style="--max:195.4">
+              <tr><th scope="rowgroup" colspan="4">512 tokens, 120 MiB</th></tr>
+              <tr><th scope="row">Before</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:195.4;--w:2.5"><i></i><s></s></span><b>195.4</b></span></td><td class="num">2.5</td><td class="num reloads">147</td></tr>
+              <tr><th scope="row">After</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:108.2;--w:2.5"><i></i><s></s></span><b>108.2</b></span></td><td class="num">2.5</td><td class="num reloads">147</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="fine">RTX 5080 Laptop, WSL2, <span class="nb">2026-12-27</span>, one process each, <span class="nb">41325ca</span> against <span class="nb">a6bb9b3</span>. Bars are scaled within each setting. <a href="https://github.com/JuL-sezaR/rustile#trunkbench---series-trunk---embedding-host-rows">Full numbers in the README</a>.</p>
+      </figure>
+
+      <figure class="result plate--dark">
+        <figcaption class="result-head"><h4 class="h3">The question path, before and after</h4><p>The whole question path with the embedding table in the budget.</p></figcaption>
+        <div class="result-scroll" role="region" aria-label="The question path, before and after: before and after Milestone 2.5" tabindex="0">
+          <table class="data results">
+            <thead>
+              <tr><th scope="col">Code</th><th scope="col">Time per request, ms</th><th scope="col" class="num">Waiting, ms</th><th scope="col" class="num reloads">Reloads</th></tr>
+            </thead>
+            <tbody style="--max:111.4">
+              <tr><th scope="rowgroup" colspan="4">64 tokens, everything fits</th></tr>
+              <tr><th scope="row">Before</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:111.4;--w:0.0"><i></i><s></s></span><b>111.4</b></span></td><td class="num">0.0</td><td class="num reloads">0</td></tr>
+              <tr><th scope="row">After</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:34.9;--w:0.0"><i></i><s></s></span><b>34.9</b></span></td><td class="num">0.0</td><td class="num reloads">0</td></tr>
+            </tbody>
+            <tbody style="--max:148.3">
+              <tr><th scope="rowgroup" colspan="4">64 tokens, 512 MiB</th></tr>
+              <tr><th scope="row">Before</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:148.3;--w:18.3"><i></i><s></s></span><b>148.3</b></span></td><td class="num">18.3</td><td class="num reloads">322</td></tr>
+              <tr><th scope="row">After</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:75.5;--w:20.4"><i></i><s></s></span><b>75.5</b></span></td><td class="num">20.4</td><td class="num reloads">322</td></tr>
+            </tbody>
+            <tbody style="--max:367.9">
+              <tr><th scope="rowgroup" colspan="4">512 tokens, everything fits</th></tr>
+              <tr><th scope="row">Before</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:367.9;--w:0.0"><i></i><s></s></span><b>367.9</b></span></td><td class="num">0.0</td><td class="num reloads">0</td></tr>
+              <tr><th scope="row">After</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:206.7;--w:0.0"><i></i><s></s></span><b>206.7</b></span></td><td class="num">0.0</td><td class="num reloads">0</td></tr>
+            </tbody>
+            <tbody style="--max:421.9">
+              <tr><th scope="rowgroup" colspan="4">512 tokens, 512 MiB</th></tr>
+              <tr><th scope="row">Before</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:421.9;--w:18.4"><i></i><s></s></span><b>421.9</b></span></td><td class="num">18.4</td><td class="num reloads">322</td></tr>
+              <tr><th scope="row">After</th><td class="time"><span class="time-cell"><span class="meter" aria-hidden="true" style="--t:234.9;--w:17.7"><i></i><s></s></span><b>234.9</b></span></td><td class="num">17.7</td><td class="num reloads">322</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="fine">RTX 5080 Laptop, WSL2, <span class="nb">2026-12-27</span>, one process each, <span class="nb">41325ca</span> against <span class="nb">a6bb9b3</span>. Bars are scaled within each setting. <a href="https://github.com/JuL-sezaR/rustile#arcs-question-path-under-a-budget-whole-question-path">Full numbers in the README</a>.</p>
+      </figure>
+    </div>
+
     <div class="block" id="arc-results">
       <div class="grid intro">
         <h3 class="h2">ARC 1.0 under a budget</h3>
         <div class="intro-copy">
-          <p>Four separate measurements, each on its own scale. Shorter bars are faster.</p>
+          <p>Measured before Milestone 2.5, so the times here are higher than today's. Four separate measurements, each on its own scale. Shorter bars are faster.</p>
           <ul class="bar-key plate--dark">
             <li><i class="key key--wait" aria-hidden="true"></i>Waiting on copies</li>
             <li><i class="key key--rest" aria-hidden="true"></i>Everything else</li>
